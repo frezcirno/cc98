@@ -27,7 +27,7 @@ GEN_LEXER = $(BUILD_DIR)/lexer.yy.cpp
 GEN_PARSER = $(BUILD_DIR)/parser.tab.cpp
 GEN_PARSER_H = $(BUILD_DIR)/parser.tab.hpp
 
-.PHONY: all test test-external test-realworld fuzz bench playground graph clean
+.PHONY: all test test-external test-realworld test-lua fuzz bench playground graph clean
 all: scanner parser translator
 
 $(BUILD_DIR):
@@ -58,6 +58,9 @@ test-external: translator
 
 test-realworld: translator
 	python3 test/run_realworld.py
+
+test-lua: translator
+	bash test/run_lua.sh
 
 fuzz: translator
 	python3 test/fuzz.py --count $(or $(N),40)

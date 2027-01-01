@@ -47,12 +47,12 @@ class LinearScanAllocator {
 
     // 1. Sequential program points & Call positions
     std::unordered_map<const ir::BasicBlock*, int> bbStart, bbEnd;
-    std::vector<int> callPositions;
+    std::vector<std::pair<int, int>> calls;  // (pos, result vreg)
     int curPos = 0;
     for (const auto& bb : fn.blocks) {
       bbStart[bb.get()] = curPos;
       for (const auto& inst : bb->insts) {
-        if (inst->op == ir::Opcode::Call) callPositions.push_back(curPos);
+        if (inst->op == ir::Opcode::Call) calls.push_back({curPos, inst->result});
         ++curPos;
       }
       bbEnd[bb.get()] = curPos > bbStart[bb.get()] ? curPos - 1 : curPos;
@@ -129,8 +129,10 @@ class LinearScanAllocator {
     }
 
     for (auto& [vreg, iv] : intervalMap) {
-      for (int cp : callPositions) {
-        if (iv.start < cp && iv.end > cp) {
+      for (const auto& [cp, callRes] : calls) {
+        // A vreg that is live-in to a block starting with a Call has iv.start == cp
+        // (and vreg != callRes); it still crosses that call if used after cp.
+        if ((iv.start < cp || (iv.start == cp && vreg != callRes)) && iv.end > cp) {
           iv.crossesCall = true;
           break;
         }

@@ -121,6 +121,31 @@ class LoopRotatePass : public Pass {
           return op;
         };
 
+        // Outside uses of header Phis must all be dominated by exitBB; uses reached through
+        // other loop exits (e.g. an early `return ts;` inside the body) keep seeing the header
+        // Phi itself and would be broken by the exit-Phi rewrite below.
+        bool badOutsideUse = false;
+        {
+          std::unordered_set<int> phiSet(headerPhis.begin(), headerPhis.end());
+          for (const auto& bb : fn.blocks) {
+            if (loopBlocks.count(bb.get())) continue;
+            bool uses = false;
+            for (const auto& inst : bb->insts) {
+              for (const auto& arg : inst->args) {
+                if (arg.isVReg() && phiSet.count(arg.vreg)) uses = true;
+              }
+              for (const auto& [v, pred] : inst->phiIncoming) {
+                if (v.isVReg() && phiSet.count(v.vreg) &&
+                    (!dom.isReachable(pred) || !dom.dominates(exitBB, pred))) {
+                  badOutsideUse = true;
+                }
+              }
+            }
+            if (uses && (!dom.isReachable(bb.get()) || !dom.dominates(exitBB, bb.get()))) badOutsideUse = true;
+          }
+        }
+        if (badOutsideUse) continue;
+
         // 1. For any header Phi used outside the loop, insert a merging Phi in exitBB
         std::unordered_map<int, int> outsidePhiMap;
         std::unordered_set<int> createdExitPhis;

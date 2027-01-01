@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -50,7 +51,11 @@ class PassManager {
     bool anyChanged = false;
     records_.clear();
 
+    // Debugging aid: CC98_DISABLE_PASSES=gvn,licm skips the named passes
+    std::string disabled;
+    if (const char* env = std::getenv("CC98_DISABLE_PASSES")) disabled = std::string(",") + env + ",";
     for (auto& pass : passes_) {
+      if (!disabled.empty() && disabled.find(std::string(",") + pass->name() + ",") != std::string::npos) continue;
       size_t before = countInsts(mod);
       bool changed = pass->runModule(mod);
       size_t after = countInsts(mod);

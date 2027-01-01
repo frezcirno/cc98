@@ -465,6 +465,8 @@ struct_or_union_specifier
     : struct_or_union            '{' struct_declaration_list '}'    { $$ = new StructUnionTypeSpecifier($1, nullptr, $3); }
     | struct_or_union IDENTIFIER '{' struct_declaration_list '}'    { $$ = new StructUnionTypeSpecifier($1, $2, $4); }
     | struct_or_union IDENTIFIER                                    { $$ = new StructUnionTypeSpecifier($1, $2); }
+    | struct_or_union TYPEDEF_NAME '{' struct_declaration_list '}'  { $$ = new StructUnionTypeSpecifier($1, $2, $4); }
+    | struct_or_union TYPEDEF_NAME                                  { $$ = new StructUnionTypeSpecifier($1, $2); }
     ;
 
 struct_or_union
@@ -509,6 +511,9 @@ enum_specifier
     | ENUM IDENTIFIER '{' enumerator_list '}'       { $$ = new EnumTypeSpecifier($2, $4); }
     | ENUM IDENTIFIER '{' enumerator_list ',' '}'   { $$ = new EnumTypeSpecifier($2, $4); }
     | ENUM IDENTIFIER                               { $$ = new EnumTypeSpecifier($2); }
+    | ENUM TYPEDEF_NAME '{' enumerator_list '}'     { $$ = new EnumTypeSpecifier($2, $4); }
+    | ENUM TYPEDEF_NAME '{' enumerator_list ',' '}' { $$ = new EnumTypeSpecifier($2, $4); }
+    | ENUM TYPEDEF_NAME                             { $$ = new EnumTypeSpecifier($2); }
     ;
 
 enumerator_list
