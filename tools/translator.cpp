@@ -2,13 +2,16 @@
 #include <getopt.h>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #include "ast.hpp"
 #include "const_fold_dce.hpp"
 #include "gvn.hpp"
 #include "ir.hpp"
 #include "irgen.hpp"
+#include "json_export.hpp"
 #include "mem2reg.hpp"
 #include "parser.tab.hpp"
 #include "pass.hpp"
@@ -25,10 +28,20 @@ static void printUsage(const char* prog) {
             << "  --target=x86_64|rv64   Target architecture (default: x86_64)\n"
             << "  --emit-ir              Emit textual SSA IR\n"
             << "  --emit-cfg             Emit Graphviz .dot control flow graph\n"
+            << "  --emit-json            Emit full pipeline trace as JSON (passes, CFG, regalloc, asm)\n"
             << "  --print-after-all      Dump IR to stderr after each optimization pass\n"
             << "  --pass-stats           Print per-pass instruction count stats to stderr\n"
             << "  --dump-regalloc        Print live intervals & register allocation to stderr\n"
             << "  -h, --help             Show this help message\n";
+}
+
+static size_t countModuleInsts(const cc98::ir::Module& mod) {
+  size_t n = 0;
+  for (const auto& fn : mod.functions) {
+    if (fn->isDecl) continue;
+    for (const auto& bb : fn->blocks) n += bb->insts.size();
+  }
+  return n;
 }
 
 int main(int argc, char** argv) {
@@ -37,6 +50,7 @@ int main(int argc, char** argv) {
   int optLevel = 0;
   bool emitIR = false;
   bool emitCFG = false;
+  bool emitJSON = false;
   bool printAfterAll = false;
   bool passStats = false;
   bool dumpRegAlloc = false;
@@ -48,6 +62,7 @@ int main(int argc, char** argv) {
       {"pass-stats", no_argument, nullptr, 1004},
       {"target", required_argument, nullptr, 1005},
       {"dump-regalloc", no_argument, nullptr, 1006},
+      {"emit-json", no_argument, nullptr, 1007},
       {"help", no_argument, nullptr, 'h'},
       {nullptr, 0, nullptr, 0},
   };
@@ -78,6 +93,9 @@ int main(int argc, char** argv) {
         break;
       case 1006:
         dumpRegAlloc = true;
+        break;
+      case 1007:
+        emitJSON = true;
         break;
       case 'h':
       default:
@@ -111,10 +129,19 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  std::vector<cc98::opt::PassRecord> allPasses;
+  if (emitJSON) {
+    size_t initialInsts = countModuleInsts(*mod);
+    std::ostringstream oss;
+    cc98::ir::printModule(*mod, oss);
+    allPasses.push_back({"irgen", initialInsts, initialInsts, true, oss.str()});
+  }
+
   if (optLevel >= 1) {
     cc98::opt::PassManager pm;
     pm.setPrintAfterAll(printAfterAll);
     pm.setVerifyAfterEach(true);
+    pm.setCaptureSnapshots(emitJSON);
 
     pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
     pm.addPass(std::make_unique<cc98::opt::Mem2RegPass>());
@@ -129,6 +156,7 @@ int main(int argc, char** argv) {
     }
 
     pm.run(*mod);
+    for (const auto& r : pm.records()) allPasses.push_back(r);
 
     if (passStats) {
       std::cerr << "=== Pass Statistics (-O" << optLevel << ") ===\n";
@@ -154,8 +182,123 @@ int main(int argc, char** argv) {
     cc98::ir::printModule(*mod, *out);
   } else if (emitCFG) {
     cc98::ir::exportCFG(*mod, *out);
+  } else if (emitJSON) {
+    // Capture CFG of the optimized SSA IR before PhiElim
+    std::ostringstream cfgBuf;
+    // Clone-free: run PhiElim + codegen into string buffer, but we need SSA CFG first!
+    // We serialize CFG directly from *mod by capturing asm after PhiElim in a separate pass,
+    // OR simpler: serialize the SSA CFG before PhiElim, then run PhiElim & codegen!
+    // Actually let's re-use exportCompilationJson by capturing SSA CFG snapshot via a second IRGen?
+    // Even cleaner: run PhiElim on *mod AFTER serializing CFG, or build JSON in two clean halves!
+    // Let's capture a quick copy of SSA CFG by printing CFG before PhiElim -> wait:
+    // exportCompilationJson takes ssaModule, so let's run codegen on a fresh IRGen? No, even faster:
+    // Just run PhiElim, note PhiElim only adds crit blocks & replaces Phi with Copy;
+    // actually we want the exact SSA CFG (with Phi nodes!) in the JSON!
+    // So let's write a helper that serializes the CFG from *mod before PhiElim!
+    std::ostringstream asmBuf;
+    // Snapshot SSA CFG JSON before PhiElim mutates *mod
+    std::ostringstream ssaCfgJson;
+    ssaCfgJson << "[\n";
+    bool firstFn = true;
+    for (const auto& fn : mod->functions) {
+      if (fn->isDecl) continue;
+      if (!firstFn) ssaCfgJson << ",\n";
+      firstFn = false;
+      ssaCfgJson << "    {\"name\": \"" << cc98::ir::escapeJson(fn->name) << "\", \"blocks\": [\n";
+      for (size_t bi = 0; bi < fn->blocks.size(); ++bi) {
+        const auto& bb = fn->blocks[bi];
+        ssaCfgJson << "      {\"name\": \"" << cc98::ir::escapeJson(bb->name) << "\", \"insts\": [";
+        for (size_t ii = 0; ii < bb->insts.size(); ++ii) {
+          if (ii > 0) ssaCfgJson << ", ";
+          ssaCfgJson << "\"" << cc98::ir::escapeJson(cc98::ir::formatInst(*bb->insts[ii])) << "\"";
+        }
+        ssaCfgJson << "], \"edges\": [";
+        if (!bb->insts.empty()) {
+          const cc98::ir::Inst* term = bb->insts.back().get();
+          if (term->op == cc98::ir::Opcode::Br && term->targetTrue) {
+            ssaCfgJson << "{\"target\": \"" << cc98::ir::escapeJson(term->targetTrue->name)
+                       << "\", \"label\": \"\"}";
+          } else if (term->op == cc98::ir::Opcode::CondBr) {
+            bool emitted = false;
+            if (term->targetTrue) {
+              ssaCfgJson << "{\"target\": \"" << cc98::ir::escapeJson(term->targetTrue->name)
+                         << "\", \"label\": \"T\"}";
+              emitted = true;
+            }
+            if (term->targetFalse) {
+              if (emitted) ssaCfgJson << ", ";
+              ssaCfgJson << "{\"target\": \"" << cc98::ir::escapeJson(term->targetFalse->name)
+                         << "\", \"label\": \"F\"}";
+            }
+          }
+        }
+        ssaCfgJson << "]}" << (bi + 1 < fn->blocks.size() ? "," : "") << "\n";
+      }
+      ssaCfgJson << "    ]}";
+    }
+    ssaCfgJson << "\n  ]";
+
+    cc98::opt::PhiElimPass phiElim;
+    for (auto& fn : mod->functions) {
+      if (!fn->isDecl) {
+        phiElim.run(*fn);
+        fn->rebuildCFG();
+      }
+    }
+
+    std::vector<std::pair<std::string, cc98::backend::RegAllocResult>> regallocs;
+    const char* const* regNames = nullptr;
+    int numRegs = 0;
+    if (target == "x86_64") {
+      cc98::backend::x86_64::X86CodeGen codegen;
+      codegen.emitModule(*mod, asmBuf);
+      regallocs = codegen.allRegAlloc();
+      regNames = cc98::backend::x86_64::X86CodeGen::kAllocRegs;
+      numRegs = cc98::backend::x86_64::X86CodeGen::kNumAllocRegs;
+    } else {
+      cc98::backend::rv64::RV64CodeGen codegen;
+      codegen.emitModule(*mod, asmBuf);
+      regallocs = codegen.allRegAlloc();
+      regNames = cc98::backend::rv64::RV64CodeGen::kAllocRegs;
+      numRegs = cc98::backend::rv64::RV64CodeGen::kNumAllocRegs;
+    }
+
+    *out << "{\n"
+         << "  \"target\": \"" << cc98::ir::escapeJson(target) << "\",\n"
+         << "  \"optLevel\": " << optLevel << ",\n"
+         << "  \"passes\": [\n";
+    for (size_t i = 0; i < allPasses.size(); ++i) {
+      const auto& p = allPasses[i];
+      *out << "    {\"name\": \"" << cc98::ir::escapeJson(p.passName)
+           << "\", \"instsBefore\": " << p.instsBefore << ", \"instsAfter\": " << p.instsAfter
+           << ", \"changed\": " << (p.changed ? "true" : "false") << ", \"ir\": \""
+           << cc98::ir::escapeJson(p.irSnapshot) << "\"}" << (i + 1 < allPasses.size() ? "," : "")
+           << "\n";
+    }
+    *out << "  ],\n"
+         << "  \"cfg\": " << ssaCfgJson.str() << ",\n"
+         << "  \"regalloc\": [\n";
+    for (size_t fi = 0; fi < regallocs.size(); ++fi) {
+      const auto& [fname, ra] = regallocs[fi];
+      *out << "    {\"name\": \"" << cc98::ir::escapeJson(fname) << "\", \"numRegs\": " << numRegs
+           << ", \"inRegs\": " << ra.regOf.size() << ", \"spilled\": " << ra.spilled.size()
+           << ", \"intervals\": [\n";
+      for (size_t ii = 0; ii < ra.intervals.size(); ++ii) {
+        const auto& iv = ra.intervals[ii];
+        auto rit = ra.regOf.find(iv.vreg);
+        std::string regStr = (rit != ra.regOf.end()) ? regNames[rit->second] : "SPILL";
+        *out << "      {\"vreg\": " << iv.vreg << ", \"start\": " << iv.start
+             << ", \"end\": " << iv.end
+             << ", \"crossesCall\": " << (iv.crossesCall ? "true" : "false") << ", \"reg\": \""
+             << cc98::ir::escapeJson(regStr) << "\"}" << (ii + 1 < ra.intervals.size() ? "," : "")
+             << "\n";
+      }
+      *out << "    ]}" << (fi + 1 < regallocs.size() ? "," : "") << "\n";
+    }
+    *out << "  ],\n"
+         << "  \"asm\": \"" << cc98::ir::escapeJson(asmBuf.str()) << "\"\n"
+         << "}\n";
   } else {
-    // Deconstruct SSA Phi nodes before target codegen
     cc98::opt::PhiElimPass phiElim;
     for (auto& fn : mod->functions) {
       if (!fn->isDecl) {

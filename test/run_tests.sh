@@ -271,6 +271,27 @@ if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >
   fi
 fi
 
+# 15. Verify --emit-json full pipeline trace for both x86_64 and rv64
+for tgt in x86_64 rv64; do
+  if "$TRANSLATOR" -O2 --target="$tgt" --emit-json "$ROOT_DIR/test/inputs/C-1.cmm" > "$TMP_DIR/trace_${tgt}.json" && \
+     python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["target"] == sys.argv[2]
+assert d["optLevel"] == 2
+assert len(d["passes"]) >= 5 and d["passes"][0]["name"] == "irgen"
+assert len(d["cfg"]) >= 1 and len(d["cfg"][0]["blocks"]) >= 1
+assert len(d["regalloc"]) >= 1 and len(d["regalloc"][0]["intervals"]) >= 1
+assert len(d["asm"]) > 20
+' "$TMP_DIR/trace_${tgt}.json" "$tgt"; then
+    echo "[PASS] emit_json_${tgt}"
+    PASS=$((PASS + 1))
+  else
+    echo "[FAIL] emit_json_${tgt}"
+    FAIL=$((FAIL + 1))
+  fi
+done
+
 echo "----------------------------------------"
 echo "Passed: $PASS, Failed: $FAIL"
 [ "$FAIL" -eq 0 ]

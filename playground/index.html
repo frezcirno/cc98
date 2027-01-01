@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>cc98 Compiler Playground</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #161922;
+    --panel-alt: #1d212d;
+    --border: #2a3040;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --red: #f85149;
+    --amber: #d29922;
+    --purple: #bc8cff;
+    --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand {
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: 0.4px;
+    color: var(--accent);
+    margin-right: 8px;
+  }
+  .brand span { color: var(--muted); font-weight: 400; font-size: 13px; }
+  select, button {
+    background: var(--panel-alt);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  button.primary {
+    background: #1f6feb;
+    border-color: #388bfd;
+    font-weight: 600;
+  }
+  button.primary:hover { background: #388bfd; }
+  button.run {
+    background: #238636;
+    border-color: #2ea043;
+    font-weight: 600;
+  }
+  button.run:hover { background: #2ea043; }
+  .status {
+    margin-left: auto;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .status.ok { color: var(--green); }
+  .status.err { color: var(--red); }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 42% 58%;
+    min-height: 0;
+  }
+  .pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-right: 1px solid var(--border);
+  }
+  .pane-header {
+    padding: 8px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  textarea#editor {
+    flex: 1;
+    width: 100%;
+    background: var(--bg);
+    color: var(--text);
+    border: none;
+    outline: none;
+    resize: none;
+    padding: 14px;
+    font-family: var(--mono);
+    font-size: 13.5px;
+    line-height: 1.55;
+    tab-size: 2;
+  }
+  .tabs {
+    display: flex;
+    gap: 4px;
+    background: var(--panel);
+    padding: 6px 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .tab {
+    padding: 7px 14px;
+    font-size: 13px;
+    color: var(--muted);
+    border-radius: 6px 6px 0 0;
+    border: 1px solid transparent;
+    border-bottom: none;
+    cursor: pointer;
+    user-select: none;
+  }
+  .tab.active {
+    background: var(--bg);
+    color: var(--text);
+    border-color: var(--border);
+    font-weight: 600;
+  }
+  .tab-content {
+    flex: 1;
+    overflow: auto;
+    padding: 14px;
+    min-height: 0;
+  }
+  .pass-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .pass-pill {
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .pass-pill.changed { border-color: var(--accent); }
+  .pass-pill.active { background: #1f6feb; border-color: #58a6ff; color: #fff; }
+  .pass-pill .delta { color: var(--green); margin-left: 4px; }
+  .pass-pill.active .delta { color: #d2f4d3; }
+  pre.code {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre;
+    overflow-x: auto;
+  }
+  .diff-add { background: rgba(63, 185, 80, 0.16); display: block; }
+  .diff-del { background: rgba(248, 81, 73, 0.16); color: #ffa198; display: block; }
+  .cfg-wrap { overflow: auto; }
+  .ra-fn { margin-bottom: 20px; }
+  .ra-title { font-family: var(--mono); font-size: 13px; color: var(--accent); margin-bottom: 8px; }
+  .ra-row {
+    display: grid;
+    grid-template-columns: 70px 90px 1fr;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 5px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .ra-track {
+    position: relative;
+    height: 18px;
+    background: var(--panel-alt);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .ra-bar {
+    position: absolute;
+    top: 2px;
+    height: 14px;
+    border-radius: 3px;
+    font-size: 10px;
+    line-height: 14px;
+    padding: 0 4px;
+    color: #0f1117;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .badge-call { color: var(--amber); font-size: 11px; margin-left: 4px; }
+  .error-box {
+    background: rgba(248, 81, 73, 0.12);
+    border: 1px solid var(--red);
+    color: #ffa198;
+    padding: 12px;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 13px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">cc98 <span>Compiler Playground</span></div>
+  <select id="examples" title="Load Example"></select>
+  <select id="optLevel" title="Optimization Level">
+    <option value="0">-O0 (No Opt)</option>
+    <option value="1">-O1 (SSA mem2reg + ConstFold)</option>
+    <option value="2" selected>-O2 (+ GVN / Multi-Pass)</option>
+  </select>
+  <select id="target" title="Target Architecture">
+    <option value="x86_64" selected>x86-64 (SysV ABI)</option>
+    <option value="rv64">RISC-V 64 (LP64)</option>
+  </select>
+  <button class="primary" id="compileBtn">Compile</button>
+  <button class="run" id="runBtn">Run Native (x86-64)</button>
+  <div class="status" id="status">Ready (Ctrl+Enter to compile)</div>
+</header>
+
+<main>
+  <section class="pane">
+    <div class="pane-header">C Source Input</div>
+    <textarea id="editor" spellcheck="false"></textarea>
+  </section>
+
+  <section class="pane" style="border-right:none">
+    <div class="tabs">
+      <div class="tab active" data-tab="passes">Pass Pipeline & SSA IR</div>
+      <div class="tab" data-tab="cfg">CFG Graph</div>
+      <div class="tab" data-tab="regalloc">Live Intervals (RegAlloc)</div>
+      <div class="tab" data-tab="asm">Target Assembly</div>
+    </div>
+    <div class="tab-content" id="output"></div>
+  </section>
+</main>
+
+<script>
+const EXAMPLES = {
+  "Iterative Fib + GVN (Phi Cycle)": `int fib_iter(int n) {
+  int a = 0;
+  int b = 1;
+  for (int i = 0; i < n; i++) {
+    int next = a + b;
+    a = b;
+    b = next;
+  }
+  return a;
+}
+
+int gvn_check(int x, int y) {
+  int p = (x + y) * (x + y);
+  int q = (y + x) * (x + y);
+  return p - q;
+}
+
+int main() {
+  return fib_iter(11) + gvn_check(7, 13);
+}`,
+  "D-1 Constant Folding": `int main() {
+  int a = 0x33;
+  int b = 100;
+  int c = 015;
+  if (a > b) {
+    c = c + 0xa5;
+  } else {
+    c = c + 077;
+  }
+  return c;
+}`,
+  "2D Matrix Sum": `int sum_mat(int m[3][3]) {
+  int s = 0;
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      s += m[i][j];
+    }
+  }
+  return s;
+}
+
+int main() {
+  int a[3][3];
+  int v = 1;
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      a[i][j] = v;
+      v++;
+    }
+  }
+  return sum_mat(a);
+}`,
+  "Recursive Fibonacci": `int fib(int n) {
+  if (n <= 1) return n;
+  return fib(n - 1) + fib(n - 2);
+}
+
+int main() {
+  return fib(10);
+}`,
+  "Pointers & Escape Analysis": `int swap_add(int* p, int* q) {
+  int tmp = *p;
+  *p = *q;
+  *q = tmp;
+  return *p * 2 + *q;
+}
+
+int main() {
+  int a = 6;
+  int b = 12;
+  return swap_add(&a, &b);
+}`
+};
+
+const PALETTE = ["#58a6ff","#3fb950","#d29922","#bc8cff","#39c5cf","#f778ba","#ffa657","#79c0ff","#56d364","#e3b341","#d2a8ff"];
+
+const editor = document.getElementById("editor");
+const examplesSel = document.getElementById("examples");
+const optSel = document.getElementById("optLevel");
+const targetSel = document.getElementById("target");
+const statusEl = document.getElementById("status");
+const outputEl = document.getElementById("output");
+
+let activeTab = "passes";
+let selectedPassIdx = 0;
+let lastData = null;
+
+Object.keys(EXAMPLES).forEach((name) => {
+  const opt = document.createElement("option");
+  opt.value = name;
+  opt.textContent = name;
+  examplesSel.appendChild(opt);
+});
+editor.value = EXAMPLES[Object.keys(EXAMPLES)[0]];
+
+examplesSel.addEventListener("change", () => {
+  editor.value = EXAMPLES[examplesSel.value];
+  compile();
+});
+
+document.querySelectorAll(".tab").forEach((el) => {
+  el.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+    el.classList.add("active");
+    activeTab = el.dataset.tab;
+    render();
+  });
+});
+
+editor.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    compile();
+  }
+});
+
+document.getElementById("compileBtn").addEventListener("click", compile);
+optSel.addEventListener("change", compile);
+targetSel.addEventListener("change", compile);
+
+document.getElementById("runBtn").addEventListener("click", async () => {
+  statusEl.className = "status";
+  statusEl.textContent = "Running native x86-64...";
+  const res = await fetch("/api/run", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code: editor.value, optLevel: Number(optSel.value) }),
+  });
+  const data = await res.json();
+  if (data.ok) {
+    statusEl.className = "status ok";
+    statusEl.textContent = `Executed natively: exit code = ${data.exitCode}`;
+  } else {
+    statusEl.className = "status err";
+    statusEl.textContent = `Run failed: ${data.error}`;
+  }
+});
+
+async function compile() {
+  statusEl.className = "status";
+  statusEl.textContent = "Compiling...";
+  try {
+    const res = await fetch("/api/compile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: editor.value,
+        optLevel: Number(optSel.value),
+        target: targetSel.value,
+      }),
+    });
+    const data = await res.json();
+    lastData = data;
+    if (!data.ok) {
+      statusEl.className = "status err";
+      statusEl.textContent = "Compile error";
+      outputEl.innerHTML = `<div class="error-box">${escapeHtml(data.error)}</div>`;
+      return;
+    }
+    selectedPassIdx = data.passes.length - 1;
+    const firstInsts = data.passes[0]?.instsAfter ?? 0;
+    const finalInsts = data.passes[data.passes.length - 1]?.instsAfter ?? 0;
+    statusEl.className = "status ok";
+    statusEl.textContent = `OK | ${data.target} -O${data.optLevel} | IR: ${firstInsts} -> ${finalInsts} insts`;
+    render();
+  } catch (err) {
+    statusEl.className = "status err";
+    statusEl.textContent = "Server error";
+    outputEl.innerHTML = `<div class="error-box">${escapeHtml(String(err))}</div>`;
+  }
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function render() {
+  if (!lastData || !lastData.ok) return;
+  if (activeTab === "passes") renderPasses();
+  else if (activeTab === "cfg") renderCFG();
+  else if (activeTab === "regalloc") renderRegAlloc();
+  else if (activeTab === "asm") renderAsm();
+}
+
+function renderPasses() {
+  const passes = lastData.passes;
+  let html = `<div class="pass-bar">`;
+  passes.forEach((p, idx) => {
+    const cls = ["pass-pill", p.changed ? "changed" : "", idx === selectedPassIdx ? "active" : ""].join(" ");
+    const delta = idx === 0 ? `${p.instsAfter}` : `${p.instsBefore}→${p.instsAfter}`;
+    html += `<div class="${cls}" data-idx="${idx}">${escapeHtml(p.name)}<span class="delta">${delta}</span></div>`;
+  });
+  html += `</div>`;
+
+  const curIR = passes[selectedPassIdx]?.ir || "";
+  const prevIR = selectedPassIdx > 0 ? (passes[selectedPassIdx - 1]?.ir || "") : null;
+
+  if (prevIR === null) {
+    html += `<pre class="code">${escapeHtml(curIR)}</pre>`;
+  } else {
+    const prevSet = new Set(prevIR.split("\n"));
+    const curLines = curIR.split("\n");
+    const rendered = curLines.map((line) => {
+      const esc = escapeHtml(line);
+      if (line.trim() && !prevSet.has(line)) return `<span class="diff-add">${esc}</span>`;
+      return esc + "\n";
+    }).join("");
+    html += `<pre class="code">${rendered}</pre>`;
+  }
+
+  outputEl.innerHTML = html;
+  outputEl.querySelectorAll(".pass-pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      selectedPassIdx = Number(pill.dataset.idx);
+      renderPasses();
+    });
+  });
+}
+
+function renderCFG() {
+  let html = `<div class="cfg-wrap">`;
+  for (const fn of lastData.cfg) {
+    html += `<div class="ra-title">@${escapeHtml(fn.name)} (${fn.blocks.length} basic blocks)</div>`;
+    const boxW = 300;
+    const padX = 40;
+    const padY = 44;
+    const cols = Math.min(2, fn.blocks.length);
+    const positions = {};
+    let yCursor = 20;
+    let maxH = 0;
+
+    fn.blocks.forEach((bb, idx) => {
+      const col = idx % cols;
+      const h = 34 + bb.insts.length * 17;
+      if (col === 0 && idx > 0) yCursor = maxH + padY;
+      const x = 20 + col * (boxW + padX);
+      const y = yCursor;
+      positions[bb.name] = { x, y, w: boxW, h };
+      maxH = Math.max(maxH, y + h);
+    });
+
+    const svgW = 40 + cols * boxW + (cols - 1) * padX;
+    const svgH = maxH + 40;
+    let svg = `<svg width="${svgW}" height="${svgH}" style="background:#12151d;border:1px solid #2a3040;border-radius:8px;margin-bottom:18px">`;
+    svg += `<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e"/></marker></defs>`;
+
+    for (const bb of fn.blocks) {
+      const from = positions[bb.name];
+      for (const edge of bb.edges) {
+        const to = positions[edge.target];
+        if (!to) continue;
+        const x1 = from.x + from.w / 2;
+        const y1 = from.y + from.h;
+        const x2 = to.x + to.w / 2;
+        const y2 = to.y;
+        const color = edge.label === "T" ? "#3fb950" : edge.label === "F" ? "#f85149" : "#8b949e";
+        const midY = (y1 + y2) / 2;
+        const path = y2 > y1
+          ? `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`
+          : `M ${from.x + from.w} ${from.y + from.h/2} C ${from.x + from.w + 35} ${from.y}, ${to.x + to.w + 35} ${to.y}, ${to.x + to.w} ${to.y + 14}`;
+        svg += `<path d="${path}" fill="none" stroke="${color}" stroke-width="1.6" marker-end="url(#arr)"/>`;
+        if (edge.label) {
+          svg += `<text x="${(x1+x2)/2 + 6}" y="${midY}" fill="${color}" font-size="11" font-family="monospace">${edge.label}</text>`;
+        }
+      }
+    }
+
+    for (const bb of fn.blocks) {
+      const p = positions[bb.name];
+      svg += `<rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="6" fill="#161922" stroke="#388bfd" stroke-width="1.2"/>`;
+      svg += `<text x="${p.x + 10}" y="${p.y + 18}" fill="#58a6ff" font-size="12" font-weight="bold" font-family="monospace">${escapeHtml(bb.name)}:</text>`;
+      bb.insts.forEach((inst, i) => {
+        const text = inst.length > 38 ? inst.slice(0, 35) + "..." : inst;
+        svg += `<text x="${p.x + 12}" y="${p.y + 36 + i * 17}" fill="#e6edf3" font-size="11" font-family="monospace">${escapeHtml(text)}</text>`;
+      });
+    }
+    svg += `</svg>`;
+    html += svg;
+  }
+  html += `</div>`;
+  outputEl.innerHTML = html;
+}
+
+function renderRegAlloc() {
+  let html = "";
+  for (const fn of lastData.regalloc) {
+    html += `<div class="ra-fn">`;
+    html += `<div class="ra-title">@${escapeHtml(fn.name)} — ${fn.inRegs} in regs (${fn.numRegs} available), ${fn.spilled} spilled</div>`;
+    if (fn.intervals.length === 0) {
+      html += `<div style="color:var(--muted);font-size:12px">No virtual registers allocated (folded to constant).</div></div>`;
+      continue;
+    }
+    let minP = 0, maxP = 1;
+    const regColorMap = {};
+    let colorIdx = 0;
+    for (const iv of fn.intervals) {
+      minP = Math.min(minP, iv.start);
+      maxP = Math.max(maxP, iv.end);
+      if (iv.reg !== "SPILL" && !regColorMap[iv.reg]) {
+        regColorMap[iv.reg] = PALETTE[colorIdx++ % PALETTE.length];
+      }
+    }
+    const span = Math.max(1, maxP - minP + 1);
+    for (const iv of fn.intervals) {
+      const leftPct = ((iv.start - minP) / span) * 100;
+      const widthPct = Math.max(3, ((iv.end - iv.start + 1) / span) * 100);
+      const color = iv.reg === "SPILL" ? "#f85149" : regColorMap[iv.reg];
+      const badge = iv.crossesCall ? `<span class="badge-call" title="Crosses call">★</span>` : "";
+      html += `<div class="ra-row">
+        <div>%${iv.vreg}${badge}</div>
+        <div style="color:${color}">${escapeHtml(iv.reg)}</div>
+        <div class="ra-track">
+          <div class="ra-bar" style="left:${leftPct}%;width:${widthPct}%;background:${color}">[${iv.start}, ${iv.end}]</div>
+        </div>
+      </div>`;
+    }
+    html += `</div>`;
+  }
+  outputEl.innerHTML = html;
+}
+
+function renderAsm() {
+  const lines = (lastData.asm || "").split("\n");
+  const numbered = lines.map((l, i) => `${String(i + 1).padStart(4, " ")} | ${escapeHtml(l)}`).join("\n");
+  outputEl.innerHTML = `<pre class="code">${numbered}</pre>`;
+}
+
+compile();
+</script>
+</body>
+</html>

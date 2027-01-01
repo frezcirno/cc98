@@ -62,6 +62,11 @@ echo $?   # 76
 
 # Target RISC-V 64 (LP64 ABI)
 ./translator -O2 --target=rv64 -o out_rv64.s test/inputs/C-1.cmm
+# 5. Export full compilation trace as JSON (passes, CFG, live intervals, asm)
+./translator -O2 --target=x86_64 --emit-json test/inputs/C-1.cmm > trace.json
+
+# 6. Launch interactive Compiler Playground (http://127.0.0.1:8098)
+make playground
 ```
 
 ### Running End-to-End Tests
@@ -96,6 +101,4 @@ make test
 - **SSA Middle-End (`src/opt/`)**: Cooper-Harvey-Kennedy Dominator Tree + Dominance Frontier, `mem2reg` SSA construction (with address-taken escape detection), `SimplifyCFG`, `ConstFoldDCE` (constant folding, algebraic identities, trivial phi & copy propagation, DCE), Dominator-scoped `GVN` (with commutativity normalization), `PhiElim` (critical edge splitting + cycle-safe parallel copy lowering), `PassManager` (`-O0/-O1/-O2`, `--print-after-all`, `--pass-stats`)
 
 - **Register Allocation & Multi-Target (`src/backend/`)**: Iterative Liveness Analysis, Linear Scan Register Allocation with stack spilling (`--dump-regalloc`), **x86-64** (System V AMD64 ABI, `%rbx/%r12-%r15`) and **RISC-V 64** (`--target=rv64`, LP64 ABI, `s1-s11`)
-
-### Roadmap (Next Phase)
-- **Phase 4**: Clang-style source diagnostics, `--emit-json` compilation trace export, and interactive Compiler Explorer-style Web Playground
+- **Observability & Interactive Playground (`playground/`)**: `--emit-json` full-pipeline trace exporter + zero-dependency web Playground (`make playground`) featuring Pass-by-Pass SSA IR diff, interactive SVG CFG graph, Live Intervals Gantt chart, target assembly viewer, and native x86-64 execution

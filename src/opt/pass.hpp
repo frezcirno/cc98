@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,7 @@ struct PassRecord {
   size_t instsBefore = 0;
   size_t instsAfter = 0;
   bool changed = false;
+  std::string irSnapshot;
 };
 
 class PassManager {
@@ -29,6 +31,7 @@ class PassManager {
 
   void setPrintAfterAll(bool v) { printAfterAll_ = v; }
   void setVerifyAfterEach(bool v) { verifyAfterEach_ = v; }
+  void setCaptureSnapshots(bool v) { captureSnapshots_ = v; }
 
   const std::vector<PassRecord>& records() const { return records_; }
 
@@ -47,7 +50,13 @@ class PassManager {
         }
       }
       size_t after = countInsts(mod);
-      records_.push_back({pass->name(), before, after, changed});
+      std::string snap;
+      if (captureSnapshots_) {
+        std::ostringstream oss;
+        ir::printModule(mod, oss);
+        snap = oss.str();
+      }
+      records_.push_back({pass->name(), before, after, changed, std::move(snap)});
       anyChanged |= changed;
 
       if (printAfterAll_) {
@@ -80,6 +89,7 @@ class PassManager {
   std::vector<PassRecord> records_;
   bool printAfterAll_ = false;
   bool verifyAfterEach_ = true;
+  bool captureSnapshots_ = false;
 };
 
 }  // namespace cc98::opt

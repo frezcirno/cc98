@@ -22,8 +22,12 @@ class RV64CodeGen {
   };
 
   void setDumpRegAlloc(bool v) { dumpRegAlloc_ = v; }
+  const std::vector<std::pair<std::string, RegAllocResult>>& allRegAlloc() const {
+    return allRegAlloc_;
+  }
 
   void emitModule(const ir::Module& mod, std::ostream& os) {
+    allRegAlloc_.clear();
     if (!mod.globals.empty()) {
       os << ".section .data\n";
       os << ".align 3\n";
@@ -92,6 +96,7 @@ class RV64CodeGen {
 
   void emitFunction(const ir::Function& fn, std::ostream& os) {
     ra_ = LinearScanAllocator::allocate(fn, kNumAllocRegs);
+    allRegAlloc_.push_back({fn.name, ra_});
     if (dumpRegAlloc_) {
       LinearScanAllocator::dump(fn, ra_, kAllocRegs, std::cerr);
     }
@@ -394,6 +399,7 @@ class RV64CodeGen {
 
   bool dumpRegAlloc_ = false;
   RegAllocResult ra_;
+  std::vector<std::pair<std::string, RegAllocResult>> allRegAlloc_;
   std::vector<int> savedRegs_;
   int frameSize_ = 0;
   std::unordered_map<int, int> spillOffset_;

@@ -1,5 +1,7 @@
 
 build/
+__pycache__/
+*.pyc
 *.o
 *.yy.c[pp]?
 *.tab.c[pp]?

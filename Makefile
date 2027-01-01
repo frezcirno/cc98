@@ -27,7 +27,7 @@ GEN_LEXER = $(BUILD_DIR)/lexer.yy.cpp
 GEN_PARSER = $(BUILD_DIR)/parser.tab.cpp
 GEN_PARSER_H = $(BUILD_DIR)/parser.tab.hpp
 
-.PHONY: all test graph clean
+.PHONY: all test playground graph clean
 all: scanner parser translator
 
 $(BUILD_DIR):
@@ -50,6 +50,9 @@ translator: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/transla
 
 test: translator
 	bash test/run_tests.sh
+
+playground: translator
+	python3 playground/server.py
 
 graph: src/frontend/parser.ypp | $(BUILD_DIR)
 	bison -v $(BSFLAGS) --graph=$(BUILD_DIR)/parser.dot -o $(GEN_PARSER) $<
