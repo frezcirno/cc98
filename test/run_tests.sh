@@ -430,6 +430,35 @@ else
   FAIL=$((FAIL + 1))
 fi
 
+# 23. Verify SCCP (cross-loop constant propagation) & MemOpt (store-to-load forwarding + DSE)
+run_inline "sccp_and_mem_opt" 64 '
+int main() {
+  int x = 8;
+  int arr[4];
+  arr[0] = 99;
+  arr[0] = x * 8;
+  int r = arr[0];
+  int flag = 1;
+  int y = 0;
+  if (flag) {
+    y = r;
+  } else {
+    y = 123;
+  }
+  return y;
+}
+'
+
+# 24. Verify frameless leaf function emits no pushq %rbp on D-1.cmm -O2
+if "$TRANSLATOR" -O2 "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "movq \$76, %rax" && \
+   ! "$TRANSLATOR" -O2 "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "pushq %rbp"; then
+  echo "[PASS] frameless_leaf_x86"
+  PASS=$((PASS + 1))
+else
+  echo "[FAIL] frameless_leaf_x86"
+  FAIL=$((FAIL + 1))
+fi
+
 echo "----------------------------------------"
 echo "Passed: $PASS, Failed: $FAIL"
 [ "$FAIL" -eq 0 ]

@@ -83,13 +83,22 @@ make test
 | :--- | :--- |
 | `src/frontend/` | Flex lexer (`lexer.l`), Bison C11 grammar (`parser.ypp` with `typedef` tracking), AST (`ast.hpp`, `ast_printer.hpp`), type system (`type.hpp`), and `Sema` (`sema.hpp`: struct layouts, typedefs, const eval) |
 | `src/ir/` | SSA-ready IR (`ir.hpp`/`ir.cpp`), `AST -> IR` lowering (`irgen.hpp`), CFG `.dot` & JSON trace exporter (`json_export.hpp`), and `IRVerifier` |
-| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp`), Function Inlining (`inline.hpp`), and `PhiElim` |
-| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp`), x86-64 backend (`x86_64/codegen.hpp`), and RISC-V 64 backend (`rv64/codegen.hpp`) with branch fusion & fallthrough elimination |
+| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SCCP` (`sccp.hpp`), `MemOpt` (`mem_opt.hpp`: store-to-load forwarding & DSE), `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp`), Function Inlining (`inline.hpp`), and `PhiElim` |
+| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp`), x86-64 backend (`x86_64/codegen.hpp`: frameless leaf, `leaq` GEP, branch fusion), and RISC-V 64 backend (`rv64/codegen.hpp`: 12-bit imm ops, frameless leaf, fused branches) |
 | `tools/` | `scanner`, `parser`, and `translator` CLI drivers (supports `--preprocess` via `gcc -E`) |
 | `playground/` | Zero-dependency interactive Compiler Playground (`server.py` + `index.html`) |
+| `bench/` | Automated x86-64 benchmark suite comparing `cc98 -O0/-O2` vs `gcc -O0/-O1` (`make bench`) |
 | `docs/` | Architecture and IR specification (`docs/architecture.md`) |
-| `test/` | Sample `.cmm` inputs and `run_tests.sh` end-to-end test suite (40 checks, x86-64 + optional QEMU RV64) |
+| `test/` | Sample `.cmm` inputs and `run_tests.sh` end-to-end test suite (43 checks, x86-64 + optional QEMU RV64) |
 | `.github/workflows/` | GitHub Actions CI running full x86-64 + QEMU RV64 test suite on every push/PR |
+
+## Benchmarks (`make bench`, Linux x86-64)
+
+| Benchmark | cc98 -O0 | cc98 -O2 | gcc -O0 | gcc -O1 |
+| :--- | :--- | :--- | :--- | :--- |
+| `fib35` | 62 ins / 50.8ms | 54 ins / 48.8ms | 41 ins / 31.2ms | 35 ins / 26.3ms |
+| `primes` | 109 ins / 3.9ms | 109 ins / 3.4ms | 56 ins / 3.0ms | 49 ins / 3.0ms |
+| `loop_licm` | 140 ins / 14.8ms | 125 ins / 10.1ms | 54 ins / 10.2ms | 37 ins / 0.4ms |
 
 ## Feature Status
 

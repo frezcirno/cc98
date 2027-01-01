@@ -104,16 +104,31 @@ class X86CodeGen {
     int alignedTotal = ((localTop + 15) / 16) * 16;
     int subBytes = alignedTotal - savedBytes_;
 
+    bool hasCall = false;
+    for (const auto& bb : fn.blocks) {
+      for (const auto& inst : bb->insts) {
+        if (inst->op == ir::Opcode::Call) {
+          hasCall = true;
+          break;
+        }
+      }
+      if (hasCall) break;
+    }
+    frameless_ = !hasCall && savedRegs_.empty() && allocaOffset_.empty() && spillOffset_.empty() &&
+                 fn.params.size() <= 6;
+
     os << ".globl " << fn.name << "\n";
     os << ".type " << fn.name << ", @function\n";
     os << fn.name << ":\n";
-    os << "  pushq %rbp\n";
-    os << "  movq %rsp, %rbp\n";
-    for (int r : savedRegs_) {
-      os << "  pushq " << kAllocRegs[r] << "\n";
-    }
-    if (subBytes > 0) {
-      os << "  subq $" << subBytes << ", %rsp\n";
+    if (!frameless_) {
+      os << "  pushq %rbp\n";
+      os << "  movq %rsp, %rbp\n";
+      for (int r : savedRegs_) {
+        os << "  pushq " << kAllocRegs[r] << "\n";
+      }
+      if (subBytes > 0) {
+        os << "  subq $" << subBytes << ", %rsp\n";
+      }
     }
 
     // Move incoming System V AMD64 ABI parameters to their allocated reg or spill slot
@@ -308,19 +323,41 @@ class X86CodeGen {
       case ir::Opcode::Gep: {
         const char* dstPhys = physRegOfVReg(inst.result);
         const char* rhsPhys = physRegOf(inst.args[1]);
-        const char* target = (dstPhys && (!rhsPhys || std::string(dstPhys) != rhsPhys)) ? dstPhys : "%rax";
-        loadOperand(inst.args[0], target, os);
+        const char* basePhys = physRegOf(inst.args[0]);
         if (inst.args[1].isImm() && fitsImm32(inst.args[1].imm * inst.gepStride)) {
           int64_t off = inst.args[1].imm * inst.gepStride;
-          if (off != 0) os << "  addq $" << off << ", " << target << "\n";
-        } else {
-          loadOperand(inst.args[1], "%rcx", os);
-          if (inst.gepStride != 1) {
-            os << "  imulq $" << inst.gepStride << ", %rcx, %rcx\n";
+          const char* target = dstPhys ? dstPhys : "%rax";
+          if (basePhys && off != 0) {
+            os << "  leaq " << off << "(" << basePhys << "), " << target << "\n";
+          } else {
+            loadOperand(inst.args[0], target, os);
+            if (off != 0) os << "  addq $" << off << ", " << target << "\n";
           }
+          if (!dstPhys) storeVReg(inst.result, target, os);
+        } else if (inst.gepStride == 1 || inst.gepStride == 2 || inst.gepStride == 4 ||
+                   inst.gepStride == 8) {
+          const char* b = basePhys;
+          if (!b) {
+            loadOperand(inst.args[0], "%rax", os);
+            b = "%rax";
+          }
+          const char* idx = rhsPhys;
+          if (!idx) {
+            loadOperand(inst.args[1], "%rcx", os);
+            idx = "%rcx";
+          }
+          const char* target = dstPhys ? dstPhys : "%rax";
+          os << "  leaq (" << b << ", " << idx << ", " << inst.gepStride << "), " << target << "\n";
+          if (!dstPhys) storeVReg(inst.result, target, os);
+        } else {
+          const char* target =
+              (dstPhys && (!rhsPhys || std::string(dstPhys) != rhsPhys)) ? dstPhys : "%rax";
+          loadOperand(inst.args[0], target, os);
+          loadOperand(inst.args[1], "%rcx", os);
+          os << "  imulq $" << inst.gepStride << ", %rcx, %rcx\n";
           os << "  addq %rcx, " << target << "\n";
+          if (target != dstPhys) storeVReg(inst.result, target, os);
         }
-        if (target != dstPhys) storeVReg(inst.result, target, os);
         break;
       }
       case ir::Opcode::Add:
@@ -329,9 +366,21 @@ class X86CodeGen {
       case ir::Opcode::Sub:
         emitBinOpX86("subq", inst, os);
         break;
-      case ir::Opcode::Mul:
-        emitBinOpX86("imulq", inst, os);
+      case ir::Opcode::Mul: {
+        // Strength-reduce multiply by power-of-2 constant into salq
+        if (inst.args[1].isImm() && inst.args[1].imm > 1 &&
+            (inst.args[1].imm & (inst.args[1].imm - 1)) == 0) {
+          int shift = __builtin_ctzll(static_cast<unsigned long long>(inst.args[1].imm));
+          const char* dstPhys = physRegOfVReg(inst.result);
+          const char* target = dstPhys ? dstPhys : "%rax";
+          loadOperand(inst.args[0], target, os);
+          os << "  salq $" << shift << ", " << target << "\n";
+          if (!dstPhys) storeVReg(inst.result, target, os);
+        } else {
+          emitBinOpX86("imulq", inst, os);
+        }
         break;
+      }
       case ir::Opcode::SDiv: {
         loadOperand(inst.args[0], "%rax", os);
         const char* rhsReg = physRegOf(inst.args[1]);
@@ -483,14 +532,16 @@ class X86CodeGen {
         if (!inst.args.empty()) {
           loadOperand(inst.args[0], "%rax", os);
         }
-        if (savedBytes_ > 0) {
-          os << "  leaq -" << savedBytes_ << "(%rbp), %rsp\n";
-          for (auto it = savedRegs_.rbegin(); it != savedRegs_.rend(); ++it) {
-            os << "  popq " << kAllocRegs[*it] << "\n";
+        if (!frameless_) {
+          if (savedBytes_ > 0) {
+            os << "  leaq -" << savedBytes_ << "(%rbp), %rsp\n";
+            for (auto it = savedRegs_.rbegin(); it != savedRegs_.rend(); ++it) {
+              os << "  popq " << kAllocRegs[*it] << "\n";
+            }
+            os << "  popq %rbp\n";
+          } else {
+            os << "  leave\n";
           }
-          os << "  popq %rbp\n";
-        } else {
-          os << "  leave\n";
         }
         os << "  ret\n";
         break;
@@ -525,6 +576,7 @@ class X86CodeGen {
   }
 
   bool dumpRegAlloc_ = false;
+  bool frameless_ = false;
   RegAllocResult ra_;
   std::vector<std::pair<std::string, RegAllocResult>> allRegAlloc_;
   std::vector<int> savedRegs_;

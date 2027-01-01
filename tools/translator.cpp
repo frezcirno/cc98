@@ -18,10 +18,12 @@
 #include "json_export.hpp"
 #include "licm.hpp"
 #include "mem2reg.hpp"
+#include "mem_opt.hpp"
 #include "parser.tab.hpp"
 #include "pass.hpp"
 #include "phi_elim.hpp"
 #include "rv64/codegen.hpp"
+#include "sccp.hpp"
 #include "simplify_cfg.hpp"
 #include "x86_64/codegen.hpp"
 
@@ -173,10 +175,13 @@ int main(int argc, char** argv) {
     if (optLevel >= 2) {
       pm.addPass(std::make_unique<cc98::opt::InlinePass>());
       pm.addPass(std::make_unique<cc98::opt::Mem2RegPass>());
+      pm.addPass(std::make_unique<cc98::opt::SCCPPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
+      pm.addPass(std::make_unique<cc98::opt::MemOptPass>());
       pm.addPass(std::make_unique<cc98::opt::GVNPass>());
       pm.addPass(std::make_unique<cc98::opt::LICMPass>());
+      pm.addPass(std::make_unique<cc98::opt::SCCPPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());

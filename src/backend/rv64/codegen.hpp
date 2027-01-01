@@ -148,25 +148,39 @@ class RV64CodeGen {
 
     frameSize_ = ((localTop + 15) / 16) * 16;
 
+    bool hasCall = false;
+    for (const auto& bb : fn.blocks) {
+      for (const auto& inst : bb->insts) {
+        if (inst->op == ir::Opcode::Call) {
+          hasCall = true;
+          break;
+        }
+      }
+      if (hasCall) break;
+    }
+    frameless_ = !hasCall && savedRegs_.empty() && allocaOffset_.empty() && spillOffset_.empty() &&
+                 fn.params.size() <= 8;
+
     os << ".globl " << fn.name << "\n";
     os << ".type " << fn.name << ", @function\n";
     os << fn.name << ":\n";
-    emitAdjustSp(-frameSize_, os);
-    // Temporarily compute s0 = sp + frameSize_ using t0
-    if (frameSize_ <= 2047) {
-      os << "  sd ra, " << (frameSize_ - 8) << "(sp)\n";
-      os << "  sd s0, " << (frameSize_ - 16) << "(sp)\n";
-      os << "  addi s0, sp, " << frameSize_ << "\n";
-    } else {
-      os << "  li t0, " << frameSize_ << "\n";
-      os << "  add t0, sp, t0\n";
-      os << "  sd ra, -8(t0)\n";
-      os << "  sd s0, -16(t0)\n";
-      os << "  mv s0, t0\n";
-    }
+    if (!frameless_) {
+      emitAdjustSp(-frameSize_, os);
+      if (frameSize_ <= 2047) {
+        os << "  sd ra, " << (frameSize_ - 8) << "(sp)\n";
+        os << "  sd s0, " << (frameSize_ - 16) << "(sp)\n";
+        os << "  addi s0, sp, " << frameSize_ << "\n";
+      } else {
+        os << "  li t0, " << frameSize_ << "\n";
+        os << "  add t0, sp, t0\n";
+        os << "  sd ra, -8(t0)\n";
+        os << "  sd s0, -16(t0)\n";
+        os << "  mv s0, t0\n";
+      }
 
-    for (size_t i = 0; i < savedRegs_.size(); ++i) {
-      emitStoreFp(kAllocRegs[savedRegs_[i]], 24 + static_cast<int>(i) * 8, os);
+      for (size_t i = 0; i < savedRegs_.size(); ++i) {
+        emitStoreFp(kAllocRegs[savedRegs_[i]], 24 + static_cast<int>(i) * 8, os);
+      }
     }
 
     // Move incoming LP64 parameters (a0..a7, then 0(s0), 8(s0), ...)
@@ -269,7 +283,10 @@ class RV64CodeGen {
     }
   }
 
+  static bool fitsImm12(int64_t v) { return v >= -2048 && v <= 2047; }
+
   const char* resolveSrc(const ir::Operand& op, const char* scratch, std::ostream& os) {
+    if (op.isImm() && op.imm == 0) return "x0";
     if (op.isVReg() && !allocaOffset_.count(op.vreg)) {
       auto it = ra_.regOf.find(op.vreg);
       if (it != ra_.regOf.end()) return kAllocRegs[it->second];
@@ -290,10 +307,17 @@ class RV64CodeGen {
     }
   }
 
-  void emitBinOpRV(const char* mnem, const ir::Inst& inst, std::ostream& os) {
+  void emitBinOpRV(const char* mnem, const ir::Inst& inst, std::ostream& os,
+                   const char* immMnem = nullptr) {
+    const char* rd = resolveDst(inst.result);
+    if (immMnem && inst.args[1].isImm() && fitsImm12(inst.args[1].imm)) {
+      const char* r0 = resolveSrc(inst.args[0], "t0", os);
+      os << "  " << immMnem << " " << rd << ", " << r0 << ", " << inst.args[1].imm << "\n";
+      finishDst(inst.result, rd, os);
+      return;
+    }
     const char* r0 = resolveSrc(inst.args[0], "t0", os);
     const char* r1 = resolveSrc(inst.args[1], "t1", os);
-    const char* rd = resolveDst(inst.result);
     os << "  " << mnem << " " << rd << ", " << r0 << ", " << r1 << "\n";
     finishDst(inst.result, rd, os);
   }
@@ -344,16 +368,36 @@ class RV64CodeGen {
         finishDst(inst.result, rd, os);
         break;
       }
-      case ir::Opcode::Add: emitBinOpRV("add", inst, os); break;
-      case ir::Opcode::Sub: emitBinOpRV("sub", inst, os); break;
-      case ir::Opcode::Mul: emitBinOpRV("mul", inst, os); break;
+      case ir::Opcode::Add: emitBinOpRV("add", inst, os, "addi"); break;
+      case ir::Opcode::Sub:
+        if (inst.args[1].isImm() && fitsImm12(-inst.args[1].imm)) {
+          const char* r0 = resolveSrc(inst.args[0], "t0", os);
+          const char* rd = resolveDst(inst.result);
+          os << "  addi " << rd << ", " << r0 << ", " << (-inst.args[1].imm) << "\n";
+          finishDst(inst.result, rd, os);
+        } else {
+          emitBinOpRV("sub", inst, os);
+        }
+        break;
+      case ir::Opcode::Mul:
+        if (inst.args[1].isImm() && inst.args[1].imm > 1 &&
+            (inst.args[1].imm & (inst.args[1].imm - 1)) == 0) {
+          int shift = __builtin_ctzll(static_cast<unsigned long long>(inst.args[1].imm));
+          const char* r0 = resolveSrc(inst.args[0], "t0", os);
+          const char* rd = resolveDst(inst.result);
+          os << "  slli " << rd << ", " << r0 << ", " << shift << "\n";
+          finishDst(inst.result, rd, os);
+        } else {
+          emitBinOpRV("mul", inst, os);
+        }
+        break;
       case ir::Opcode::SDiv: emitBinOpRV("div", inst, os); break;
       case ir::Opcode::SRem: emitBinOpRV("rem", inst, os); break;
-      case ir::Opcode::And: emitBinOpRV("and", inst, os); break;
-      case ir::Opcode::Or: emitBinOpRV("or", inst, os); break;
-      case ir::Opcode::Xor: emitBinOpRV("xor", inst, os); break;
-      case ir::Opcode::Shl: emitBinOpRV("sll", inst, os); break;
-      case ir::Opcode::AShr: emitBinOpRV("sra", inst, os); break;
+      case ir::Opcode::And: emitBinOpRV("and", inst, os, "andi"); break;
+      case ir::Opcode::Or: emitBinOpRV("or", inst, os, "ori"); break;
+      case ir::Opcode::Xor: emitBinOpRV("xor", inst, os, "xori"); break;
+      case ir::Opcode::Shl: emitBinOpRV("sll", inst, os, "slli"); break;
+      case ir::Opcode::AShr: emitBinOpRV("sra", inst, os, "srai"); break;
       case ir::Opcode::Neg: {
         const char* r0 = resolveSrc(inst.args[0], "t0", os);
         const char* rd = resolveDst(inst.result);
@@ -429,12 +473,14 @@ class RV64CodeGen {
         if (!inst.args.empty()) {
           loadOperand(inst.args[0], "a0", os);
         }
-        for (size_t i = 0; i < savedRegs_.size(); ++i) {
-          emitLoadFp(kAllocRegs[savedRegs_[i]], 24 + static_cast<int>(i) * 8, os);
+        if (!frameless_) {
+          for (size_t i = 0; i < savedRegs_.size(); ++i) {
+            emitLoadFp(kAllocRegs[savedRegs_[i]], 24 + static_cast<int>(i) * 8, os);
+          }
+          emitLoadFp("ra", 8, os);
+          emitLoadFp("s0", 16, os);
+          emitAdjustSp(frameSize_, os);
         }
-        emitLoadFp("ra", 8, os);
-        emitLoadFp("s0", 16, os);
-        emitAdjustSp(frameSize_, os);
         os << "  ret\n";
         break;
       case ir::Opcode::Call: {
@@ -464,6 +510,7 @@ class RV64CodeGen {
   }
 
   bool dumpRegAlloc_ = false;
+  bool frameless_ = false;
   RegAllocResult ra_;
   std::vector<std::pair<std::string, RegAllocResult>> allRegAlloc_;
   std::vector<int> savedRegs_;
