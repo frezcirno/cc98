@@ -29,5 +29,8 @@ jobs:
       - name: Run external GCC/LLVM/c-testsuite regression gate (502 tests)
         run: make test-external
 
+      - name: Run real-world open-source C99 software tests (jsmn, match.c, base64)
+        run: make test-realworld
+
       - name: Syntax-check Playground server
         run: python3 -m py_compile playground/server.py

@@ -78,6 +78,29 @@ class IRGen {
     }
   }
 
+  // Merge adjacent C99 string literals like `"foo"\n  "bar"` into `"foobar"`.
+  static std::string normalizeStringLiteral(const std::string& raw) {
+    std::string out = "\"";
+    bool inQuotes = false;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      char c = raw[i];
+      if (!inQuotes) {
+        if (c == '"') inQuotes = true;
+      } else {
+        if (c == '\\' && i + 1 < raw.size()) {
+          out.push_back(c);
+          out.push_back(raw[++i]);
+        } else if (c == '"') {
+          inQuotes = false;
+        } else {
+          out.push_back(c);
+        }
+      }
+    }
+    out.push_back('"');
+    return out;
+  }
+
   void genGlobalDecl(NormalDeclaration* n) {
     bool isTypedef = sema_.hasTypedefSpec(n->declSpecs);
     Type* base = sema_.parseFullSpecs(n->declSpecs);
@@ -98,6 +121,10 @@ class IRGen {
           }
         }
       } else {
+        if (sema_.hasExternSpec(n->declSpecs) && !initDecl->initializer) {
+          bindVar(pd.name, {Operand::makeGlobal(pd.name), pd.type, false});
+          continue;
+        }
         GlobalVar* existing = nullptr;
         for (auto& g : mod_->globals) {
           if (g.name == pd.name) {
@@ -110,7 +137,12 @@ class IRGen {
         gv.slots = sema_.typeSlots(pd.type);
         if (initDecl->initializer) {
           if (auto* ei = dyn_cast<ExpressionInitializer>(initDecl->initializer)) {
-            if (auto* u = dyn_cast<UnaryExpressionOnExpr>(ei->expr)) {
+            if (auto* sl = dyn_cast<StringLiteral>(ei->expr)) {
+              std::string label = ".Lstr." + std::to_string(strCounter_++);
+              mod_->strings.push_back({label, normalizeStringLiteral(sl->val)});
+              gv.initSym = label;
+              gv.hasInit = true;
+            } else if (auto* u = dyn_cast<UnaryExpressionOnExpr>(ei->expr)) {
               if (u->op == UnaryExpressionOnExpr::U_ADDR_OP) {
                 if (auto* id = dyn_cast<Identifier>(u->expr)) {
                   gv.initSym = id->name;
@@ -672,7 +704,7 @@ class IRGen {
     }
     if (auto* sl = dyn_cast<StringLiteral>(e)) {
       std::string label = ".Lstr." + std::to_string(strCounter_++);
-      mod_->strings.push_back({label, sl->val});
+      mod_->strings.push_back({label, normalizeStringLiteral(sl->val)});
       return Operand::makeGlobal(label);
     }
     if (auto* p = dyn_cast<ParenthesizedExpression>(e)) {
@@ -812,10 +844,17 @@ class IRGen {
         case UnaryExpressionOnExpr::U_NOT_OP:
           return builder_.emitUnary(Opcode::LNot, genExpr(u->expr));
         case UnaryExpressionOnExpr::U_SIZEOF_OP:
-          return Operand::makeImm(8);
+          return Operand::makeImm(sema_.sizeofType(inferExprType(u->expr)));
       }
     }
-    if (isa<UnaryExpressionOnType>(e)) {
+    if (auto* ut = dyn_cast<UnaryExpressionOnType>(e)) {
+      if (ut->typeName && ut->typeName->declSpecs) {
+        Type* ty = sema_.parseSpecs(ut->typeName->declSpecs);
+        if (ut->typeName->adecl && ut->typeName->adecl->pointer) {
+          ty = ty->pointer_to();
+        }
+        return Operand::makeImm(sema_.sizeofType(ty));
+      }
       return Operand::makeImm(8);
     }
     if (auto* assign = dyn_cast<AssignmentExpression>(e)) {

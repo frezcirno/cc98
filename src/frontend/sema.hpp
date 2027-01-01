@@ -104,6 +104,29 @@ class Sema {
     return 8;
   }
 
+  int64_t sizeofType(Type* ty) const {
+    if (!ty) return 8;
+    if (ty->getKind() == Type::TY_CHAR || ty->getKind() == Type::TY_BOOL) return 1;
+    if (ty->is_array()) {
+      Type* base = ty->getBaseTy();
+      int baseBytes = base ? base->getSize() : 8;
+      int len = baseBytes > 0 ? (ty->getSize() / baseBytes) : 1;
+      if (len <= 0) len = 1;
+      return static_cast<int64_t>(len) * sizeofType(base);
+    }
+    return static_cast<int64_t>(typeSlots(ty)) * 8;
+  }
+
+  bool hasExternSpec(DeclarationSpecifierList* specs) const {
+    if (!specs) return false;
+    for (auto* s : specs->specs) {
+      if (auto* scs = dyn_cast<StorageClassSpecifier>(s)) {
+        if (scs->storageClass == StorageClassSpecifier::EXTERN) return true;
+      }
+    }
+    return false;
+  }
+
   int64_t evalConstExpr(Expression* e) const {
     if (auto* ci = dyn_cast<ConstantI>(e)) return ci->val;
     if (auto* id = dyn_cast<Identifier>(e)) {

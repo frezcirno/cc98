@@ -62,11 +62,14 @@ static size_t countModuleInsts(const cc98::ir::Module& mod) {
 int main(int argc, char** argv) {
   std::string outPath;
   std::string target = "x86_64";
+  std::vector<std::string> includeDirs;
+  std::vector<std::string> defineMacros;
   int optLevel = 0;
   bool emitIR = false;
   bool emitCFG = false;
   bool emitJSON = false;
   bool preprocess = false;
+  bool nostdinc = false;
   bool printAfterAll = false;
   bool passStats = false;
   bool dumpRegAlloc = false;
@@ -80,18 +83,25 @@ int main(int argc, char** argv) {
       {"dump-regalloc", no_argument, nullptr, 1006},
       {"emit-json", no_argument, nullptr, 1007},
       {"preprocess", no_argument, nullptr, 1008},
+      {"nostdinc", no_argument, nullptr, 1009},
       {"help", no_argument, nullptr, 'h'},
       {nullptr, 0, nullptr, 0},
   };
 
   int opt;
-  while ((opt = getopt_long(argc, argv, "o:O:h", longOpts, nullptr)) != -1) {
+  while ((opt = getopt_long(argc, argv, "o:O:I:D:h", longOpts, nullptr)) != -1) {
     switch (opt) {
       case 'o':
         outPath = optarg;
         break;
       case 'O':
         optLevel = std::stoi(optarg);
+        break;
+      case 'I':
+        includeDirs.push_back(optarg);
+        break;
+      case 'D':
+        defineMacros.push_back(optarg);
         break;
       case 1001:
         emitIR = true;
@@ -117,6 +127,9 @@ int main(int argc, char** argv) {
       case 1008:
         preprocess = true;
         break;
+      case 1009:
+        nostdinc = true;
+        break;
       case 'h':
       default:
         printUsage(argv[0]);
@@ -136,7 +149,15 @@ int main(int argc, char** argv) {
   std::string preprocessedPath;
   if (preprocess) {
     preprocessedPath = "/tmp/cc98_pp_" + std::to_string(getpid()) + ".c";
-    std::string cmd = "gcc -E -P -x c \"" + std::string(inputFile) + "\" -o \"" + preprocessedPath + "\"";
+    std::string cmd = "gcc -E -P -x c";
+    if (nostdinc) cmd += " -nostdinc";
+    for (const auto& dir : includeDirs) {
+      cmd += " -I \"" + dir + "\"";
+    }
+    for (const auto& def : defineMacros) {
+      cmd += " -D\"" + def + "\"";
+    }
+    cmd += " \"" + std::string(inputFile) + "\" -o \"" + preprocessedPath + "\"";
     if (std::system(cmd.c_str()) != 0) {
       std::cerr << "Preprocessor (gcc -E) failed\n";
       return 1;
