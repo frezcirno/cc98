@@ -17,7 +17,7 @@
     extern int sym_type(const char *);
 
     #define LOAD_STR yylval->stringValue = strdup(yytext)
-    #define LOAD_INT yylval->iVal = atoi(yytext)
+    #define LOAD_INT yylval->iVal = strtol(yytext, NULL, 0)
     #define LOAD_FLOAT yylval->fVal = strtod(yytext, NULL)
 %}
 

@@ -17,30 +17,53 @@ public:
   {}
 
 public:
-  void writeFunction(std::ostream& os, Symbol* f)
-  {
-    auto scope = scopes.getCurrent();
-    auto func = f->getType();
-    auto params = &func->params;
-    // auto body = func->getFunctionBody();
-
-    // prologue
-    os << "  pushl %ebp\n";
-    os << "  movl %esp, %ebp\n";
-    os << "  subl $" << func->getSize() << ", %esp\n";
-
-    // function body
-    // body->accept(this);
-
-    // epilogue
-    os << "  leave\n";
-    os << "  ret\n";
-  }
-
-public:
   // arithmetic-expression ::= additive-expression arithmetic-operator arithmetic-expression
   std::shared_ptr<Value> visitExpr(ArithmeticExpression* n)
   {
+    if (n->op == ArithmeticExpression::L_AND_OP) {
+      std::string falseLabel = ".land_false" + std::to_string(labelCounter);
+      std::string endLabel = ".land_end" + std::to_string(labelCounter++);
+      auto dest = std::make_shared<Value>(out->allocateRegister());
+      {
+        auto lhs = n->lhs->acceptExpr(this);
+        out->writeJumpIfZero(lhs, falseLabel.c_str());
+      }
+      {
+        auto rhs = n->rhs->acceptExpr(this);
+        out->writeJumpIfZero(rhs, falseLabel.c_str());
+      }
+      out->writeAssign(dest, std::make_shared<Value>(new Imm(1)));
+      out->writeJump(endLabel.c_str());
+      out->writeLabel(falseLabel.c_str());
+      out->writeAssign(dest, std::make_shared<Value>(new Imm(0)));
+      out->writeLabel(endLabel.c_str());
+      return dest;
+    }
+
+    if (n->op == ArithmeticExpression::L_OR_OP) {
+      std::string rhsLabel = ".lor_rhs" + std::to_string(labelCounter);
+      std::string falseLabel = ".lor_false" + std::to_string(labelCounter);
+      std::string endLabel = ".lor_end" + std::to_string(labelCounter++);
+      auto dest = std::make_shared<Value>(out->allocateRegister());
+      {
+        auto lhs = n->lhs->acceptExpr(this);
+        out->writeJumpIfZero(lhs, rhsLabel.c_str());
+      }
+      out->writeAssign(dest, std::make_shared<Value>(new Imm(1)));
+      out->writeJump(endLabel.c_str());
+      out->writeLabel(rhsLabel.c_str());
+      {
+        auto rhs = n->rhs->acceptExpr(this);
+        out->writeJumpIfZero(rhs, falseLabel.c_str());
+      }
+      out->writeAssign(dest, std::make_shared<Value>(new Imm(1)));
+      out->writeJump(endLabel.c_str());
+      out->writeLabel(falseLabel.c_str());
+      out->writeAssign(dest, std::make_shared<Value>(new Imm(0)));
+      out->writeLabel(endLabel.c_str());
+      return dest;
+    }
+
     auto lhs = n->lhs->acceptExpr(this);
     auto rhs = n->rhs->acceptExpr(this);
     switch (n->op) {
@@ -76,16 +99,25 @@ public:
         return out->writeXor(lhs, rhs);
       case ArithmeticExpression::B_OR_OP:
         return out->writeOr(lhs, rhs);
-      case ArithmeticExpression::L_AND_OP:
-        return out->writeAnd(lhs, rhs);
-      case ArithmeticExpression::L_OR_OP:
-        return out->writeOr(lhs, rhs);
+      default:
+        assert(false && "unreachable arithmetic operator");
+        return nullptr;
     }
   }
 
   // assignment-expression ::= unary-expression assignment-operator assignment-expression
   std::shared_ptr<Value> visitExpr(AssignmentExpression* n)
   {
+    if (n->op == AssignmentExpression::ASSIGN) {
+      if (auto deref = dyn_cast<UnaryExpressionOnExpr>(n->lhs)) {
+        if (deref->op == UnaryExpressionOnExpr::U_DEREF_OP) {
+          auto addr = deref->expr->acceptExpr(this);
+          auto rhs = n->rhs->acceptExpr(this);
+          return out->writeStore(addr, rhs);
+        }
+      }
+    }
+
     std::shared_ptr<Value> lhs = n->lhs->acceptExpr(this);
     std::shared_ptr<Value> rhs = n->rhs->acceptExpr(this);
     std::shared_ptr<Value> res;
@@ -123,6 +155,8 @@ public:
         res = out->writeOr(lhs, rhs);
         return out->writeAssign(lhs, res);
     }
+    assert(false && "unreachable assignment operator");
+    return nullptr;
   }
 
   std::shared_ptr<Value> visitExpr(ConstantI* n)
@@ -227,8 +261,10 @@ public:
   {
     auto fn = n->expr->acceptExpr(this);
     std::vector<std::shared_ptr<Value>> args;
-    for (auto arg : *n->args)
-      args.push_back(arg->acceptExpr(this));
+    if (n->args) {
+      for (auto arg : *n->args)
+        args.push_back(arg->acceptExpr(this));
+    }
     return out->writeCall(fn, args);
   }
 
@@ -388,22 +424,14 @@ public:
   void visitInitializer(Initializer* n, Symbol* sym)
   {
     if (auto ei = dyn_cast<ExpressionInitializer>(n)) {
-      Imm* val = ei->expr->evalConst(scopes);
-      sym->setValue(std::make_shared<Value>(val));
-      out->writeComment("%s = %d", sym->getName(), val->getInt());
-      out->writeAssign(std::make_shared<Value>(sym), std::make_shared<Value>(val));
+      std::shared_ptr<Value> val = ei->expr->acceptExpr(this);
+      sym->setValue(val);
+      out->writeAssign(std::make_shared<Value>(sym), val);
     } else if (isa<NestedInitializer>(n)) {
-      // auto in = cast<NestedInitializer>(n);
-      // for (auto init : *in->initializers) {
-      //   visitInitializer(init, sym);
-      // }
       throw std::runtime_error("not implemented");
     } else {
       assert(0);
     }
-
-    // TODO: handle n.designation
-    // emit code for initialization
   }
 
   // declarator ::= pointer? direct-declarator
@@ -591,20 +619,25 @@ public:
   void visit(DoWhileStatement* n)
   {
     std::string loopLabel = ".loop" + std::to_string(labelCounter++);
+    std::string condLabel = ".cond" + std::to_string(labelCounter++);
     std::string endLabel = ".end" + std::to_string(labelCounter++);
 
-    scopes.add(new Symbol(SY_CONTINUE, loopLabel.c_str()));
+    scopes.enter(SC_LOOP);
+    scopes.add(new Symbol(SY_CONTINUE, condLabel.c_str()));
     scopes.add(new Symbol(SY_BREAK, endLabel.c_str()));
 
     out->writeLabel(loopLabel.c_str());
 
     n->body->accept(this);
 
-    auto cond = n->cond->acceptExpr(this);
-
-    out->writeJumpIfZero(cond, endLabel.c_str());
+    out->writeLabel(condLabel.c_str());
+    {
+      auto cond = n->cond->acceptExpr(this);
+      out->writeJumpIfZero(cond, endLabel.c_str());
+    }
     out->writeJump(loopLabel.c_str());
     out->writeLabel(endLabel.c_str());
+    scopes.leave();
   }
 
   // expression-statement ::= expression? ;
@@ -625,6 +658,7 @@ public:
 
     // Function body
     scopes.enter(SC_FUNCTION);
+    funcStackSize = 0;
     scopes.add(new Symbol(SY_FUNCNAME, sym->getName()));
 
     if (n->oldStyleParams) {
@@ -635,8 +669,10 @@ public:
       sym->getType()->params = scopes.getCurrent()->getSymbols();
     } else {
       // parse function parameters in ANSI style
-      for (auto param : sym->getType()->params)
+      for (auto param : sym->getType()->params) {
+        param->place = allocStackSlot(param->getType()->getSize());
         scopes.add(param);
+      }
     }
 
     out->writeFunctionPrologue(sym);
@@ -644,6 +680,7 @@ public:
     // parse function body
     n->body->accept(this);
 
+    out->setFunctionStackSize(funcStackSize);
     out->writeFunctionEpilogue();
 
     scopes.leave();
@@ -651,16 +688,18 @@ public:
 
   void visit(ForStatement* n)
   {
+    scopes.enter(SC_LOOP);
     // for (decl; cond; inc) body
     if (n->decl)
       n->decl->accept(this);
     else if (n->init)
-      n->init->accept(this);
+      n->init->acceptExpr(this);
 
     std::string loopLabel = ".loop" + std::to_string(labelCounter++);
+    std::string incLabel = ".inc" + std::to_string(labelCounter++);
     std::string endLabel = ".end" + std::to_string(labelCounter++);
 
-    scopes.add(new Symbol(SY_CONTINUE, loopLabel.c_str()));
+    scopes.add(new Symbol(SY_CONTINUE, incLabel.c_str()));
     scopes.add(new Symbol(SY_BREAK, endLabel.c_str()));
 
     out->writeLabel(loopLabel.c_str());
@@ -670,12 +709,15 @@ public:
       out->writeJumpIfZero(cond, endLabel.c_str());
     }
 
-    if (n->inc)
-      n->inc->accept(this);
-
     n->body->accept(this);
 
+    out->writeLabel(incLabel.c_str());
+    if (n->inc)
+      n->inc->acceptExpr(this);
+
     out->writeJump(loopLabel.c_str());
+    out->writeLabel(endLabel.c_str());
+    scopes.leave();
   }
 
   void visit(GenericAssociation* n) {}
@@ -704,10 +746,15 @@ public:
 
     n->then->accept(this);
 
-    out->writeLabel(elseLabel.c_str());
-
-    if (n->els)
+    if (n->els) {
+      std::string endLabel = ".endif" + std::to_string(labelCounter++);
+      out->writeJump(endLabel.c_str());
+      out->writeLabel(elseLabel.c_str());
       n->els->accept(this);
+      out->writeLabel(endLabel.c_str());
+    } else {
+      out->writeLabel(elseLabel.c_str());
+    }
   }
 
   void visit(IndexDesignator* n) {}
@@ -778,6 +825,7 @@ public:
     std::string loopLabel = ".loop" + std::to_string(labelCounter++);
     std::string endLabel = ".end" + std::to_string(labelCounter++);
 
+    scopes.enter(SC_LOOP);
     scopes.add(new Symbol(SY_CONTINUE, loopLabel.c_str()));
     scopes.add(new Symbol(SY_BREAK, endLabel.c_str()));
 
@@ -792,6 +840,7 @@ public:
 
     out->writeJump(loopLabel.c_str());
     out->writeLabel(endLabel.c_str());
+    scopes.leave();
   }
 
   // enum-specifier ::= 'enum' IDENTIFIER? ('{' enumerator (, enumerator)?'}')?
@@ -821,7 +870,6 @@ public:
   void parseStructMember(StructDeclaration* n, Type* typ)
   {
     if (isa<StaticAssert>(n)) {
-      auto sa = cast<StaticAssert>(n);
       assert(0);
       return;
     }
@@ -944,17 +992,14 @@ public:
           }
         } else if (isa<StructUnionTypeSpecifier>(ts)) {
           auto suts = cast<StructUnionTypeSpecifier>(ts);
-          bool isStruct = suts->kind == StructUnionTypeSpecifier::S_STRUCT;
           typ = parseStructUnion(suts);
         } else if (isa<EnumTypeSpecifier>(ts)) {
           auto ets = cast<EnumTypeSpecifier>(ts);
           typ = parseEnum(ets);
         } else if (isa<TypedefTypeSpecifier>(ts)) {
-          auto tst = cast<TypedefTypeSpecifier>(ts);
           // TODO
           assert(false);
         } else {   // AtomicTypeSpecifier
-          auto tsa = cast<AtomicTypeSpecifier>(ts);
           // TODO
           assert(false);
         }
@@ -981,7 +1026,7 @@ public:
             typ->is_register = true;
             break;
         }
-      } else if (auto as = dyn_cast<AlignmentSpecifier>(s)) {
+      } else if (isa<AlignmentSpecifier>(s)) {
         // TODO
       } else if (auto fs = dyn_cast<FunctionSpecifier>(s)) {
         switch (fs->functionSpecifier) {
@@ -1042,7 +1087,9 @@ public:
         // init-declarator ::= declarator (= initializer)?
         Symbol* sym = visitDecl(initDecl->decl, typ);
 
-        sym->place = (scopes.getCurrent()->stack_size += sym->getType()->getSize());
+        if (!sym->getType()->is_function()) {
+          sym->place = allocStackSlot(sym->getType()->getSize());
+        }
 
         // initial value
         if (initDecl->initializer) {
@@ -1067,8 +1114,16 @@ public:
   }
 
 private:
+  int allocStackSlot(int size)
+  {
+    int aligned = size < 8 ? 8 : ((size + 7) / 8) * 8;
+    funcStackSize += aligned;
+    return funcStackSize;
+  }
+
   int tempCounter = 0;
   int labelCounter = 0;
+  int funcStackSize = 0;
   ScopeManager scopes;
   AsmHelper* out;
 };

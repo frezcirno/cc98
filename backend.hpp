@@ -14,6 +14,7 @@ public:
   virtual void writeGlobalData(const char* label, const char* val) = 0;
   virtual void writeFunctionPrologue(Symbol* sym) = 0;
   virtual void writeFunctionEpilogue() = 0;
+  virtual void setFunctionStackSize(int stackSize) {}
   virtual std::shared_ptr<Register> allocateRegister(int size = 8) = 0;
   virtual std::shared_ptr<Value> allocateStack(int size = 8) = 0;
   virtual std::shared_ptr<Value> writeAdd(std::shared_ptr<Value> dest,

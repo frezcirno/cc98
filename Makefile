@@ -45,6 +45,10 @@ parser.tab.cpp: parser.ypp
 lexer.yy.cpp: lexer.l
 	flex -C -o $@ $(FXFLAGS) $^
 
+.PHONY: test
+test: translator
+	bash test/run_tests.sh
+
 .PHONY: clean
 clean:
 	rm -f *.o *.yy.c *.yy.cpp *.tab.c *.tab.h *.tab.cpp *.tab.hpp scanner parser translator parser.output parser.dot parser.png

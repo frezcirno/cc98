@@ -9,6 +9,7 @@
 scanner
 parser
 translator
+test/outputs/
 
 ref
 .vscode/
