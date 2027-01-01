@@ -14,35 +14,38 @@ run_case() {
   local expected="$2"
   local src_file="$3"
 
-  local asm_file="$TMP_DIR/${name}.s"
-  local bin_file="$TMP_DIR/${name}"
+  for opt in -O0 -O2; do
+    local tag="${name}[${opt}]"
+    local asm_file="$TMP_DIR/${name}_${opt}.s"
+    local bin_file="$TMP_DIR/${name}_${opt}"
 
-  if ! "$TRANSLATOR" -o "$asm_file" "$src_file" 2>"$TMP_DIR/${name}.err"; then
-    echo "[FAIL] $name: translator failed"
-    cat "$TMP_DIR/${name}.err"
-    FAIL=$((FAIL + 1))
-    return
-  fi
+    if ! "$TRANSLATOR" "$opt" -o "$asm_file" "$src_file" 2>"$TMP_DIR/${name}_${opt}.err"; then
+      echo "[FAIL] $tag: translator failed"
+      cat "$TMP_DIR/${name}_${opt}.err"
+      FAIL=$((FAIL + 1))
+      continue
+    fi
 
-  if ! gcc "$asm_file" -o "$bin_file" 2>"$TMP_DIR/${name}.gcc.err"; then
-    echo "[FAIL] $name: gcc assemble/link failed"
-    cat "$TMP_DIR/${name}.gcc.err"
-    FAIL=$((FAIL + 1))
-    return
-  fi
+    if ! gcc "$asm_file" -o "$bin_file" 2>"$TMP_DIR/${name}_${opt}.gcc.err"; then
+      echo "[FAIL] $tag: gcc assemble/link failed"
+      cat "$TMP_DIR/${name}_${opt}.gcc.err"
+      FAIL=$((FAIL + 1))
+      continue
+    fi
 
-  set +e
-  timeout 5s "$bin_file"
-  local actual=$?
-  set -e
+    set +e
+    timeout 5s "$bin_file"
+    local actual=$?
+    set -e
 
-  if [ "$actual" -eq "$expected" ]; then
-    echo "[PASS] $name (exit=$actual)"
-    PASS=$((PASS + 1))
-  else
-    echo "[FAIL] $name: expected exit=$expected, got exit=$actual"
-    FAIL=$((FAIL + 1))
-  fi
+    if [ "$actual" -eq "$expected" ]; then
+      echo "[PASS] $tag (exit=$actual)"
+      PASS=$((PASS + 1))
+    else
+      echo "[FAIL] $tag: expected exit=$expected, got exit=$actual"
+      FAIL=$((FAIL + 1))
+    fi
+  done
 }
 
 run_inline() {
@@ -205,13 +208,38 @@ int main() {
 }
 '
 
-# 12. Verify --emit-ir and --emit-cfg CLI flags
-if "$TRANSLATOR" --emit-ir "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "define i64 @main()" && \
-   "$TRANSLATOR" --emit-cfg "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "digraph cc98_cfg"; then
-  echo "[PASS] cli_emit_ir_cfg"
+# 12. Iterative Fibonacci (SSA Phi cycle stress test) & GVN CSE
+run_inline "ssa_phi_cycle_gvn" 89 '
+int fib_iter(int n) {
+  int a = 0;
+  int b = 1;
+  for (int i = 0; i < n; i++) {
+    int next = a + b;
+    a = b;
+    b = next;
+  }
+  return a;
+}
+
+int gvn_check(int x, int y) {
+  int p = (x + y) * (x + y);
+  int q = (y + x) * (x + y);
+  return p - q;
+}
+
+int main() {
+  return fib_iter(11) + gvn_check(7, 13);
+}
+'
+
+# 13. Verify --emit-ir (-O0 and -O2) and --emit-cfg CLI flags
+if "$TRANSLATOR" -O0 --emit-ir "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "alloca i64" && \
+   "$TRANSLATOR" -O2 --emit-ir "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "ret 76" && \
+   "$TRANSLATOR" -O0 --emit-cfg "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "digraph cc98_cfg"; then
+  echo "[PASS] cli_emit_ir_cfg_opt"
   PASS=$((PASS + 1))
 else
-  echo "[FAIL] cli_emit_ir_cfg"
+  echo "[FAIL] cli_emit_ir_cfg_opt"
   FAIL=$((FAIL + 1))
 fi
 

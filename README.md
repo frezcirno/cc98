@@ -48,12 +48,14 @@ make clean
 # 2. Parse and print AST
 ./parser test/inputs/D-1.cmm
 
-# 3. Inspect IR or export Graphviz CFG
-./translator --emit-ir test/inputs/D-1.cmm
-./translator --emit-cfg test/inputs/D-1.cmm | dot -Tsvg -o cfg.svg
+# 3. Inspect IR (unoptimized vs -O2 SSA) or export Graphviz CFG
+./translator -O0 --emit-ir test/inputs/D-1.cmm
+./translator -O2 --emit-ir --pass-stats test/inputs/D-1.cmm
+./translator -O2 --print-after-all --emit-ir test/inputs/D-1.cmm
+./translator -O0 --emit-cfg test/inputs/D-1.cmm | dot -Tsvg -o cfg.svg
 
-# 4. Compile to x86-64 assembly, link with gcc, and run
-./translator -o out.s test/inputs/D-1.cmm
+# 4. Compile to x86-64 assembly (-O0 or -O2), link with gcc, and run
+./translator -O2 -o out.s test/inputs/D-1.cmm
 gcc out.s -o out
 ./out
 echo $?   # 76
@@ -87,11 +89,9 @@ make test
 - **Literals & Arithmetic**: Decimal/hex/octal integer constants, `+`, `-`, `*`, `/`, `%`, unary `-`/`!`/`~`, bitwise `&`/`|`/`^`, shifts `<<`/`>>`, compound assignments (`+=`, `-=`, etc.), prefix/postfix `++`/`--`
 - **Comparisons & Logic**: `<`, `>`, `<=`, `>=`, `==`, `!=`, short-circuit `&&` / `||`, ternary `?:`
 - **Control Flow**: `if`/`else`, `while`, `do-while`, `for` (with `break`/`continue`), `goto`/labels, `return`, nested block scopes
-- **Functions**: System V AMD64 ABI calls (6 register arguments + stack arguments for 7+, 16-byte stack alignment, caller-saved live register preservation, recursion)
-- **Pointers**: Address-of (`&x`), dereference load (`*p`) and store (`*p = val`), pass-by-pointer
+- **Functions & Data**: System V AMD64 ABI calls (6 register arguments + stack arguments for 7+, 16-byte stack alignment, recursion), 1D/2D arrays & array parameter decay, global variables, pointers (`&x`, `*p`, `*p = val`)
+- **SSA Middle-End (`src/opt/`)**: Cooper-Harvey-Kennedy Dominator Tree + Dominance Frontier, `mem2reg` SSA construction (with address-taken escape detection), `SimplifyCFG`, `ConstFoldDCE` (constant folding, algebraic identities, trivial phi & copy propagation, DCE), Dominator-scoped `GVN` (with commutativity normalization), `PhiElim` (critical edge splitting + cycle-safe parallel copy lowering), `PassManager` (`-O0/-O1/-O2`, `--print-after-all`, `--pass-stats`)
 
-### Known Limitations / WIP
-- No C preprocessor (`#include`, `#define`, etc.)
-- No register spilling yet (expressions requiring >6 simultaneous scratch registers will exhaust the register pool)
-- Floating-point codegen, `typedef` lookup, `switch`/`case` dispatch, `struct`/`union` member access (`.` / `->`), nested initializers (`{...}`), and multi-dimensional array indexing codegen are not yet implemented
-- `ir.hpp` intermediate representation is a skeleton and not yet connected to the translation pipeline
+### Roadmap (Next Phases)
+- **Phase 3**: Liveness analysis, Linear Scan Register Allocation with stack spilling, and **RISC-V 64 (RV64)** backend
+- **Phase 4**: Clang-style source diagnostics, `--emit-json` compilation trace export, and interactive Compiler Explorer-style Web Playground

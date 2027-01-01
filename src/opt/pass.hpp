@@ -1,0 +1,85 @@
+#pragma once
+
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ir.hpp"
+
+namespace cc98::opt {
+
+class Pass {
+ public:
+  virtual ~Pass() = default;
+  virtual const char* name() const = 0;
+  virtual bool run(ir::Function& fn) = 0;
+};
+
+struct PassRecord {
+  std::string passName;
+  size_t instsBefore = 0;
+  size_t instsAfter = 0;
+  bool changed = false;
+};
+
+class PassManager {
+ public:
+  void addPass(std::unique_ptr<Pass> pass) { passes_.push_back(std::move(pass)); }
+
+  void setPrintAfterAll(bool v) { printAfterAll_ = v; }
+  void setVerifyAfterEach(bool v) { verifyAfterEach_ = v; }
+
+  const std::vector<PassRecord>& records() const { return records_; }
+
+  bool run(ir::Module& mod) {
+    bool anyChanged = false;
+    records_.clear();
+
+    for (auto& pass : passes_) {
+      size_t before = countInsts(mod);
+      bool changed = false;
+      for (auto& fn : mod.functions) {
+        if (fn->isDecl) continue;
+        if (pass->run(*fn)) {
+          changed = true;
+          fn->rebuildCFG();
+        }
+      }
+      size_t after = countInsts(mod);
+      records_.push_back({pass->name(), before, after, changed});
+      anyChanged |= changed;
+
+      if (printAfterAll_) {
+        std::cerr << "; *** IR Dump After " << pass->name() << " (" << before << " -> " << after
+                  << " insts) ***\n";
+        ir::printModule(mod, std::cerr);
+      }
+
+      if (verifyAfterEach_) {
+        if (!ir::verifyModule(mod, std::cerr)) {
+          std::cerr << "[PassManager] IR verification failed after pass: " << pass->name() << "\n";
+          return false;
+        }
+      }
+    }
+    return anyChanged;
+  }
+
+ private:
+  static size_t countInsts(const ir::Module& mod) {
+    size_t n = 0;
+    for (const auto& fn : mod.functions) {
+      if (fn->isDecl) continue;
+      for (const auto& bb : fn->blocks) n += bb->insts.size();
+    }
+    return n;
+  }
+
+  std::vector<std::unique_ptr<Pass>> passes_;
+  std::vector<PassRecord> records_;
+  bool printAfterAll_ = false;
+  bool verifyAfterEach_ = true;
+};
+
+}  // namespace cc98::opt

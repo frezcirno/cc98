@@ -5,43 +5,66 @@
 #include <string>
 
 #include "ast.hpp"
+#include "const_fold_dce.hpp"
+#include "gvn.hpp"
 #include "ir.hpp"
 #include "irgen.hpp"
+#include "mem2reg.hpp"
 #include "parser.tab.hpp"
+#include "pass.hpp"
+#include "phi_elim.hpp"
+#include "simplify_cfg.hpp"
 #include "x86_64/codegen.hpp"
 
 static void printUsage(const char* prog) {
   std::cout << "Usage: " << prog << " [options] <input file>\n"
             << "Options:\n"
-            << "  -o <file>      Write output to <file>\n"
-            << "  --emit-ir      Emit textual SSA-ready IR\n"
-            << "  --emit-cfg     Emit Graphviz .dot control flow graph\n"
-            << "  -h, --help     Show this help message\n";
+            << "  -o <file>           Write output to <file>\n"
+            << "  -O0 | -O1 | -O2     Optimization level (default: -O0)\n"
+            << "  --emit-ir           Emit textual SSA IR\n"
+            << "  --emit-cfg          Emit Graphviz .dot control flow graph\n"
+            << "  --print-after-all   Dump IR to stderr after each optimization pass\n"
+            << "  --pass-stats        Print per-pass instruction count stats to stderr\n"
+            << "  -h, --help          Show this help message\n";
 }
 
 int main(int argc, char** argv) {
   std::string outPath;
+  int optLevel = 0;
   bool emitIR = false;
   bool emitCFG = false;
+  bool printAfterAll = false;
+  bool passStats = false;
 
   static struct option longOpts[] = {
       {"emit-ir", no_argument, nullptr, 1001},
       {"emit-cfg", no_argument, nullptr, 1002},
+      {"print-after-all", no_argument, nullptr, 1003},
+      {"pass-stats", no_argument, nullptr, 1004},
       {"help", no_argument, nullptr, 'h'},
       {nullptr, 0, nullptr, 0},
   };
 
   int opt;
-  while ((opt = getopt_long(argc, argv, "o:h", longOpts, nullptr)) != -1) {
+  while ((opt = getopt_long(argc, argv, "o:O:h", longOpts, nullptr)) != -1) {
     switch (opt) {
       case 'o':
         outPath = optarg;
+        break;
+      case 'O':
+        optLevel = std::stoi(optarg);
         break;
       case 1001:
         emitIR = true;
         break;
       case 1002:
         emitCFG = true;
+        break;
+      case 1003:
+        printAfterAll = true;
+        break;
+      case 1004:
+        passStats = true;
         break;
       case 'h':
       default:
@@ -67,8 +90,36 @@ int main(int argc, char** argv) {
   std::unique_ptr<cc98::ir::Module> mod = irgen.generate(root);
 
   if (!cc98::ir::verifyModule(*mod, std::cerr)) {
-    std::cerr << "IR verification failed\n";
+    std::cerr << "IR verification failed after IRGen\n";
     return 1;
+  }
+
+  if (optLevel >= 1) {
+    cc98::opt::PassManager pm;
+    pm.setPrintAfterAll(printAfterAll);
+    pm.setVerifyAfterEach(true);
+
+    pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
+    pm.addPass(std::make_unique<cc98::opt::Mem2RegPass>());
+    pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
+    pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
+
+    if (optLevel >= 2) {
+      pm.addPass(std::make_unique<cc98::opt::GVNPass>());
+      pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
+      pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
+      pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
+    }
+
+    pm.run(*mod);
+
+    if (passStats) {
+      std::cerr << "=== Pass Statistics (-O" << optLevel << ") ===\n";
+      for (const auto& rec : pm.records()) {
+        std::cerr << "  " << rec.passName << ": " << rec.instsBefore << " -> " << rec.instsAfter
+                  << " insts" << (rec.changed ? " (changed)" : "") << "\n";
+      }
+    }
   }
 
   std::ofstream fout;
@@ -87,6 +138,14 @@ int main(int argc, char** argv) {
   } else if (emitCFG) {
     cc98::ir::exportCFG(*mod, *out);
   } else {
+    // Deconstruct SSA Phi nodes before target codegen
+    cc98::opt::PhiElimPass phiElim;
+    for (auto& fn : mod->functions) {
+      if (!fn->isDecl) {
+        phiElim.run(*fn);
+        fn->rebuildCFG();
+      }
+    }
     cc98::backend::x86_64::X86CodeGen codegen;
     codegen.emitModule(*mod, *out);
   }

@@ -58,9 +58,11 @@ class X86CodeGen {
     for (const auto& bb : fn.blocks) {
       for (const auto& inst : bb->insts) {
         if (inst->op == ir::Opcode::Alloca) {
-          allocaOffset_[inst->result] = allocBytes(inst->allocSlots * 8);
+          if (!allocaOffset_.count(inst->result))
+            allocaOffset_[inst->result] = allocBytes(inst->allocSlots * 8);
         } else if (inst->result >= 0) {
-          vregOffset_[inst->result] = allocBytes(8);
+          if (!vregOffset_.count(inst->result))
+            vregOffset_[inst->result] = allocBytes(8);
         }
       }
     }
