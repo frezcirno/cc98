@@ -144,6 +144,20 @@ class LinearScanAllocator {
                 return a.vreg < b.vreg;
               });
 
+    // Collect Copy coalescing hints: Copy(dst, src) prefers same physical register
+    std::unordered_map<int, int> copyHint;
+    for (const auto& bb : fn.blocks) {
+      for (const auto& inst : bb->insts) {
+        if (inst->op == ir::Opcode::Copy && inst->result >= 0 && !inst->args.empty() &&
+            inst->args[0].isVReg()) {
+          int dst = inst->result;
+          int src = inst->args[0].vreg;
+          if (!copyHint.count(dst)) copyHint[dst] = src;
+          if (!copyHint.count(src)) copyHint[src] = dst;
+        }
+      }
+    }
+
     // 5. Linear Scan with separate caller-saved and callee-saved free pools
     std::vector<int> freeCaller, freeCallee;
     for (int r = numCallerSaved - 1; r >= 0; --r) freeCaller.push_back(r);
@@ -167,6 +181,13 @@ class LinearScanAllocator {
       if (reg >= numCallerSaved) res.usedCalleeRegs.insert(reg);
     };
 
+    auto takeSpecific = [](std::vector<int>& pool, int targetReg) -> bool {
+      auto it = std::find(pool.begin(), pool.end(), targetReg);
+      if (it == pool.end()) return false;
+      pool.erase(it);
+      return true;
+    };
+
     for (const auto& cur : res.intervals) {
       // Expire old intervals
       active.erase(
@@ -184,10 +205,24 @@ class LinearScanAllocator {
           active.end());
 
       int chosen = -1;
-      if (!cur.crossesCall && !freeCaller.empty()) {
+      // Check Copy coalescing hint first
+      auto hIt = copyHint.find(cur.vreg);
+      if (hIt != copyHint.end()) {
+        auto rIt = res.regOf.find(hIt->second);
+        if (rIt != res.regOf.end()) {
+          int prefReg = rIt->second;
+          if (!cur.crossesCall && prefReg < numCallerSaved && takeSpecific(freeCaller, prefReg)) {
+            chosen = prefReg;
+          } else if (prefReg >= numCallerSaved && takeSpecific(freeCallee, prefReg)) {
+            chosen = prefReg;
+          }
+        }
+      }
+
+      if (chosen < 0 && !cur.crossesCall && !freeCaller.empty()) {
         chosen = freeCaller.back();
         freeCaller.pop_back();
-      } else if (!freeCallee.empty()) {
+      } else if (chosen < 0 && !freeCallee.empty()) {
         chosen = freeCallee.back();
         freeCallee.pop_back();
       }

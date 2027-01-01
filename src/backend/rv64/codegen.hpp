@@ -225,22 +225,42 @@ class RV64CodeGen {
     os << "\n";
   }
 
+  static ir::ICmpPred invertPred(ir::ICmpPred p) {
+    switch (p) {
+      case ir::ICmpPred::LT: return ir::ICmpPred::GE;
+      case ir::ICmpPred::LE: return ir::ICmpPred::GT;
+      case ir::ICmpPred::GT: return ir::ICmpPred::LE;
+      case ir::ICmpPred::GE: return ir::ICmpPred::LT;
+      case ir::ICmpPred::EQ: return ir::ICmpPred::NE;
+      case ir::ICmpPred::NE: return ir::ICmpPred::EQ;
+    }
+    return ir::ICmpPred::NE;
+  }
+
   void emitFusedCmpBr(const ir::Function& fn, const ir::Inst& cmp, const ir::Inst& br,
                       const ir::BasicBlock* nextBB, std::ostream& os) {
     const char* r0 = resolveSrc(cmp.args[0], "t0", os);
     const char* r1 = resolveSrc(cmp.args[1], "t1", os);
-    const char* bcc = "beq";
-    switch (cmp.pred) {
-      case ir::ICmpPred::LT: bcc = "blt"; break;
-      case ir::ICmpPred::LE: bcc = "ble"; break;
-      case ir::ICmpPred::GT: bcc = "bgt"; break;
-      case ir::ICmpPred::GE: bcc = "bge"; break;
-      case ir::ICmpPred::EQ: bcc = "beq"; break;
-      case ir::ICmpPred::NE: bcc = "bne"; break;
-    }
-    os << "  " << bcc << " " << r0 << ", " << r1 << ", " << labelOf(fn, br.targetTrue) << "\n";
-    if (br.targetFalse != nextBB) {
-      os << "  j " << labelOf(fn, br.targetFalse) << "\n";
+    auto bccName = [](ir::ICmpPred p) -> const char* {
+      switch (p) {
+        case ir::ICmpPred::LT: return "blt";
+        case ir::ICmpPred::LE: return "ble";
+        case ir::ICmpPred::GT: return "bgt";
+        case ir::ICmpPred::GE: return "bge";
+        case ir::ICmpPred::EQ: return "beq";
+        case ir::ICmpPred::NE: return "bne";
+      }
+      return "beq";
+    };
+    if (br.targetTrue == nextBB && br.targetFalse != nextBB) {
+      os << "  " << bccName(invertPred(cmp.pred)) << " " << r0 << ", " << r1 << ", "
+         << labelOf(fn, br.targetFalse) << "\n";
+    } else {
+      os << "  " << bccName(cmp.pred) << " " << r0 << ", " << r1 << ", "
+         << labelOf(fn, br.targetTrue) << "\n";
+      if (br.targetFalse != nextBB) {
+        os << "  j " << labelOf(fn, br.targetFalse) << "\n";
+      }
     }
   }
 

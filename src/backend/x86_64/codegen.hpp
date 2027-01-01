@@ -4,8 +4,10 @@
 #include <cassert>
 #include <iostream>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ir.hpp"
@@ -30,6 +32,10 @@ class X86CodeGen {
 
   void emitModule(const ir::Module& mod, std::ostream& os) {
     allRegAlloc_.clear();
+    definedFuncs_.clear();
+    for (const auto& fn : mod.functions) {
+      if (!fn->isDecl) definedFuncs_.insert(fn->name);
+    }
     if (!mod.strings.empty()) {
       os << ".section .rodata\n";
       for (const auto& s : mod.strings) {
@@ -56,12 +62,64 @@ class X86CodeGen {
     os << ".section .text\n";
     os << ".align 16\n";
     for (const auto& fn : mod.functions) {
-      if (!fn->isDecl) emitFunction(*fn, os);
+      if (!fn->isDecl) {
+        std::ostringstream fnBuf;
+        emitFunction(*fn, fnBuf);
+        peepholeEmit(fnBuf.str(), os);
+      }
     }
     os << ".section .note.GNU-stack,\"\",@progbits\n";
   }
 
  private:
+  static void peepholeEmit(const std::string& raw, std::ostream& os) {
+    std::vector<std::string> lines;
+    std::istringstream iss(raw);
+    std::string line;
+    while (std::getline(iss, line)) lines.push_back(line);
+
+    auto parseMov = [](const std::string& s, std::string& a, std::string& b) -> bool {
+      if (s.rfind("  movq ", 0) != 0) return false;
+      size_t comma = s.find(", ", 7);
+      if (comma == std::string::npos) return false;
+      a = s.substr(7, comma - 7);
+      b = s.substr(comma + 2);
+      return true;
+    };
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+      std::string a1, b1;
+      if (parseMov(lines[i], a1, b1) && a1 == b1) continue;
+
+      // Drop redundant `jmp .L` immediately followed by `.L:`
+      if (i + 1 < lines.size() && lines[i].rfind("  jmp ", 0) == 0) {
+        std::string target = lines[i].substr(6);
+        if (lines[i + 1] == target + ":") continue;
+      }
+
+      os << lines[i] << "\n";
+
+      // Drop `movq B, A` immediately following `movq A, B`
+      if (i + 1 < lines.size() && !a1.empty()) {
+        std::string a2, b2;
+        if (parseMov(lines[i + 1], a2, b2) && a2 == b1 && b2 == a1) {
+          ++i;
+        }
+      }
+    }
+  }
+
+  static ir::ICmpPred invertPred(ir::ICmpPred p) {
+    switch (p) {
+      case ir::ICmpPred::LT: return ir::ICmpPred::GE;
+      case ir::ICmpPred::LE: return ir::ICmpPred::GT;
+      case ir::ICmpPred::GT: return ir::ICmpPred::LE;
+      case ir::ICmpPred::GE: return ir::ICmpPred::LT;
+      case ir::ICmpPred::EQ: return ir::ICmpPred::NE;
+      case ir::ICmpPred::NE: return ir::ICmpPred::EQ;
+    }
+    return ir::ICmpPred::NE;
+  }
   void emitFunction(const ir::Function& fn, std::ostream& os) {
     ra_ = LinearScanAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
     allRegAlloc_.push_back({fn.name, ra_});
@@ -100,9 +158,9 @@ class X86CodeGen {
       }
     }
 
-    // Keep %rsp 16-byte aligned below %rbp: total = savedBytes_ + subBytes
+    // Keep %rsp 16-byte aligned below %rbp: total = savedBytes_ + subBytes_
     int alignedTotal = ((localTop + 15) / 16) * 16;
-    int subBytes = alignedTotal - savedBytes_;
+    subBytes_ = alignedTotal - savedBytes_;
 
     bool hasCall = false;
     for (const auto& bb : fn.blocks) {
@@ -126,8 +184,8 @@ class X86CodeGen {
       for (int r : savedRegs_) {
         os << "  pushq " << kAllocRegs[r] << "\n";
       }
-      if (subBytes > 0) {
-        os << "  subq $" << subBytes << ", %rsp\n";
+      if (subBytes_ > 0) {
+        os << "  subq $" << subBytes_ << ", %rsp\n";
       }
     }
 
@@ -190,18 +248,26 @@ class X86CodeGen {
       loadOperand(cmp.args[1], "%rcx", os);
       os << "  cmpq %rcx, " << lhsReg << "\n";
     }
-    const char* jcc = "je";
-    switch (cmp.pred) {
-      case ir::ICmpPred::LT: jcc = "jl"; break;
-      case ir::ICmpPred::LE: jcc = "jle"; break;
-      case ir::ICmpPred::GT: jcc = "jg"; break;
-      case ir::ICmpPred::GE: jcc = "jge"; break;
-      case ir::ICmpPred::EQ: jcc = "je"; break;
-      case ir::ICmpPred::NE: jcc = "jne"; break;
-    }
-    os << "  " << jcc << " " << labelOf(fn, br.targetTrue) << "\n";
-    if (br.targetFalse != nextBB) {
-      os << "  jmp " << labelOf(fn, br.targetFalse) << "\n";
+    auto jccName = [](ir::ICmpPred p) -> const char* {
+      switch (p) {
+        case ir::ICmpPred::LT: return "jl";
+        case ir::ICmpPred::LE: return "jle";
+        case ir::ICmpPred::GT: return "jg";
+        case ir::ICmpPred::GE: return "jge";
+        case ir::ICmpPred::EQ: return "je";
+        case ir::ICmpPred::NE: return "jne";
+      }
+      return "je";
+    };
+
+    // Branch inversion: if true target is fallthrough nextBB, invert condition to jump to false target
+    if (br.targetTrue == nextBB && br.targetFalse != nextBB) {
+      os << "  " << jccName(invertPred(cmp.pred)) << " " << labelOf(fn, br.targetFalse) << "\n";
+    } else {
+      os << "  " << jccName(cmp.pred) << " " << labelOf(fn, br.targetTrue) << "\n";
+      if (br.targetFalse != nextBB) {
+        os << "  jmp " << labelOf(fn, br.targetFalse) << "\n";
+      }
     }
   }
 
@@ -522,9 +588,13 @@ class X86CodeGen {
           condReg = "%rax";
         }
         os << "  testq " << condReg << ", " << condReg << "\n";
-        os << "  jne " << labelOf(fn, inst.targetTrue) << "\n";
-        if (inst.targetFalse != nextBB) {
-          os << "  jmp " << labelOf(fn, inst.targetFalse) << "\n";
+        if (inst.targetTrue == nextBB && inst.targetFalse != nextBB) {
+          os << "  je " << labelOf(fn, inst.targetFalse) << "\n";
+        } else {
+          os << "  jne " << labelOf(fn, inst.targetTrue) << "\n";
+          if (inst.targetFalse != nextBB) {
+            os << "  jmp " << labelOf(fn, inst.targetFalse) << "\n";
+          }
         }
         break;
       }
@@ -534,7 +604,9 @@ class X86CodeGen {
         }
         if (!frameless_) {
           if (savedBytes_ > 0) {
-            os << "  leaq -" << savedBytes_ << "(%rbp), %rsp\n";
+            if (subBytes_ > 0) {
+              os << "  leaq -" << savedBytes_ << "(%rbp), %rsp\n";
+            }
             for (auto it = savedRegs_.rbegin(); it != savedRegs_.rend(); ++it) {
               os << "  popq " << kAllocRegs[*it] << "\n";
             }
@@ -550,18 +622,23 @@ class X86CodeGen {
         bool pad = (stackArgCount % 2) != 0;
         if (pad) os << "  subq $8, %rsp\n";
 
-        for (int i = static_cast<int>(inst.args.size()) - 1; i >= 0; --i) {
+        // Push stack arguments (7th+) in reverse order
+        for (int i = static_cast<int>(inst.args.size()) - 1; i >= 6; --i) {
           loadOperand(inst.args[i], "%rax", os);
           os << "  pushq %rax\n";
         }
 
+        // Load first 6 arguments directly into SysV ABI registers (disjoint from kAllocRegs!)
         static const char* argRegs[6] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
         size_t regArgCount = std::min<size_t>(inst.args.size(), 6);
         for (size_t i = 0; i < regArgCount; ++i) {
-          os << "  popq " << argRegs[i] << "\n";
+          loadOperand(inst.args[i], argRegs[i], os);
         }
 
-        os << "  xorl %eax, %eax\n";
+        // Only external (possibly variadic, e.g. printf) calls need %al = 0
+        if (!definedFuncs_.count(inst.callee)) {
+          os << "  xorl %eax, %eax\n";
+        }
         os << "  call " << inst.callee << "\n";
 
         size_t cleanup = (stackArgCount + (pad ? 1 : 0)) * 8;
@@ -581,6 +658,8 @@ class X86CodeGen {
   std::vector<std::pair<std::string, RegAllocResult>> allRegAlloc_;
   std::vector<int> savedRegs_;
   int savedBytes_ = 0;
+  int subBytes_ = 0;
+  std::unordered_set<std::string> definedFuncs_;
   std::unordered_map<int, int> spillOffset_;
   std::unordered_map<int, int> allocaOffset_;
 };

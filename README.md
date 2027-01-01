@@ -96,9 +96,9 @@ make test
 
 | Benchmark | cc98 -O0 | cc98 -O2 | gcc -O0 | gcc -O1 |
 | :--- | :--- | :--- | :--- | :--- |
-| `fib35` | 62 ins / 50.8ms | 54 ins / 48.8ms | 41 ins / 31.2ms | 35 ins / 26.3ms |
-| `primes` | 109 ins / 3.9ms | 109 ins / 3.4ms | 56 ins / 3.0ms | 49 ins / 3.0ms |
-| `loop_licm` | 140 ins / 14.8ms | 125 ins / 10.1ms | 54 ins / 10.2ms | 37 ins / 0.4ms |
+| `fib35` | 51 ins / 47.0ms | **41 ins / 26.5ms** | 41 ins / 31.4ms | 35 ins / 26.8ms |
+| `primes` | 103 ins / 3.3ms | **102 ins / 3.2ms** | 56 ins / 3.3ms | 49 ins / 2.7ms |
+| `loop_licm` | 130 ins / 14.3ms | **120 ins / 6.7ms** | 54 ins / 11.1ms | 37 ins / 0.4ms |
 
 ## Feature Status
 
