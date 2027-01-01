@@ -136,11 +136,17 @@ class RV64CodeGen {
     allocaOffset_.clear();
 
     // Layout below s0:
-    //   -8(s0):  saved ra
-    //   -16(s0): saved s0
-    //   -24(s0), ...: saved s1..s11
-    //   followed by allocas and spilled vregs
-    int localTop = 16 + static_cast<int>(savedRegs_.size()) * 8;
+    //   if variadic: -8(s0)..-64(s0): contiguous register save area (a0..a7)
+    //   followed by saved ra, saved s0, saved s1..s11, allocas, spilled vregs
+    varArgAreaOff_ = fn.isVariadic ? 64 : 0;
+    numGpParams_ = 0;
+    for (const auto& p : fn.params) {
+      if (!p.isFloat && !p.onStack) ++numGpParams_;
+    }
+    int raOff = varArgAreaOff_ + 8;
+    int s0Off = varArgAreaOff_ + 16;
+    int savedBaseOff = varArgAreaOff_ + 24;
+    int localTop = s0Off + static_cast<int>(savedRegs_.size()) * 8;
 
     auto allocBytes = [&](int bytes) {
       int aligned = ((bytes + 7) / 8) * 8;
@@ -177,8 +183,8 @@ class RV64CodeGen {
       }
       if (hasCall) break;
     }
-    frameless_ = !hasCall && savedRegs_.empty() && allocaOffset_.empty() && spillOffset_.empty() &&
-                 fn.params.size() <= 8;
+    frameless_ = !hasCall && !fn.isVariadic && savedRegs_.empty() && allocaOffset_.empty() &&
+                 spillOffset_.empty() && fn.params.size() <= 8;
 
     os << ".globl " << fn.name << "\n";
     os << ".type " << fn.name << ", @function\n";
@@ -186,32 +192,42 @@ class RV64CodeGen {
     if (!frameless_) {
       emitAdjustSp(-frameSize_, os);
       if (frameSize_ <= 2047) {
-        os << "  sd ra, " << (frameSize_ - 8) << "(sp)\n";
-        os << "  sd s0, " << (frameSize_ - 16) << "(sp)\n";
-        os << "  addi s0, sp, " << frameSize_ << "\n";
+        os << "  addi t0, sp, " << frameSize_ << "\n";
       } else {
         os << "  li t0, " << frameSize_ << "\n";
         os << "  add t0, sp, t0\n";
-        os << "  sd ra, -8(t0)\n";
-        os << "  sd s0, -16(t0)\n";
-        os << "  mv s0, t0\n";
       }
+      if (fn.isVariadic) {
+        static const char* vaRegs[8] = {"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"};
+        for (int i = 0; i < 8; ++i) {
+          os << "  sd " << vaRegs[i] << ", " << (-64 + i * 8) << "(t0)\n";
+        }
+      }
+      os << "  sd ra, " << (-raOff) << "(t0)\n";
+      os << "  sd s0, " << (-s0Off) << "(t0)\n";
+      os << "  mv s0, t0\n";
 
       for (size_t i = 0; i < savedRegs_.size(); ++i) {
-        emitStoreFp(kAllocRegs[savedRegs_[i]], 24 + static_cast<int>(i) * 8, os);
+        emitStoreFp(kAllocRegs[savedRegs_[i]], savedBaseOff + static_cast<int>(i) * 8, os);
       }
     }
 
-    // Move incoming LP64 parameters (a0..a7, then 0(s0), 8(s0), ...)
+    // Move incoming LP64D parameters (a0..a7 / fa0..fa7, then 0(s0), 8(s0), ...)
     static const char* argRegs[8] = {"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"};
-    for (size_t i = 0; i < fn.params.size(); ++i) {
-      int vreg = fn.params[i].vreg;
-      if (i < 8) {
-        storeVReg(vreg, argRegs[i], os);
-      } else {
-        int callerOff = static_cast<int>(i - 8) * 8;
-        os << "  ld t0, " << callerOff << "(s0)\n";
-        storeVReg(vreg, "t0", os);
+    static const char* fargRegs[8] = {"fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7"};
+    {
+      int gpIdx = 0, fpIdx = 0, stackIdx = 0;
+      for (const auto& p : fn.params) {
+        if (!p.onStack && p.isFloat && fpIdx < 8) {
+          os << "  fmv.x.d t0, " << fargRegs[fpIdx++] << "\n";
+          storeVReg(p.vreg, "t0", os);
+        } else if (!p.onStack && !p.isFloat && gpIdx < 8) {
+          storeVReg(p.vreg, argRegs[gpIdx++], os);
+        } else {
+          int callerOff = stackIdx++ * 8;
+          os << "  ld t0, " << callerOff << "(s0)\n";
+          storeVReg(p.vreg, "t0", os);
+        }
       }
     }
 
@@ -377,19 +393,31 @@ class RV64CodeGen {
       case ir::Opcode::Load: {
         const char* p = resolveSrc(inst.args[0], "t0", os);
         const char* rd = resolveDst(inst.result);
-        const char* mnem = inst.memWidth == 1   ? (inst.memUnsigned ? "lbu" : "lb")
-                           : inst.memWidth == 2 ? (inst.memUnsigned ? "lhu" : "lh")
-                           : inst.memWidth == 4 ? (inst.memUnsigned ? "lwu" : "lw")
-                                                : "ld";
-        os << "  " << mnem << " " << rd << ", 0(" << p << ")\n";
+        if (inst.memFloat32) {
+          os << "  flw ft0, 0(" << p << ")\n";
+          os << "  fcvt.d.s ft0, ft0\n";
+          os << "  fmv.x.d " << rd << ", ft0\n";
+        } else {
+          const char* mnem = inst.memWidth == 1   ? (inst.memUnsigned ? "lbu" : "lb")
+                             : inst.memWidth == 2 ? (inst.memUnsigned ? "lhu" : "lh")
+                             : inst.memWidth == 4 ? (inst.memUnsigned ? "lwu" : "lw")
+                                                  : "ld";
+          os << "  " << mnem << " " << rd << ", 0(" << p << ")\n";
+        }
         finishDst(inst.result, rd, os);
         break;
       }
       case ir::Opcode::Store: {
         const char* v = resolveSrc(inst.args[0], "t0", os);
         const char* p = resolveSrc(inst.args[1], "t1", os);
-        const char* mnem = inst.memWidth == 1 ? "sb" : inst.memWidth == 2 ? "sh" : (inst.memWidth == 4 ? "sw" : "sd");
-        os << "  " << mnem << " " << v << ", 0(" << p << ")\n";
+        if (inst.memFloat32) {
+          os << "  fmv.d.x ft0, " << v << "\n";
+          os << "  fcvt.s.d ft0, ft0\n";
+          os << "  fsw ft0, 0(" << p << ")\n";
+        } else {
+          const char* mnem = inst.memWidth == 1 ? "sb" : inst.memWidth == 2 ? "sh" : (inst.memWidth == 4 ? "sw" : "sd");
+          os << "  " << mnem << " " << v << ", 0(" << p << ")\n";
+        }
         break;
       }
       case ir::Opcode::Gep: {
@@ -562,47 +590,81 @@ class RV64CodeGen {
       }
       case ir::Opcode::Ret:
         if (!inst.args.empty()) {
-          loadOperand(inst.args[0], "a0", os);
+          if (inst.retFloat) {
+            loadOperand(inst.args[0], "t0", os);
+            os << "  fmv.d.x fa0, t0\n";
+          } else {
+            loadOperand(inst.args[0], "a0", os);
+          }
         }
         if (!frameless_) {
+          int raOff = varArgAreaOff_ + 8;
+          int s0Off = varArgAreaOff_ + 16;
+          int savedBaseOff = varArgAreaOff_ + 24;
           for (size_t i = 0; i < savedRegs_.size(); ++i) {
-            emitLoadFp(kAllocRegs[savedRegs_[i]], 24 + static_cast<int>(i) * 8, os);
+            emitLoadFp(kAllocRegs[savedRegs_[i]], savedBaseOff + static_cast<int>(i) * 8, os);
           }
-          emitLoadFp("ra", 8, os);
-          emitLoadFp("s0", 16, os);
+          emitLoadFp("ra", raOff, os);
+          emitLoadFp("s0", s0Off, os);
           emitAdjustSp(frameSize_, os);
         }
         os << "  ret\n";
         break;
       case ir::Opcode::Call: {
-        size_t stackArgCount = inst.args.size() > 8 ? inst.args.size() - 8 : 0;
-        int stackArgBytes = static_cast<int>(((stackArgCount * 8 + 15) / 16) * 16);
-        if (stackArgBytes > 0) {
-          emitAdjustSp(-stackArgBytes, os);
-          for (size_t i = 8; i < inst.args.size(); ++i) {
-            loadOperand(inst.args[i], "t0", os);
-            os << "  sd t0, " << ((i - 8) * 8) << "(sp)\n";
+        static const char* argRegs[8] = {"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"};
+        static const char* fargRegs[8] = {"fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7"};
+        size_t firstArg = inst.indirect ? 1 : 0;
+        size_t numArgs = inst.args.size() > firstArg ? inst.args.size() - firstArg : 0;
+        std::vector<size_t> regGp, regFp, stackIdxs;
+        for (size_t i = 0; i < numArgs; ++i) {
+          bool isF = i < inst.argFloat.size() && inst.argFloat[i];
+          bool forceStack = i < inst.argStack.size() && inst.argStack[i];
+          if (forceStack) {
+            stackIdxs.push_back(firstArg + i);
+          } else if (isF && regFp.size() < 8) {
+            regFp.push_back(firstArg + i);
+          } else if (!isF && regGp.size() < 8) {
+            regGp.push_back(firstArg + i);
+          } else {
+            stackIdxs.push_back(firstArg + i);
           }
         }
-        static const char* argRegs[8] = {"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"};
-        size_t regArgCount = std::min<size_t>(inst.args.size(), 8);
-        for (size_t i = 0; i < regArgCount; ++i) {
-          loadOperand(inst.args[i], argRegs[i], os);
+        int stackArgBytes = static_cast<int>(((stackIdxs.size() * 8 + 15) / 16) * 16);
+        if (stackArgBytes > 0) {
+          emitAdjustSp(-stackArgBytes, os);
+          for (size_t s = 0; s < stackIdxs.size(); ++s) {
+            loadOperand(inst.args[stackIdxs[s]], "t0", os);
+            os << "  sd t0, " << (s * 8) << "(sp)\n";
+          }
+        }
+        for (size_t i = 0; i < regGp.size(); ++i) {
+          loadOperand(inst.args[regGp[i]], argRegs[i], os);
+        }
+        for (size_t i = 0; i < regFp.size(); ++i) {
+          loadOperand(inst.args[regFp[i]], "t0", os);
+          os << "  fmv.d.x " << fargRegs[i] << ", t0\n";
         }
         if (inst.indirect) {
-          throw std::runtime_error("rv64 backend: indirect calls are not supported yet");
+          loadOperand(inst.args[0], "t1", os);
+          os << "  jalr ra, t1, 0\n";
+        } else {
+          os << "  call " << inst.callee << "\n";
         }
-        os << "  call " << inst.callee << "\n";
         if (stackArgBytes > 0) emitAdjustSp(stackArgBytes, os);
         if (inst.result >= 0) {
-          switch (inst.retExt) {
-            case 1: os << "  slli a0, a0, 56\n  srai a0, a0, 56\n"; break;
-            case 2: os << "  andi a0, a0, 255\n"; break;
-            case 3: os << "  slli a0, a0, 48\n  srai a0, a0, 48\n"; break;
-            case 4: os << "  slli a0, a0, 48\n  srli a0, a0, 48\n"; break;
-            case 5: os << "  sext.w a0, a0\n"; break;
-            case 6: os << "  slli a0, a0, 32\n  srli a0, a0, 32\n"; break;
-            default: break;
+          if (inst.retFloat) {
+            if (inst.ret2 == 1) os << "  mv a1, a0\n";
+            os << "  fmv.x.d a0, fa0\n";
+          } else {
+            switch (inst.retExt) {
+              case 1: os << "  slli a0, a0, 56\n  srai a0, a0, 56\n"; break;
+              case 2: os << "  andi a0, a0, 255\n"; break;
+              case 3: os << "  slli a0, a0, 48\n  srai a0, a0, 48\n"; break;
+              case 4: os << "  slli a0, a0, 48\n  srli a0, a0, 48\n"; break;
+              case 5: os << "  sext.w a0, a0\n"; break;
+              case 6: os << "  slli a0, a0, 32\n  srli a0, a0, 32\n"; break;
+              default: break;
+            }
           }
           storeVReg(inst.result, "a0", os);
         }
@@ -613,14 +675,88 @@ class RV64CodeGen {
       case ir::Opcode::FAdd:
       case ir::Opcode::FSub:
       case ir::Opcode::FMul:
-      case ir::Opcode::FDiv:
-      case ir::Opcode::FNeg:
-      case ir::Opcode::FCmp:
-      case ir::Opcode::SIToFP:
-      case ir::Opcode::FPToSI:
-      case ir::Opcode::VaStart:
-      case ir::Opcode::CallRet2:
-        throw std::runtime_error("rv64 backend: floating-point / varargs not supported yet");
+      case ir::Opcode::FDiv: {
+        loadOperand(inst.args[0], "t0", os);
+        loadOperand(inst.args[1], "t1", os);
+        os << "  fmv.d.x ft0, t0\n";
+        os << "  fmv.d.x ft1, t1\n";
+        const char* fop = inst.op == ir::Opcode::FAdd   ? "fadd.d"
+                          : inst.op == ir::Opcode::FSub ? "fsub.d"
+                          : inst.op == ir::Opcode::FMul ? "fmul.d"
+                                                        : "fdiv.d";
+        os << "  " << fop << " ft0, ft0, ft1\n";
+        const char* rd = resolveDst(inst.result);
+        os << "  fmv.x.d " << rd << ", ft0\n";
+        finishDst(inst.result, rd, os);
+        break;
+      }
+      case ir::Opcode::FNeg: {
+        loadOperand(inst.args[0], "t0", os);
+        os << "  fmv.d.x ft0, t0\n";
+        os << "  fneg.d ft0, ft0\n";
+        const char* rd = resolveDst(inst.result);
+        os << "  fmv.x.d " << rd << ", ft0\n";
+        finishDst(inst.result, rd, os);
+        break;
+      }
+      case ir::Opcode::FCmp: {
+        loadOperand(inst.args[0], "t0", os);
+        loadOperand(inst.args[1], "t1", os);
+        os << "  fmv.d.x ft0, t0\n";
+        os << "  fmv.d.x ft1, t1\n";
+        const char* rd = resolveDst(inst.result);
+        switch (inst.pred) {
+          case ir::ICmpPred::EQ: os << "  feq.d " << rd << ", ft0, ft1\n"; break;
+          case ir::ICmpPred::NE:
+            os << "  feq.d " << rd << ", ft0, ft1\n";
+            os << "  xori " << rd << ", " << rd << ", 1\n";
+            break;
+          case ir::ICmpPred::LT:
+          case ir::ICmpPred::ULT: os << "  flt.d " << rd << ", ft0, ft1\n"; break;
+          case ir::ICmpPred::LE:
+          case ir::ICmpPred::ULE: os << "  fle.d " << rd << ", ft0, ft1\n"; break;
+          case ir::ICmpPred::GT:
+          case ir::ICmpPred::UGT: os << "  flt.d " << rd << ", ft1, ft0\n"; break;
+          case ir::ICmpPred::GE:
+          case ir::ICmpPred::UGE: os << "  fle.d " << rd << ", ft1, ft0\n"; break;
+        }
+        finishDst(inst.result, rd, os);
+        break;
+      }
+      case ir::Opcode::SIToFP: {
+        loadOperand(inst.args[0], "t0", os);
+        os << "  fcvt.d.l ft0, t0\n";
+        const char* rd = resolveDst(inst.result);
+        os << "  fmv.x.d " << rd << ", ft0\n";
+        finishDst(inst.result, rd, os);
+        break;
+      }
+      case ir::Opcode::FPToSI: {
+        loadOperand(inst.args[0], "t0", os);
+        os << "  fmv.d.x ft0, t0\n";
+        const char* rd = resolveDst(inst.result);
+        os << "  fcvt.l.d " << rd << ", ft0, rtz\n";
+        finishDst(inst.result, rd, os);
+        break;
+      }
+      case ir::Opcode::VaStart: {
+        // RV64 LP64 va_list is a void* pointing at the next variadic arg in the contiguous save area.
+        loadOperand(inst.args[0], "t0", os);
+        int startOff = varArgAreaOff_ - 8 * numGpParams_;
+        emitAddrFp("t1", startOff, os);
+        os << "  sd t1, 0(t0)\n";
+        break;
+      }
+      case ir::Opcode::CallRet2: {
+        bool firstF = !inst.argFloat.empty() && inst.argFloat[0];
+        if (inst.retFloat) {
+          os << "  fmv.x.d t0, " << (firstF ? "fa1" : "fa0") << "\n";
+          storeVReg(inst.result, "t0", os);
+        } else {
+          storeVReg(inst.result, "a1", os);
+        }
+        break;
+      }
       case ir::Opcode::Phi:
         assert(false && "phi must be lowered before rv64 codegen");
         break;
@@ -633,6 +769,8 @@ class RV64CodeGen {
   std::vector<std::pair<std::string, RegAllocResult>> allRegAlloc_;
   std::vector<int> savedRegs_;
   int frameSize_ = 0;
+  int varArgAreaOff_ = 0;
+  int numGpParams_ = 0;
   int selLabelCounter_ = 0;
   std::unordered_map<int, int> spillOffset_;
   std::unordered_map<int, int> allocaOffset_;
