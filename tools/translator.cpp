@@ -13,6 +13,7 @@
 #include "const_fold_dce.hpp"
 #include "copy_coalesce.hpp"
 #include "gvn.hpp"
+#include "if_convert.hpp"
 #include "inline.hpp"
 #include "ir.hpp"
 #include "irgen.hpp"
@@ -192,6 +193,7 @@ int main(int argc, char** argv) {
       pm.addPass(std::make_unique<cc98::opt::GVNPass>());
       pm.addPass(std::make_unique<cc98::opt::LICMPass>());
       pm.addPass(std::make_unique<cc98::opt::LoopRotatePass>());
+      pm.addPass(std::make_unique<cc98::opt::IfConvertPass>());
       pm.addPass(std::make_unique<cc98::opt::SCCPPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
@@ -206,6 +208,7 @@ int main(int argc, char** argv) {
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
       pm.addPass(std::make_unique<cc98::opt::GVNPass>());
       pm.addPass(std::make_unique<cc98::opt::LoopRotatePass>());
+      pm.addPass(std::make_unique<cc98::opt::IfConvertPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
     }

@@ -496,9 +496,38 @@ class X86CodeGen {
 
   static bool fitsImm32(int64_t v) { return v >= -2147483648LL && v <= 2147483647LL; }
 
-  void emitBinOpX86(const char* opName, const ir::Inst& inst, std::ostream& os) {
+  void emitBinOpX86(const char* opName, const ir::Inst& inst, std::ostream& os,
+                    bool commutative = false) {
     const char* dstPhys = physRegOfVReg(inst.result);
+    const char* lhsPhys = physRegOf(inst.args[0]);
     const char* rhsPhys = physRegOf(inst.args[1]);
+    // 3-address Add/Sub with immediate via leaq: 1 ins instead of mov + add/sub
+    if (dstPhys && lhsPhys && std::string(dstPhys) != lhsPhys && inst.args[1].isImm() &&
+        (inst.op == ir::Opcode::Add || inst.op == ir::Opcode::Sub)) {
+      int64_t off = (inst.op == ir::Opcode::Add) ? inst.args[1].imm : -inst.args[1].imm;
+      if (fitsImm32(off)) {
+        os << "  leaq " << off << "(" << lhsPhys << "), " << dstPhys << "\n";
+        return;
+      }
+    }
+    // 3-address reg+reg Add via leaq: 1 ins instead of mov + add
+    if (inst.op == ir::Opcode::Add && dstPhys && lhsPhys && rhsPhys &&
+        std::string(dstPhys) != lhsPhys && std::string(dstPhys) != rhsPhys) {
+      os << "  leaq (" << lhsPhys << ", " << rhsPhys << ", 1), " << dstPhys << "\n";
+      return;
+    }
+    // Commutative in-place shortcut: dst already holds rhs -> apply op with lhs directly!
+    if (commutative && dstPhys && rhsPhys && std::string(dstPhys) == rhsPhys) {
+      if (inst.args[0].isImm() && fitsImm32(inst.args[0].imm)) {
+        os << "  " << opName << " $" << inst.args[0].imm << ", " << dstPhys << "\n";
+      } else if (lhsPhys) {
+        os << "  " << opName << " " << lhsPhys << ", " << dstPhys << "\n";
+      } else {
+        loadOperand(inst.args[0], "%rcx", os);
+        os << "  " << opName << " %rcx, " << dstPhys << "\n";
+      }
+      return;
+    }
     // Compute directly in dstPhys if it doesn't alias rhs
     const char* target = (dstPhys && (!rhsPhys || std::string(dstPhys) != rhsPhys)) ? dstPhys : "%rax";
     loadOperand(inst.args[0], target, os);
@@ -599,14 +628,19 @@ class X86CodeGen {
               (dstPhys && (!rhsPhys || std::string(dstPhys) != rhsPhys)) ? dstPhys : "%rax";
           loadOperand(inst.args[0], target, os);
           loadOperand(inst.args[1], "%rcx", os);
-          os << "  imulq $" << inst.gepStride << ", %rcx, %rcx\n";
+          if (inst.gepStride > 0 && (inst.gepStride & (inst.gepStride - 1)) == 0) {
+            int shift = __builtin_ctzll(static_cast<unsigned long long>(inst.gepStride));
+            os << "  shlq $" << shift << ", %rcx\n";
+          } else {
+            os << "  imulq $" << inst.gepStride << ", %rcx, %rcx\n";
+          }
           os << "  addq %rcx, " << target << "\n";
           if (target != dstPhys) storeVReg(inst.result, target, os);
         }
         break;
       }
       case ir::Opcode::Add:
-        emitBinOpX86("addq", inst, os);
+        emitBinOpX86("addq", inst, os, /*commutative=*/true);
         break;
       case ir::Opcode::Sub:
         emitBinOpX86("subq", inst, os);
@@ -622,7 +656,7 @@ class X86CodeGen {
           os << "  salq $" << shift << ", " << target << "\n";
           if (!dstPhys) storeVReg(inst.result, target, os);
         } else {
-          emitBinOpX86("imulq", inst, os);
+          emitBinOpX86("imulq", inst, os, /*commutative=*/true);
         }
         break;
       }
@@ -649,13 +683,13 @@ class X86CodeGen {
         break;
       }
       case ir::Opcode::And:
-        emitBinOpX86("andq", inst, os);
+        emitBinOpX86("andq", inst, os, /*commutative=*/true);
         break;
       case ir::Opcode::Or:
-        emitBinOpX86("orq", inst, os);
+        emitBinOpX86("orq", inst, os, /*commutative=*/true);
         break;
       case ir::Opcode::Xor:
-        emitBinOpX86("xorq", inst, os);
+        emitBinOpX86("xorq", inst, os, /*commutative=*/true);
         break;
       case ir::Opcode::Shl: {
         const char* dstPhys = physRegOfVReg(inst.result);
@@ -744,6 +778,43 @@ class X86CodeGen {
         const char* dst = dstPhys ? dstPhys : "%rax";
         os << "  movzbq %al, " << dst << "\n";
         if (!dstPhys) storeVReg(inst.result, dst, os);
+        break;
+      }
+      case ir::Opcode::Select: {
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* condPhys = physRegOf(inst.args[0]);
+        const char* tPhys = physRegOf(inst.args[1]);
+        const char* fPhys = physRegOf(inst.args[2]);
+        if (dstPhys && tPhys && std::string(dstPhys) == tPhys &&
+            (!condPhys || std::string(dstPhys) != condPhys)) {
+          const char* fReg = (fPhys && std::string(fPhys) != dstPhys) ? fPhys : "%rcx";
+          if (std::string(fReg) == "%rcx") loadOperand(inst.args[2], "%rcx", os);
+          const char* cReg = condPhys;
+          if (!cReg) {
+            loadOperand(inst.args[0], "%rax", os);
+            cReg = "%rax";
+          }
+          os << "  testq " << cReg << ", " << cReg << "\n";
+          os << "  cmoveq " << fReg << ", " << dstPhys << "\n";
+        } else if (dstPhys && fPhys && std::string(dstPhys) == fPhys &&
+                   (!condPhys || std::string(dstPhys) != condPhys)) {
+          const char* tReg = (tPhys && std::string(tPhys) != dstPhys) ? tPhys : "%rcx";
+          if (std::string(tReg) == "%rcx") loadOperand(inst.args[1], "%rcx", os);
+          const char* cReg = condPhys;
+          if (!cReg) {
+            loadOperand(inst.args[0], "%rax", os);
+            cReg = "%rax";
+          }
+          os << "  testq " << cReg << ", " << cReg << "\n";
+          os << "  cmovneq " << tReg << ", " << dstPhys << "\n";
+        } else {
+          loadOperand(inst.args[0], "%rdx", os);
+          loadOperand(inst.args[2], "%rax", os);
+          loadOperand(inst.args[1], "%rcx", os);
+          os << "  testq %rdx, %rdx\n";
+          os << "  cmovneq %rcx, %rax\n";
+          storeVReg(inst.result, "%rax", os);
+        }
         break;
       }
       case ir::Opcode::Copy: {

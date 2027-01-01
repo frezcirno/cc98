@@ -129,6 +129,23 @@ class SCCPPass : public Pass {
         return;
       }
 
+      if (inst->op == ir::Opcode::Select && inst->args.size() == 3) {
+        Lattice c = getLat(inst->args[0]);
+        if (c.state == State::Top) return;
+        if (c.state == State::Const) {
+          updateLat(inst->result, getLat(c.val != 0 ? inst->args[1] : inst->args[2]));
+        } else {
+          Lattice lt = getLat(inst->args[1]);
+          Lattice lf = getLat(inst->args[2]);
+          if (lt.state == State::Const && lf.state == State::Const && lt.val == lf.val) {
+            updateLat(inst->result, lt);
+          } else {
+            updateLat(inst->result, {State::Bottom, 0});
+          }
+        }
+        return;
+      }
+
       if (inst->op == ir::Opcode::Alloca || inst->op == ir::Opcode::Load ||
           inst->op == ir::Opcode::Call || inst->op == ir::Opcode::Gep) {
         updateLat(inst->result, {State::Bottom, 0});

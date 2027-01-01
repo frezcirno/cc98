@@ -479,6 +479,21 @@ class RV64CodeGen {
         finishDst(inst.result, rd, os);
         break;
       }
+      case ir::Opcode::Select: {
+        int id = selLabelCounter_++;
+        std::string tLbl = ".Lsel_t_" + std::to_string(id);
+        std::string eLbl = ".Lsel_e_" + std::to_string(id);
+        const char* c = resolveSrc(inst.args[0], "t0", os);
+        const char* rd = resolveDst(inst.result);
+        os << "  bnez " << c << ", " << tLbl << "\n";
+        loadOperand(inst.args[2], rd, os);
+        os << "  j " << eLbl << "\n";
+        os << tLbl << ":\n";
+        loadOperand(inst.args[1], rd, os);
+        os << eLbl << ":\n";
+        finishDst(inst.result, rd, os);
+        break;
+      }
       case ir::Opcode::Copy: {
         const char* rd = resolveDst(inst.result);
         loadOperand(inst.args[0], rd, os);
@@ -544,6 +559,7 @@ class RV64CodeGen {
   std::vector<std::pair<std::string, RegAllocResult>> allRegAlloc_;
   std::vector<int> savedRegs_;
   int frameSize_ = 0;
+  int selLabelCounter_ = 0;
   std::unordered_map<int, int> spillOffset_;
   std::unordered_map<int, int> allocaOffset_;
 };

@@ -109,6 +109,16 @@ class ConstFoldDCEPass : public Pass {
       return inst.args[0];
     }
 
+    if (inst.op == ir::Opcode::Select && inst.args.size() == 3) {
+      if (inst.args[0].isImm()) {
+        return inst.args[0].imm != 0 ? inst.args[1] : inst.args[2];
+      }
+      if (sameOperand(inst.args[1], inst.args[2])) {
+        return inst.args[1];
+      }
+      return ir::Operand::makeNone();
+    }
+
     if (inst.op == ir::Opcode::Phi) {
       if (inst.phiIncoming.empty()) return ir::Operand::makeNone();
       ir::Operand unique = ir::Operand::makeNone();

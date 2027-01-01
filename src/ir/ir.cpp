@@ -50,6 +50,7 @@ const char* opcodeName(Opcode op) {
     case Opcode::Not: return "not";
     case Opcode::LNot: return "lnot";
     case Opcode::ICmp: return "icmp";
+    case Opcode::Select: return "select";
     case Opcode::Br: return "br";
     case Opcode::CondBr: return "condbr";
     case Opcode::Ret: return "ret";

@@ -38,6 +38,7 @@ enum class Opcode {
   LNot,
   // Comparison
   ICmp,
+  Select,
   // Control flow (terminators)
   Br,
   CondBr,
