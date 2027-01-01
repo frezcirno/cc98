@@ -92,13 +92,20 @@ make test
 | `test/` | Sample `.cmm` inputs and `run_tests.sh` end-to-end test suite (64 checks across `-O0/-O2/-O3`, x86-64 + optional QEMU RV64) |
 | `.github/workflows/` | GitHub Actions CI running full x86-64 + QEMU RV64 test suite on every push/PR |
 
-## Benchmarks (`make bench`, Linux x86-64)
+## Benchmarks (`make bench`, Linux x86-64, best of 3 runs, exit-code verified vs `gcc -O2`)
 
-| Benchmark | cc98 -O0 | cc98 -O2 | **cc98 -O3** | gcc -O1 | gcc -O2 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `fib35` | 55 ins / 45.1ms | 47 ins / 26.5ms | **112 ins / 15.6ms** | 35 ins / 25.9ms | 320 ins / 10.2ms |
-| `primes` | 107 ins / 3.0ms | 102 ins / 3.0ms | **102 ins / 2.9ms** | 49 ins / 2.8ms | 64 ins / 2.6ms |
-| `loop_licm` | 125 ins / 15.2ms | 121 ins / 0.4ms | **121 ins / 0.4ms** | 37 ins / 0.3ms | 63 ins / 1.8ms |
+| Benchmark | cc98 -O0 | cc98 -O2 | **cc98 -O3** | gcc -O0 | gcc -O1 | gcc -O2 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `fib35` | 55 ins / 45.2ms | 47 ins / 25.8ms | **112 ins / 15.1ms** | 41 ins / 31.4ms | 35 ins / 25.5ms | 320 ins / 10.4ms |
+| `primes` | 107 ins / 3.8ms | 102 ins / 3.6ms | **102 ins / 3.8ms** | 56 ins / 3.7ms | 49 ins / 3.4ms | 64 ins / 3.4ms |
+| `loop_licm` | 125 ins / 15.1ms | 121 ins / 0.3ms | **121 ins / 0.3ms** | 54 ins / 10.2ms | 37 ins / 0.3ms | 63 ins / 1.7ms |
+| `matmul` | 198 ins / 1.8ms | 151 ins / 1.2ms | **151 ins / 1.3ms** | 105 ins / 1.3ms | 64 ins / 0.5ms | 91 ins / 0.4ms |
+| `quicksort` | 230 ins / 1.7ms | 213 ins / 1.5ms | **328 ins / 1.4ms** | 134 ins / 1.4ms | 106 ins / 1.2ms | 108 ins / 1.3ms |
+| `sieve` | 158 ins / 4.5ms | 140 ins / 4.6ms | **143 ins / 4.9ms** | 72 ins / 4.0ms | 49 ins / 1.6ms | 53 ins / 1.2ms |
+| `struct_list` | 113 ins / 4.8ms | 84 ins / 4.2ms | **87 ins / 4.1ms** | 64 ins / 4.3ms | 35 ins / 3.7ms | 26 ins / 3.9ms |
+| `vm_switch` | 122 ins / 0.7ms | 99 ins / 0.6ms | **99 ins / 0.6ms** | 61 ins / 0.6ms | 44 ins / 0.4ms | 43 ins / 0.4ms |
+
+**Geometric-mean speedup of `cc98 -O3`**: **2.03x** vs `cc98 -O0`, **1.65x** vs `gcc -O0`, **0.73x** of `gcc -O1`, **0.78x** of `gcc -O2`.
 
 ## Feature Status
 
