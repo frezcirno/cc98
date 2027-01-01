@@ -9,11 +9,12 @@
 
 namespace cc98::opt {
 
-// Module-level Function Inlining for small non-recursive helper functions
+// Module-level Function Inlining (supports optional bounded recursive self-inlining for -O3)
 class InlinePass : public Pass {
  public:
-  explicit InlinePass(size_t maxInsts = 32) : maxInsts_(maxInsts) {}
-  const char* name() const override { return "inline"; }
+  explicit InlinePass(size_t maxInsts = 32, bool allowSelfInline = false, int maxSelfUnrolls = 1)
+      : maxInsts_(maxInsts), allowSelfInline_(allowSelfInline), maxSelfUnrolls_(maxSelfUnrolls) {}
+  const char* name() const override { return allowSelfInline_ ? "self-inline" : "inline"; }
 
   bool runModule(ir::Module& mod) override {
     bool anyChanged = false;
@@ -21,6 +22,32 @@ class InlinePass : public Pass {
     for (auto& callerPtr : mod.functions) {
       ir::Function& caller = *callerPtr;
       if (caller.isDecl) continue;
+
+      if (allowSelfInline_) {
+        for (int round = 0; round < maxSelfUnrolls_; ++round) {
+          // Snapshot current function size and call sites before cloning into itself
+          size_t curInsts = 0;
+          std::vector<std::pair<size_t, size_t>> selfSites;
+          for (size_t bi = 0; bi < caller.blocks.size(); ++bi) {
+            curInsts += caller.blocks[bi]->insts.size();
+            for (size_t ii = 0; ii < caller.blocks[bi]->insts.size(); ++ii) {
+              ir::Inst* inst = caller.blocks[bi]->insts[ii].get();
+              if (inst->op == ir::Opcode::Call && inst->callee == caller.name &&
+                  inst->args.size() == caller.params.size()) {
+                selfSites.push_back({bi, ii});
+              }
+            }
+          }
+          if (selfSites.empty() || curInsts > maxInsts_) break;
+
+          // Inline the first self-call site using a frozen snapshot of caller's blocks
+          // Note: snapshot via copying block pointers & inst counts before mutation
+          inlineSelfCallSite(caller, selfSites[0].first, selfSites[0].second);
+          caller.rebuildCFG();
+          anyChanged = true;
+        }
+        continue;
+      }
 
       bool changed = true;
       int inlineBudget = 8;
@@ -48,6 +75,27 @@ class InlinePass : public Pass {
   }
 
  private:
+  void inlineSelfCallSite(ir::Function& fn, size_t callBBIdx, size_t callInstIdx) {
+    // Deep-clone `fn` into a temporary standalone Function, then inline that clone into `fn`
+    ir::Function snap(fn.name, fn.retType, false);
+    snap.params = fn.params;
+    std::unordered_map<const ir::BasicBlock*, ir::BasicBlock*> bmap;
+    for (const auto& bb : fn.blocks) {
+      snap.blocks.push_back(std::make_unique<ir::BasicBlock>(bb->name));
+      bmap[bb.get()] = snap.blocks.back().get();
+    }
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+      ir::BasicBlock* dst = snap.blocks[bi].get();
+      for (const auto& inst : fn.blocks[bi]->insts) {
+        auto c = std::make_unique<ir::Inst>(*inst);
+        if (c->targetTrue) c->targetTrue = bmap[c->targetTrue];
+        if (c->targetFalse) c->targetFalse = bmap[c->targetFalse];
+        for (auto& [v, pbb] : c->phiIncoming) pbb = bmap[pbb];
+        dst->insts.push_back(std::move(c));
+      }
+    }
+    inlineCallSite(fn, callBBIdx, callInstIdx, snap);
+  }
   bool isInlineCandidate(const ir::Function& caller, const ir::Function* callee,
                          size_t argCount) const {
     if (!callee || callee->isDecl) return false;
@@ -180,6 +228,8 @@ class InlinePass : public Pass {
   }
 
   size_t maxInsts_;
+  bool allowSelfInline_;
+  int maxSelfUnrolls_;
 };
 
 }  // namespace cc98::opt

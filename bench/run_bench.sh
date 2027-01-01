@@ -67,8 +67,8 @@ print(f"{(t1 - t0) * 1000:.1f}ms (exit={p.returncode})")
 ' "$1"
 }
 
-printf "| %-12s | %-18s | %-18s | %-18s | %-18s |\n" "Benchmark" "cc98 -O0" "cc98 -O2" "gcc -O0" "gcc -O1"
-printf "| :--- | :--- | :--- | :--- | :--- |\n"
+printf "| %-10s | %-18s | %-18s | %-18s | %-18s | %-18s |\n" "Benchmark" "cc98 -O0" "cc98 -O2" "cc98 -O3" "gcc -O1" "gcc -O2"
+printf "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
 
 for bench in fib35 primes loop_licm; do
   src="$TMP_DIR/${bench}.c"
@@ -83,16 +83,21 @@ for bench in fib35 primes loop_licm; do
   c2_insts=$(count_asm_insts "$TMP_DIR/${bench}_c2.s")
   c2_time=$(time_ms "$TMP_DIR/${bench}_c2")
 
-  gcc -O0 -S "$src" -o "$TMP_DIR/${bench}_g0.s"
-  gcc "$TMP_DIR/${bench}_g0.s" -o "$TMP_DIR/${bench}_g0"
-  g0_insts=$(count_asm_insts "$TMP_DIR/${bench}_g0.s")
-  g0_time=$(time_ms "$TMP_DIR/${bench}_g0")
+  "$TRANSLATOR" -O3 -o "$TMP_DIR/${bench}_c3.s" "$src"
+  gcc "$TMP_DIR/${bench}_c3.s" -o "$TMP_DIR/${bench}_c3"
+  c3_insts=$(count_asm_insts "$TMP_DIR/${bench}_c3.s")
+  c3_time=$(time_ms "$TMP_DIR/${bench}_c3")
 
   gcc -O1 -S "$src" -o "$TMP_DIR/${bench}_g1.s"
   gcc "$TMP_DIR/${bench}_g1.s" -o "$TMP_DIR/${bench}_g1"
   g1_insts=$(count_asm_insts "$TMP_DIR/${bench}_g1.s")
   g1_time=$(time_ms "$TMP_DIR/${bench}_g1")
 
-  printf "| %-12s | %3d ins / %-9s | %3d ins / %-9s | %3d ins / %-9s | %3d ins / %-9s |\n" \
-    "$bench" "$c0_insts" "${c0_time%% *}" "$c2_insts" "${c2_time%% *}" "$g0_insts" "${g0_time%% *}" "$g1_insts" "${g1_time%% *}"
+  gcc -O2 -S "$src" -o "$TMP_DIR/${bench}_g2.s"
+  gcc "$TMP_DIR/${bench}_g2.s" -o "$TMP_DIR/${bench}_g2"
+  g2_insts=$(count_asm_insts "$TMP_DIR/${bench}_g2.s")
+  g2_time=$(time_ms "$TMP_DIR/${bench}_g2")
+
+  printf "| %-10s | %3d ins / %-9s | %3d ins / %-9s | %3d ins / %-9s | %3d ins / %-9s | %3d ins / %-9s |\n" \
+    "$bench" "$c0_insts" "${c0_time%% *}" "$c2_insts" "${c2_time%% *}" "$c3_insts" "${c3_time%% *}" "$g1_insts" "${g1_time%% *}" "$g2_insts" "${g2_time%% *}"
 done

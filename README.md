@@ -83,22 +83,22 @@ make test
 | :--- | :--- |
 | `src/frontend/` | Flex lexer (`lexer.l`), Bison C11 grammar (`parser.ypp` with `typedef` tracking), AST (`ast.hpp`, `ast_printer.hpp`), type system (`type.hpp`), and `Sema` (`sema.hpp`: struct layouts, typedefs, const eval) |
 | `src/ir/` | SSA-ready IR (`ir.hpp`/`ir.cpp`), `AST -> IR` lowering (`irgen.hpp`), CFG `.dot` & JSON trace exporter (`json_export.hpp`), and `IRVerifier` |
-| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SCCP` (`sccp.hpp`), `MemOpt` (`mem_opt.hpp`: store-to-load forwarding & DSE), `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp` with pure-function call hoisting), `LoopRotate` (`loop_rotate.hpp`), Function Inlining (`inline.hpp`), and `PhiElim` |
-| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp` with in-place reuse & Copy coalescing), x86-64 backend (`x86_64/codegen.hpp`: 11-reg leaf pool, frameless leaf, `leaq` GEP, branch fusion/inversion, peephole), and RISC-V 64 backend (`rv64/codegen.hpp`: 12-bit imm ops, frameless leaf, fused/inverted branches) |
-| `tools/` | `scanner`, `parser`, and `translator` CLI drivers (supports `--preprocess` via `gcc -E`) |
+| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SCCP` (`sccp.hpp`), `MemOpt` (`mem_opt.hpp`: store-to-load forwarding & DSE), `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp` with pure-function call hoisting), `LoopRotate` (`loop_rotate.hpp`), `TRE` (`tre.hpp`: tail-recursion + additive accumulator elimination), Function & Self-Inlining (`inline.hpp`), and `PhiElim` |
+| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp` with in-place reuse & Copy coalescing), x86-64 backend (`x86_64/codegen.hpp`: 11-reg leaf pool, frameless leaf, fast 32-bit `divl` with 64-bit `idivq` fallback, `leaq` GEP, branch fusion/inversion, peephole), and RISC-V 64 backend (`rv64/codegen.hpp`: 12-bit imm ops, frameless leaf, fused/inverted branches) |
+| `tools/` | `scanner`, `parser`, and `translator` CLI drivers (`-O0..-O3`, `--target=x86_64\|rv64`, `--preprocess`, `--emit-ir\|cfg\|json`) |
 | `playground/` | Zero-dependency interactive Compiler Playground (`server.py` + `index.html`) |
-| `bench/` | Automated x86-64 benchmark suite comparing `cc98 -O0/-O2` vs `gcc -O0/-O1` (`make bench`) |
+| `bench/` | Automated x86-64 benchmark suite comparing `cc98 -O0/-O2/-O3` vs `gcc -O1/-O2` (`make bench`) |
 | `docs/` | Architecture and IR specification (`docs/architecture.md`) |
-| `test/` | Sample `.cmm` inputs and `run_tests.sh` end-to-end test suite (43 checks, x86-64 + optional QEMU RV64) |
+| `test/` | Sample `.cmm` inputs and `run_tests.sh` end-to-end test suite (64 checks across `-O0/-O2/-O3`, x86-64 + optional QEMU RV64) |
 | `.github/workflows/` | GitHub Actions CI running full x86-64 + QEMU RV64 test suite on every push/PR |
 
 ## Benchmarks (`make bench`, Linux x86-64)
 
-| Benchmark | cc98 -O0 | cc98 -O2 | gcc -O0 | gcc -O1 |
-| :--- | :--- | :--- | :--- | :--- |
-| `fib35` | 49 ins / 46.0ms | **41 ins / 26.8ms** | 41 ins / 34.2ms | 35 ins / 26.6ms |
-| `primes` | 94 ins / 3.4ms | **82 ins / 3.5ms** | 56 ins / 2.9ms | 49 ins / 2.8ms |
-| `loop_licm` | 125 ins / 15.3ms | **121 ins / 0.4ms** | 54 ins / 10.4ms | 37 ins / 0.5ms |
+| Benchmark | cc98 -O0 | cc98 -O2 | **cc98 -O3** | gcc -O1 | gcc -O2 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `fib35` | 55 ins / 45.1ms | 47 ins / 26.5ms | **112 ins / 15.6ms** | 35 ins / 25.9ms | 320 ins / 10.2ms |
+| `primes` | 107 ins / 3.0ms | 102 ins / 3.0ms | **102 ins / 2.9ms** | 49 ins / 2.8ms | 64 ins / 2.6ms |
+| `loop_licm` | 125 ins / 15.2ms | 121 ins / 0.4ms | **121 ins / 0.4ms** | 37 ins / 0.3ms | 63 ins / 1.8ms |
 
 ## Feature Status
 

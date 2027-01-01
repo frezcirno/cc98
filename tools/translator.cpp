@@ -26,13 +26,14 @@
 #include "rv64/codegen.hpp"
 #include "sccp.hpp"
 #include "simplify_cfg.hpp"
+#include "tre.hpp"
 #include "x86_64/codegen.hpp"
 
 static void printUsage(const char* prog) {
   std::cout << "Usage: " << prog << " [options] <input file>\n"
             << "Options:\n"
-            << "  -o <file>              Write output to <file>\n"
-            << "  -O0 | -O1 | -O2        Optimization level (default: -O0)\n"
+            << "  -o <file>                Write output to <file>\n"
+            << "  -O0 | -O1 | -O2 | -O3    Optimization level (default: -O0)\n"
             << "  --target=x86_64|rv64   Target architecture (default: x86_64)\n"
             << "  --preprocess           Run `gcc -E -P` preprocessor before parsing\n"
             << "  --emit-ir              Emit textual SSA IR\n"
@@ -188,6 +189,18 @@ int main(int argc, char** argv) {
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
+    }
+
+    if (optLevel >= 3) {
+      pm.addPass(std::make_unique<cc98::opt::TREPass>());
+      pm.addPass(std::make_unique<cc98::opt::InlinePass>(64, /*allowSelfInline=*/true, /*maxSelfUnrolls=*/2));
+      pm.addPass(std::make_unique<cc98::opt::SCCPPass>());
+      pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
+      pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
+      pm.addPass(std::make_unique<cc98::opt::GVNPass>());
+      pm.addPass(std::make_unique<cc98::opt::LoopRotatePass>());
+      pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
+      pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
     }
 
     pm.run(*mod);

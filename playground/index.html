@@ -221,7 +221,8 @@
   <select id="optLevel" title="Optimization Level">
     <option value="0">-O0 (No Opt)</option>
     <option value="1">-O1 (SSA mem2reg + ConstFold)</option>
-    <option value="2" selected>-O2 (+ GVN / Multi-Pass)</option>
+    <option value="2" selected>-O2 (+ GVN / LICM / LoopRotate)</option>
+    <option value="3">-O3 (+ TRE / Self-Inline)</option>
   </select>
   <select id="target" title="Target Architecture">
     <option value="x86_64" selected>x86-64 (SysV ABI)</option>

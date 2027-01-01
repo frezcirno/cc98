@@ -502,28 +502,26 @@ class X86CodeGen {
         }
         break;
       }
-      case ir::Opcode::SDiv: {
-        loadOperand(inst.args[0], "%rax", os);
-        const char* rhsReg = physRegOf(inst.args[1]);
-        if (!rhsReg) {
-          loadOperand(inst.args[1], "%rcx", os);
-          rhsReg = "%rcx";
-        }
-        os << "  cqto\n";
-        os << "  idivq " << rhsReg << "\n";
-        storeVReg(inst.result, "%rax", os);
-        break;
-      }
+      case ir::Opcode::SDiv:
       case ir::Opcode::SRem: {
         loadOperand(inst.args[0], "%rax", os);
-        const char* rhsReg = physRegOf(inst.args[1]);
-        if (!rhsReg) {
-          loadOperand(inst.args[1], "%rcx", os);
-          rhsReg = "%rcx";
-        }
+        loadOperand(inst.args[1], "%rcx", os);
+        int id = divLabelCounter_++;
+        std::string slowLbl = ".Ldiv_slow_" + std::to_string(id);
+        std::string doneLbl = ".Ldiv_done_" + std::to_string(id);
+        // Fast path: if both operands are non-negative and < 2^31, %rdx becomes 0 and
+        // 32-bit unsigned `divl %ecx` is ~2.5x faster than 64-bit `idivq %rcx`.
+        os << "  movq %rax, %rdx\n";
+        os << "  orq %rcx, %rdx\n";
+        os << "  shrq $31, %rdx\n";
+        os << "  jne " << slowLbl << "\n";
+        os << "  divl %ecx\n";
+        os << "  jmp " << doneLbl << "\n";
+        os << slowLbl << ":\n";
         os << "  cqto\n";
-        os << "  idivq " << rhsReg << "\n";
-        storeVReg(inst.result, "%rdx", os);
+        os << "  idivq %rcx\n";
+        os << doneLbl << ":\n";
+        storeVReg(inst.result, inst.op == ir::Opcode::SDiv ? "%rax" : "%rdx", os);
         break;
       }
       case ir::Opcode::And:
@@ -718,6 +716,7 @@ class X86CodeGen {
   std::vector<int> savedRegs_;
   int savedBytes_ = 0;
   int subBytes_ = 0;
+  int divLabelCounter_ = 0;
   std::unordered_set<std::string> definedFuncs_;
   std::unordered_map<int, int> spillOffset_;
   std::unordered_map<int, int> allocaOffset_;

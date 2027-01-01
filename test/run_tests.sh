@@ -14,7 +14,7 @@ run_case() {
   local expected="$2"
   local src_file="$3"
 
-  for opt in -O0 -O2; do
+  for opt in -O0 -O2 -O3; do
     local tag="${name}[${opt}]"
     local asm_file="$TMP_DIR/${name}_${opt}.s"
     local bin_file="$TMP_DIR/${name}_${opt}"
@@ -458,6 +458,20 @@ else
   echo "[FAIL] frameless_leaf_x86"
   FAIL=$((FAIL + 1))
 fi
+
+# 25. Direct tail recursion (GCD) + negative division (verifies 64-bit idivq fallback)
+run_inline "tail_rec_gcd_neg_div" 13 '
+int gcd(int a, int b) {
+  if (b == 0) return a;
+  return gcd(b, a % b);
+}
+
+int main() {
+  int g = gcd(1071, 462);
+  int neg = (-40) / 5;
+  return g + neg;
+}
+'
 
 echo "----------------------------------------"
 echo "Passed: $PASS, Failed: $FAIL"

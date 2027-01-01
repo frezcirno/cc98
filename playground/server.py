@@ -46,7 +46,7 @@ class PlaygroundHandler(BaseHTTPRequestHandler):
         code = req.get("code", "")
         opt = str(req.get("optLevel", 2))
         target = req.get("target", "x86_64")
-        if opt not in ("0", "1", "2"):
+        if opt not in ("0", "1", "2", "3"):
             opt = "0"
         if target not in ("x86_64", "rv64"):
             target = "x86_64"
