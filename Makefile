@@ -1,54 +1,59 @@
 ifeq ($(DEBUG), 2)
-	CFLAGS = -DDEBUG -g -Wall
+	CXXFLAGS = -std=c++17 -DDEBUG -g -Wall
 	FXFLAGS = -d
 	BSFLAGS = -t
 else ifeq ($(DEBUG), 1)
-	CFLAGS = -DDEBUG -g -Wall
+	CXXFLAGS = -std=c++17 -DDEBUG -g -Wall
 	FXFLAGS =
 	BSFLAGS =
 else
-	CFLAGS = -O2 -Wall
+	CXXFLAGS = -std=c++17 -O2 -Wall
 	FXFLAGS =
 	BSFLAGS =
 endif
 
-SOURCES = \
-	lexer.yy.cpp \
-	ast.cpp \
-	type.cpp \
-	ir.cpp \
-	c2.cpp
+BUILD_DIR = build
+INCLUDES = -I$(BUILD_DIR) -Isrc -Isrc/frontend -Isrc/ir -Isrc/opt -Isrc/backend -Isrc/backend/x86_64
 
-.PHONY: all
+FRONTEND_SRCS = \
+	src/frontend/ast.cpp \
+	src/frontend/type.cpp \
+	src/frontend/c2.cpp
+
+IR_SRCS = \
+	src/ir/ir.cpp
+
+GEN_LEXER = $(BUILD_DIR)/lexer.yy.cpp
+GEN_PARSER = $(BUILD_DIR)/parser.tab.cpp
+GEN_PARSER_H = $(BUILD_DIR)/parser.tab.hpp
+
+.PHONY: all test graph clean
 all: scanner parser translator
 
-.PHONY: scanner
-scanner: $(SOURCES) lexer.yy.cpp scanner.cpp | parser.tab.cpp
-	g++ -o $@ $^ -lfl $(CFLAGS)
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
 
-.PHONY: parser
-parser: $(SOURCES) lexer.yy.cpp parser.tab.cpp parser.cpp
-	g++ -o $@ $^ -lfl -ly -lm $(CFLAGS)
+$(GEN_PARSER) $(GEN_PARSER_H): src/frontend/parser.ypp | $(BUILD_DIR)
+	bison -v $(BSFLAGS) -o $(GEN_PARSER) $<
 
-.PHONY: translator
-translator: $(SOURCES) lexer.yy.cpp parser.tab.cpp translator.cpp
-	g++ -o $@ $^ -lfl -ly -lm $(CFLAGS)
+$(GEN_LEXER): src/frontend/lexer.l $(GEN_PARSER_H) | $(BUILD_DIR)
+	flex -C -o $(GEN_LEXER) $(FXFLAGS) $<
 
-.PHONY: graph
-graph: parser.ypp
-	bison -v $(BSFLAGS) --graph $^
-	dot -Tpng parser.dot -o parser.png
+scanner: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) tools/scanner.cpp $(GEN_PARSER_H)
+	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) tools/scanner.cpp -lfl $(CXXFLAGS) $(INCLUDES)
 
-parser.tab.cpp: parser.ypp
-	bison -v $(BSFLAGS) $^
+parser: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/parser.cpp
+	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/parser.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
 
-lexer.yy.cpp: lexer.l
-	flex -C -o $@ $(FXFLAGS) $^
+translator: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp $(wildcard src/ir/*.hpp src/backend/*.hpp src/backend/x86_64/*.hpp)
+	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
 
-.PHONY: test
 test: translator
 	bash test/run_tests.sh
 
-.PHONY: clean
+graph: src/frontend/parser.ypp | $(BUILD_DIR)
+	bison -v $(BSFLAGS) --graph=$(BUILD_DIR)/parser.dot -o $(GEN_PARSER) $<
+	dot -Tpng $(BUILD_DIR)/parser.dot -o $(BUILD_DIR)/parser.png
+
 clean:
-	rm -f *.o *.yy.c *.yy.cpp *.tab.c *.tab.h *.tab.cpp *.tab.hpp scanner parser translator parser.output parser.dot parser.png
+	rm -rf $(BUILD_DIR) *.o *.yy.c *.yy.cpp *.tab.c *.tab.h *.tab.cpp *.tab.hpp parser.output scanner parser translator

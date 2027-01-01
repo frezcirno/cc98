@@ -4,18 +4,18 @@ A C-subset to x86-64 (AT&T syntax, System V AMD64 ABI) compiler implemented in C
 
 ## Architecture
 
+See [docs/architecture.md](docs/architecture.md) for the full IR specification and phased roadmap (SSA optimization passes, Linear Scan register allocation, RV64 backend, and interactive Playground).
+
 ```text
 Source (.c / .cmm)
    │
-   ▼  Flex (lexer.l)
-Tokens ──► scanner
+   ▼  Frontend (src/frontend/: Flex + Bison + AST)
+AST ──► scanner / parser
    │
-   ▼  Bison (parser.ypp)
-AST (ast.hpp) ──► parser (AST pretty-printer via ast_printer.hpp)
+   ▼  IRGen & Verifier (src/ir/: SSA-ready IR + CFG)
+IR ──► --emit-ir / --emit-cfg (.dot)
    │
-   ▼  Translator & Type/Scope Checker (translator.hpp, type.hpp)
-   │
-   ▼  x86-64 Backend (backend.hpp, x86.hpp)
+   ▼  x86-64 Backend (src/backend/x86_64/)
 x86-64 Assembly (.s) ──► gcc (assemble & link) ──► Executable
 ```
 
@@ -48,7 +48,11 @@ make clean
 # 2. Parse and print AST
 ./parser test/inputs/D-1.cmm
 
-# 3. Compile to x86-64 assembly, link with gcc, and run
+# 3. Inspect IR or export Graphviz CFG
+./translator --emit-ir test/inputs/D-1.cmm
+./translator --emit-cfg test/inputs/D-1.cmm | dot -Tsvg -o cfg.svg
+
+# 4. Compile to x86-64 assembly, link with gcc, and run
 ./translator -o out.s test/inputs/D-1.cmm
 gcc out.s -o out
 ./out

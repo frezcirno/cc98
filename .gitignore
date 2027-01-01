@@ -1,4 +1,5 @@
 
+build/
 *.o
 *.yy.c[pp]?
 *.tab.c[pp]?

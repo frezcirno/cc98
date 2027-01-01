@@ -158,6 +158,63 @@ int main() {
 }
 '
 
+# 9. 1D and 2D arrays + array parameter decay
+run_inline "arrays_1d_2d" 45 '
+int sum_mat(int m[3][3]) {
+  int s = 0;
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      s += m[i][j];
+    }
+  }
+  return s;
+}
+
+int main() {
+  int a[3][3];
+  int v = 1;
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      a[i][j] = v;
+      v++;
+    }
+  }
+  return sum_mat(a);
+}
+'
+
+# 10. Global variables
+run_inline "globals" 25 '
+int g = 10;
+int inc_g(int d) {
+  g = g + d;
+  return g;
+}
+
+int main() {
+  inc_g(7);
+  return inc_g(8);
+}
+'
+
+# 11. Deep expression (>6 simultaneous temporaries, no register exhaustion)
+run_inline "deep_expr" 51 '
+int main() {
+  int a = 1, b = 2, c = 3, d = 4, e = 5;
+  return (a + b) + (c + d) + (e + (a + b) * (c + d)) + (e * 3);
+}
+'
+
+# 12. Verify --emit-ir and --emit-cfg CLI flags
+if "$TRANSLATOR" --emit-ir "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "define i64 @main()" && \
+   "$TRANSLATOR" --emit-cfg "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "digraph cc98_cfg"; then
+  echo "[PASS] cli_emit_ir_cfg"
+  PASS=$((PASS + 1))
+else
+  echo "[FAIL] cli_emit_ir_cfg"
+  FAIL=$((FAIL + 1))
+fi
+
 echo "----------------------------------------"
 echo "Passed: $PASS, Failed: $FAIL"
 [ "$FAIL" -eq 0 ]
