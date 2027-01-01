@@ -524,6 +524,12 @@ gcc-torture/bitfld-7.c
 gcc-torture/bswap-1.c
 gcc-torture/bswap-2.c
 gcc-torture/builtin-constant.c
+gcc-torture/builtin-prefetch-1.c
+gcc-torture/builtin-prefetch-2.c
+gcc-torture/builtin-prefetch-3.c
+gcc-torture/builtin-prefetch-4.c
+gcc-torture/builtin-prefetch-5.c
+gcc-torture/builtin-prefetch-6.c
 gcc-torture/call-trap-1.c
 gcc-torture/compare-1.c
 gcc-torture/compare-2.c
@@ -538,6 +544,7 @@ gcc-torture/doloop-2.c
 gcc-torture/eeprof-1.c
 gcc-torture/enum-2.c
 gcc-torture/extzvsi.c
+gcc-torture/ffs-2.c
 gcc-torture/float-floor.c
 gcc-torture/floatunsisf-1.c
 gcc-torture/ieee/20000320-1.c
@@ -547,6 +554,7 @@ gcc-torture/ieee/20030331-1.c
 gcc-torture/ieee/20041213-1.c
 gcc-torture/ieee/acc1.c
 gcc-torture/ieee/compare-fp-2.c
+gcc-torture/ieee/compare-fp-3.c
 gcc-torture/ieee/fp-cmp-4e.c
 gcc-torture/ieee/fp-cmp-8e.c
 gcc-torture/ieee/mul-subnormal-single-1.c
@@ -811,6 +819,7 @@ gcc-torture/pr61306-3.c
 gcc-torture/pr61517.c
 gcc-torture/pr61673.c
 gcc-torture/pr61682.c
+gcc-torture/pr61725.c
 gcc-torture/pr62151.c
 gcc-torture/pr63209.c
 gcc-torture/pr63659.c

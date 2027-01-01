@@ -491,6 +491,8 @@ specifier_qualifier_list
     | type_specifier                            { $$ = new SpecifierQualifierList(); $$->push_back($1); }
     | type_qualifier specifier_qualifier_list   { $$ = $2; $$->push_back($1); }
     | type_qualifier                            { $$ = new SpecifierQualifierList(); $$->push_back($1); }
+    | alignment_specifier specifier_qualifier_list { $$ = $2; }
+    | alignment_specifier                       { $$ = new SpecifierQualifierList(); }
     ;
 
 struct_declarator_list

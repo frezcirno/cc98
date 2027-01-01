@@ -2028,6 +2028,8 @@ class IRGen {
         {"__builtin_free", "free"},       {"__builtin_puts", "puts"},       {"__builtin_putchar", "putchar"},
         {"__builtin_abs", "abs"},         {"__builtin_labs", "labs"},       {"__builtin_sprintf", "sprintf"},
         {"__builtin_trap", "abort"},      {"__builtin_strchr", "strchr"},   {"__builtin_fabs", "fabs"},
+        {"__builtin_fabsf", "fabsf"},     {"__builtin_alloca", "alloca"},   {"__builtin_ffs", "ffs"},
+        {"__builtin_ffsl", "ffsl"},       {"__builtin_ffsll", "ffsll"},
     };
     for (const auto& row : table) {
       if (n == row[0]) return row[1];
@@ -2104,6 +2106,21 @@ class IRGen {
         if (name == "__cc98_va_arg" && argExprs.size() == 3) return genVaArg(argExprs);
         if (name == "__builtin_constant_p") return {imm(0), &ty_int};
         if (name == "__builtin_unreachable") return {Operand::makeNone(), &ty_void};
+        if (name == "__builtin_prefetch") {
+          for (auto* ae : argExprs) genExpr(ae);
+          return {Operand::makeNone(), &ty_void};
+        }
+        if (name == "__builtin_isnan" && argExprs.size() == 1) {
+          Operand x = convert(genExpr(argExprs[0]), &ty_double);
+          return {emitFCmp(ICmpPred::NE, x, x), &ty_int};
+        }
+        if (name == "__builtin_isunordered" && argExprs.size() == 2) {
+          Operand x = convert(genExpr(argExprs[0]), &ty_double);
+          Operand y = convert(genExpr(argExprs[1]), &ty_double);
+          Operand u1 = emitFCmp(ICmpPred::NE, x, x);
+          Operand u2 = emitFCmp(ICmpPred::NE, y, y);
+          return {builder_.emitBinary(Opcode::Or, u1, u2), &ty_int};
+        }
         if (const char* alias = builtinAlias(name)) name = alias;
         auto fit = funcTypes_.find(name);
         if (fit != funcTypes_.end()) fty = fit->second;
