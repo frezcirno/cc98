@@ -80,12 +80,15 @@ make test
 make fuzz
 make fuzz N=100
 
-# Run external industrial regression gate (525 passing tests from GCC torture, LLVM C, c-testsuite)
+# Run external industrial regression gate (524 passing tests from GCC torture, LLVM C, c-testsuite)
 make test-external
 
 # Compile & differentially test 5 unmodified real-world open-source C99 projects
 # (zserge/jsmn JSON parser, tidwall/match.c, B-Con/base64, B-Con/arcfour RC4, B-Con/sha256)
 make test-realworld
+
+# Compile & differentially test unmodified Lua 5.4.7 (all 33 .c files, -O0/-O2/-O3)
+make test-lua
 ```
 
 - `test/run_suite.py` runs `test/suite/` (`01_arith` .. `06_opt_stress`) in parallel against `gcc -O0` as the ground-truth oracle (verifying both exit code and `stdout` across `-O0/-O1/-O2/-O3`, plus RV64 QEMU when `riscv64-linux-gnu-gcc` & `qemu-riscv64` are installed), checks clean failure diagnostics on `test/negative/`, and validates `--emit-ir`, `--emit-cfg` (`dot -Tsvg`), `--emit-json`, and `--preprocess`.
@@ -110,16 +113,18 @@ make test-realworld
 
 | Benchmark | cc98 -O0 | cc98 -O2 | **cc98 -O3** | gcc -O0 | gcc -O1 | gcc -O2 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `fib35` | 54 ins / 47.6ms | 44 ins / 27.2ms | **88 ins / 13.6ms** | 41 ins / 32.2ms | 35 ins / 26.6ms | 320 ins / 10.3ms |
-| `primes` | 102 ins / 4.0ms | 78 ins / 3.6ms | **78 ins / 3.6ms** | 56 ins / 3.8ms | 49 ins / 3.8ms | 64 ins / 3.5ms |
-| `loop_licm` | 108 ins / 12.8ms | 59 ins / 0.3ms | **59 ins / 0.3ms** | 54 ins / 10.5ms | 37 ins / 0.2ms | 63 ins / 1.9ms |
-| `matmul` | 177 ins / 1.6ms | 100 ins / 0.7ms | **100 ins / 0.7ms** | 105 ins / 1.3ms | 64 ins / 0.6ms | 91 ins / 0.5ms |
-| `quicksort` | 210 ins / 1.7ms | 157 ins / 1.4ms | **243 ins / 1.4ms** | 134 ins / 1.5ms | 106 ins / 1.2ms | 108 ins / 1.3ms |
-| `sieve` | 134 ins / 4.2ms | 77 ins / 1.7ms | **77 ins / 1.6ms** | 72 ins / 4.2ms | 49 ins / 1.9ms | 53 ins / 1.3ms |
-| `struct_list` | 105 ins / 5.0ms | 51 ins / 3.3ms | **51 ins / 3.4ms** | 64 ins / 4.3ms | 35 ins / 3.9ms | 26 ins / 3.8ms |
-| `vm_switch` | 97 ins / 0.7ms | 54 ins / 0.6ms | **54 ins / 0.6ms** | 61 ins / 0.6ms | 44 ins / 0.4ms | 43 ins / 0.4ms |
+| `fib35` | 58 ins / 58.2ms | 47 ins / 26.5ms | **90 ins / 13.9ms** | 41 ins / 31.5ms | 35 ins / 26.5ms | 320 ins / 10.1ms |
+| `primes` | 107 ins / 7.0ms | 78 ins / 3.7ms | **78 ins / 3.5ms** | 56 ins / 3.7ms | 49 ins / 3.6ms | 64 ins / 3.4ms |
+| `loop_licm` | 118 ins / 33.0ms | 59 ins / 0.3ms | **59 ins / 0.3ms** | 54 ins / 10.2ms | 37 ins / 0.3ms | 63 ins / 1.7ms |
+| `matmul` | 188 ins / 2.4ms | 103 ins / 0.8ms | **103 ins / 0.9ms** | 105 ins / 1.3ms | 64 ins / 0.5ms | 91 ins / 0.4ms |
+| `quicksort` | 228 ins / 2.1ms | 158 ins / 1.5ms | **246 ins / 1.4ms** | 134 ins / 1.4ms | 106 ins / 1.2ms | 108 ins / 1.2ms |
+| `sieve` | 142 ins / 11.8ms | 77 ins / 1.5ms | **77 ins / 1.5ms** | 72 ins / 4.0ms | 49 ins / 1.5ms | 53 ins / 1.2ms |
+| `struct_list` | 109 ins / 6.8ms | 45 ins / 4.0ms | **45 ins / 3.9ms** | 64 ins / 4.3ms | 35 ins / 3.8ms | 26 ins / 3.7ms |
+| `vm_switch` | 104 ins / 0.9ms | 54 ins / 0.6ms | **54 ins / 0.7ms** | 61 ins / 0.6ms | 44 ins / 0.3ms | 43 ins / 0.3ms |
 
-**Geometric-mean speedup of `cc98 -O3`**: **2.63x** vs `cc98 -O0`, **2.23x** vs `gcc -O0`, **1.02x** of `gcc -O1`, **1.08x** of `gcc -O2`.
+**Geometric-mean speedup of `cc98 -O3`**: **4.03x** vs `cc98 -O0`, **2.05x** vs `gcc -O0`, **0.90x** of `gcc -O1`, **0.95x** of `gcc -O2`.
+
+On unmodified **Lua 5.4.7** (all 33 `.c` files, official `all.lua -e "_U=true"` test suite): **`-O0` 0.70s / `-O2` 0.38s / `-O3` 0.40s** — all pass with `final OK !!!` (`-O2` is **1.84x** faster than `-O0`).
 
 ## Feature Status
 
@@ -128,7 +133,7 @@ make test-realworld
 - **Preprocessing**: `--preprocess` runs `gcc -E -P` before parsing (`#define`, `#include`, etc.)
 - **Comparisons & Logic**: `<`, `>`, `<=`, `>=`, `==`, `!=`, short-circuit `&&` / `||`, ternary `?:`
 - **Control Flow**: `if`/`else`, `switch`/`case`/`default` (with fallthrough & `break`), `while`, `do-while`, `for` (with `break`/`continue`), `goto`/labels, `return`, nested block scopes
-- **Types, Functions & Data**: `char*` byte-indexed `i8` loads/stores (`movsbq`/`movb`, `lb`/`sb`), `struct` layout & `.`/`->` member access, `typedef`, System V AMD64 & RV64 LP64 ABI calls (register + stack arguments, recursion, external libc calls), 1D/2D arrays & array parameter decay, global variables, pointers (`&x`, `*p`, `*p = val`)
+- **Types, Functions & Data**: Real LP64 C99 type system (`char=1`, `short=2`, `int=4`, `long=8`, `float=4`, `double=8`, `ptr=8`), unsigned arithmetic & comparisons, natural struct/union/bit-field layout & anonymous flattening, designated & brace-elided static/auto initializers, compound literals, SSE2 floating-point (`float`/`double`), function pointers & indirect calls, System V AMD64 struct-by-value arguments/returns (`sret`), variadic callees (`va_start`/`va_arg`), static locals, K&R params, `__func__`, `typedef` (including as struct/union/enum tags), built-in C99 sysroot headers (`include/`). (RV64 backend currently covers integer/pointer subsets; float/indirect-call/varargs throw `not supported yet`.)
 - **SSA Middle-End (`src/opt/`)**: Cooper-Harvey-Kennedy Dominator Tree + Dominance Frontier, `mem2reg` SSA construction (with address-taken escape detection), `InlinePass` (small non-recursive helper inlining), `LICMPass` (natural loop detection + loop-invariant hoisting), `SimplifyCFG`, `ConstFoldDCE`, Dominator-scoped `GVN`, `PhiElim`, `PassManager` (`-O0/-O1/-O2`, `--print-after-all`, `--pass-stats`)
 - **Register Allocation & Multi-Target (`src/backend/`)**: Iterative Liveness Analysis, Linear Scan Register Allocation with separate caller-saved & callee-saved pools (`crossesCall`-aware) and stack spilling (`--dump-regalloc`), fused compare-and-branch (`cmp + jcc` / `blt..bne`), fallthrough jump elimination, and direct physical-register instruction emission for **x86-64** (`%r10-%r11`, `%rbx/%r12-%r15`) and **RISC-V 64** (`--target=rv64`, `t3-t6`, `s1-s11`)
 - **Observability & Interactive Playground (`playground/`)**: `--emit-json` full-pipeline trace exporter + zero-dependency web Playground (`make playground`) featuring Pass-by-Pass SSA IR diff, interactive SVG CFG graph, Live Intervals Gantt chart, target assembly viewer, and native x86-64 execution
