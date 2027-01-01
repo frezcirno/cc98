@@ -149,7 +149,13 @@ int main(int argc, char** argv) {
   }
 
   cc98::ir::IRGen irgen;
-  std::unique_ptr<cc98::ir::Module> mod = irgen.generate(root);
+  std::unique_ptr<cc98::ir::Module> mod;
+  try {
+    mod = irgen.generate(root);
+  } catch (const std::exception& e) {
+    std::cerr << inputFile << ": error: " << e.what() << "\n";
+    return 1;
+  }
 
   if (!cc98::ir::verifyModule(*mod, std::cerr)) {
     std::cerr << "IR verification failed after IRGen\n";

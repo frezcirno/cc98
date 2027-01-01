@@ -12,16 +12,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchain (x86-64 + RV64 cross + QEMU)
+      - name: Install toolchain (x86-64 + RV64 cross + QEMU + Graphviz)
         run: |
           sudo apt-get update
-          sudo apt-get install -y flex bison g++ gcc-riscv64-linux-gnu qemu-user
+          sudo apt-get install -y flex bison g++ gcc-riscv64-linux-gnu qemu-user graphviz
 
       - name: Build scanner, parser, translator
         run: make clean && make all
 
-      - name: Run full end-to-end test suite (x86-64 + RV64 QEMU)
+      - name: Run full differential & end-to-end test suite (x86-64 + RV64 QEMU)
         run: make test
+
+      - name: Run Csmith-lite differential fuzzer
+        run: make fuzz N=60
 
       - name: Syntax-check Playground server
         run: python3 -m py_compile playground/server.py

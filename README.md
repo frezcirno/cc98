@@ -69,13 +69,20 @@ echo $?   # 76
 make playground
 ```
 
-### Running End-to-End Tests
+### Running End-to-End Tests & Differential Fuzzing
 
 ```bash
+# Run categorized differential suite (vs gcc oracle across -O0/-O1/-O2/-O3),
+# negative/diagnostic tests, CLI/DOT/JSON checks, and legacy tests
 make test
+
+# Run Csmith-lite deterministic differential fuzzer (default: 40 programs x 3 opt levels)
+make fuzz
+make fuzz N=100
 ```
 
-`test/run_tests.sh` compiles test programs with `./translator`, assembles and links them with `gcc`, executes the resulting native binaries, and checks exit codes.
+- `test/run_suite.py` runs `test/suite/` (`01_arith` .. `06_opt_stress`) in parallel against `gcc -O0` as the ground-truth oracle (verifying both exit code and `stdout` across `-O0/-O1/-O2/-O3`, plus RV64 QEMU when `riscv64-linux-gnu-gcc` & `qemu-riscv64` are installed), checks clean failure diagnostics on `test/negative/`, and validates `--emit-ir`, `--emit-cfg` (`dot -Tsvg`), `--emit-json`, and `--preprocess`.
+- `test/fuzz.py` generates deterministic random UB-free C99 programs (loops, branches, pointers, arrays, globals, bitwise/div/mod, helper calls) and cross-checks `cc98 -O0/-O2/-O3` against `gcc -O0`.
 
 ## Project Structure
 
@@ -89,8 +96,8 @@ make test
 | `playground/` | Zero-dependency interactive Compiler Playground (`server.py` + `index.html`) |
 | `bench/` | Automated x86-64 benchmark suite comparing `cc98 -O0/-O2/-O3` vs `gcc -O1/-O2` (`make bench`) |
 | `docs/` | Architecture and IR specification (`docs/architecture.md`) |
-| `test/` | Sample `.cmm` inputs and `run_tests.sh` end-to-end test suite (64 checks across `-O0/-O2/-O3`, x86-64 + optional QEMU RV64) |
-| `.github/workflows/` | GitHub Actions CI running full x86-64 + QEMU RV64 test suite on every push/PR |
+| `test/` | Industry-aligned differential test suite (`test/suite/01_arith`..`06_opt_stress`, `test/negative/`, `run_suite.py`), Csmith-lite differential fuzzer (`fuzz.py`), and legacy end-to-end tests (`run_tests.sh`) |
+| `.github/workflows/` | GitHub Actions CI running full differential x86-64 + QEMU RV64 test suite and Csmith-lite fuzzing on every push/PR |
 
 ## Benchmarks (`make bench`, Linux x86-64, best of 3 runs, exit-code verified vs `gcc -O2`)
 

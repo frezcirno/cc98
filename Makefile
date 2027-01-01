@@ -27,7 +27,7 @@ GEN_LEXER = $(BUILD_DIR)/lexer.yy.cpp
 GEN_PARSER = $(BUILD_DIR)/parser.tab.cpp
 GEN_PARSER_H = $(BUILD_DIR)/parser.tab.hpp
 
-.PHONY: all test bench playground graph clean
+.PHONY: all test fuzz bench playground graph clean
 all: scanner parser translator
 
 $(BUILD_DIR):
@@ -49,7 +49,11 @@ translator: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/transla
 	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
 
 test: translator
+	python3 test/run_suite.py
 	bash test/run_tests.sh
+
+fuzz: translator
+	python3 test/fuzz.py --count $(or $(N),40)
 
 bench: translator
 	bash bench/run_bench.sh

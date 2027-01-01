@@ -644,6 +644,11 @@ public:
     visitor->visit(this);
   }
 
+  std::shared_ptr<Value> acceptExpr(Visitor* visitor) override
+  {
+    return visitor->visitExpr(this);
+  }
+
   bool isConst() const override
   {
     return exprs.back()->isConst();

@@ -381,7 +381,15 @@ assignment_operator
 
 expression
     : assignment_expression
-    | expression ',' assignment_expression  { auto comma = static_cast<CommaExpression *>($1); comma->push_back($3); $$ = comma; }
+    | expression ',' assignment_expression  {
+        auto* comma = dynamic_cast<CommaExpression *>($1);
+        if (!comma) {
+            comma = new CommaExpression();
+            comma->push_back($1);
+        }
+        comma->push_back($3);
+        $$ = comma;
+      }
     ;
 
 constant_expression
