@@ -10,6 +10,7 @@ typedef void (*__sighandler_t)(int);
 #define SIGABRT 6
 #define SIGSEGV 11
 #define SIGTERM 15
+#define SIGWINCH 28
 __sighandler_t signal(int sig, __sighandler_t handler);
 int raise(int sig);
 

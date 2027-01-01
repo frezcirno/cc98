@@ -2069,6 +2069,35 @@ class IRGen {
           return {Operand::makeNone(), &ty_void};
         }
         if (name == "__builtin_va_end") return {Operand::makeNone(), &ty_void};
+        if (name == "__builtin_bswap16" && argExprs.size() == 1) {
+          Operand x = genExpr(argExprs[0]).op;
+          Operand lo = builder_.emitBinary(Opcode::Shl, builder_.emitBinary(Opcode::And, x, imm(0xff)), imm(8));
+          Operand hi = builder_.emitBinary(Opcode::And, builder_.emitBinary(Opcode::LShr, x, imm(8)), imm(0xff));
+          return {builder_.emitBinary(Opcode::Or, lo, hi), &ty_ushort};
+        }
+        if (name == "__builtin_bswap32" && argExprs.size() == 1) {
+          Operand x = genExpr(argExprs[0]).op;
+          Operand b0 = builder_.emitBinary(Opcode::Shl, builder_.emitBinary(Opcode::And, x, imm(0xff)), imm(24));
+          Operand b1 = builder_.emitBinary(Opcode::Shl, builder_.emitBinary(Opcode::And, x, imm(0xff00)), imm(8));
+          Operand b2 = builder_.emitBinary(Opcode::And, builder_.emitBinary(Opcode::LShr, x, imm(8)), imm(0xff00));
+          Operand b3 = builder_.emitBinary(Opcode::And, builder_.emitBinary(Opcode::LShr, x, imm(24)), imm(0xff));
+          Operand t1 = builder_.emitBinary(Opcode::Or, b0, b1);
+          Operand t2 = builder_.emitBinary(Opcode::Or, b2, b3);
+          return {builder_.emitBinary(Opcode::Or, t1, t2), &ty_uint};
+        }
+        if (name == "__builtin_bswap64" && argExprs.size() == 1) {
+          Operand x = genExpr(argExprs[0]).op;
+          Operand acc = imm(0);
+          for (int k = 0; k < 8; ++k) {
+            int sh = k * 8;
+            int dst = (7 - k) * 8;
+            Operand byte = sh == 0 ? x : builder_.emitBinary(Opcode::LShr, x, imm(sh));
+            byte = builder_.emitBinary(Opcode::And, byte, imm(0xff));
+            if (dst > 0) byte = builder_.emitBinary(Opcode::Shl, byte, imm(dst));
+            acc = k == 0 ? byte : builder_.emitBinary(Opcode::Or, acc, byte);
+          }
+          return {acc, &ty_ulong};
+        }
         if (name == "__cc98_is_float" && argExprs.size() == 1) {
           return {imm(Sema::isFloat(typeOf(argExprs[0])) ? 1 : 0), &ty_int};
         }

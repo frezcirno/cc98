@@ -178,6 +178,17 @@ done:
 "_Static_assert"                        { return STATIC_ASSERT; }
 "_Thread_local"                         { return THREAD_LOCAL; }
 "__func__"                              { return FUNC_NAME; }
+"__attribute__"                         {
+    int c;
+    while ((c = yyinput(yyscanner)) != 0 && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {}
+    if (c == '(') {
+        int depth = 1;
+        while (depth > 0 && (c = yyinput(yyscanner)) != 0) {
+            if (c == '(') ++depth;
+            else if (c == ')') --depth;
+        }
+    }
+}
 
 {identifier}                            {
     LOAD_STR;

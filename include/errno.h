@@ -16,6 +16,7 @@ int *__errno_location(void);
 #define EEXIST 17
 #define EISDIR 21
 #define EINVAL 22
+#define ENOTTY 25
 #define ENOSPC 28
 #define EPIPE 32
 #define ENOSYS 38
