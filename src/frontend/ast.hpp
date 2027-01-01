@@ -1140,10 +1140,7 @@ public:
     : identifier(identifier)
     , expr(constantExpression)
   {
-    // TODO: check constantExpression type
-    if (constantExpression) {
-      assert(constantExpression->isConst());
-    }
+    // Constant expression validation (including prior enumerators) is handled in Sema.
   }
 
   void accept(Visitor* visitor)

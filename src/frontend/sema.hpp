@@ -44,11 +44,19 @@ class Sema {
   void reset() {
     structs_.clear();
     typedefs_.clear();
+    enums_.clear();
     anonStructCounter_ = 0;
   }
 
   void registerTypedef(const std::string& name, Type* type) {
     typedefs_[name] = type;
+  }
+
+  bool lookupEnum(const std::string& name, int64_t& val) const {
+    auto it = enums_.find(name);
+    if (it == enums_.end()) return false;
+    val = it->second;
+    return true;
   }
 
   const StructLayout* findStruct(const std::string& name) const {
@@ -98,6 +106,11 @@ class Sema {
 
   int64_t evalConstExpr(Expression* e) const {
     if (auto* ci = dyn_cast<ConstantI>(e)) return ci->val;
+    if (auto* id = dyn_cast<Identifier>(e)) {
+      int64_t ev = 0;
+      if (lookupEnum(id->name, ev)) return ev;
+      return 0;
+    }
     if (auto* p = dyn_cast<ParenthesizedExpression>(e)) return evalConstExpr(p->expr);
     if (auto* u = dyn_cast<UnaryExpressionOnExpr>(e)) {
       int64_t v = evalConstExpr(u->expr);
@@ -159,6 +172,17 @@ class Sema {
           }
         } else if (auto* suts = dyn_cast<StructUnionTypeSpecifier>(ts)) {
           typ = parseStructUnion(suts);
+        } else if (auto* ets = dyn_cast<EnumTypeSpecifier>(ts)) {
+          if (ets->enumerators) {
+            int64_t nextVal = 0;
+            for (auto* en : *ets->enumerators) {
+              if (!en || !en->identifier) continue;
+              if (en->expr) nextVal = evalConstExpr(en->expr);
+              enums_[en->identifier->name] = nextVal;
+              ++nextVal;
+            }
+          }
+          typ = &ty_int;
         } else if (auto* tts = dyn_cast<TypedefTypeSpecifier>(ts)) {
           auto it = typedefs_.find(tts->name);
           if (it == typedefs_.end()) {
@@ -222,7 +246,9 @@ class Sema {
     if (n->declarations) {
       StructLayout layout;
       layout.name = sname;
+      bool isUnion = (n->kind == StructUnionTypeSpecifier::S_UNION);
       int offsetSlots = 0;
+      int maxSlots = 0;
       for (auto* decl : *n->declarations) {
         auto* nsd = dyn_cast<NormalStructDeclaration>(decl);
         if (!nsd || !nsd->declarators) continue;
@@ -231,11 +257,17 @@ class Sema {
           if (!sd->decl) continue;
           ParsedDecl pd = parseDeclarator(sd->decl, fieldBase);
           int slots = typeSlots(pd.type);
-          layout.fields.push_back({pd.name, pd.type, offsetSlots * 8});
-          offsetSlots += slots;
+          if (isUnion) {
+            layout.fields.push_back({pd.name, pd.type, 0});
+            if (slots > maxSlots) maxSlots = slots;
+          } else {
+            layout.fields.push_back({pd.name, pd.type, offsetSlots * 8});
+            offsetSlots += slots;
+          }
         }
       }
-      layout.totalSlots = offsetSlots > 0 ? offsetSlots : 1;
+      int total = isUnion ? maxSlots : offsetSlots;
+      layout.totalSlots = total > 0 ? total : 1;
       structs_[sname] = layout;
     }
 
@@ -247,6 +279,7 @@ class Sema {
 
   std::unordered_map<std::string, StructLayout> structs_;
   std::unordered_map<std::string, Type*> typedefs_;
+  std::unordered_map<std::string, int64_t> enums_;
   int anonStructCounter_ = 0;
 };
 

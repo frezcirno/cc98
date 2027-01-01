@@ -40,9 +40,9 @@ def discover_files(suite_names):
     return files
 
 
-def run_cmd(cmd, timeout=5):
+def run_cmd(cmd, timeout=5, cwd=None):
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd)
     except subprocess.TimeoutExpired:
         return None
 
@@ -55,7 +55,7 @@ def test_one(item, opt_levels):
         r_gcc = run_cmd(["gcc", "-O0", "-w", str(path), "-o", ref_bin, "-lm"], timeout=5)
         if r_gcc is None or r_gcc.returncode != 0:
             return (rel, "GCC_SKIP", "gcc compile failed")
-        r_ref = run_cmd([ref_bin], timeout=3)
+        r_ref = run_cmd([ref_bin], timeout=3, cwd=tmp)
         if r_ref is None:
             return (rel, "GCC_SKIP", "gcc timeout")
         ref_rc = r_ref.returncode
@@ -89,7 +89,7 @@ def test_one(item, opt_levels):
                 err = r_link.stderr.decode("utf-8", "replace").strip()[:120] if r_link else "timeout"
                 return (rel, "LINK_FAIL", f"[{opt}] {err}")
 
-            r_run = run_cmd([bin_path], timeout=3)
+            r_run = run_cmd([bin_path], timeout=3, cwd=tmp)
             if r_run is None:
                 return (rel, "OPT_MISMATCH" if o0_passed else "MISCOMPILE", f"[{opt}] runtime timeout")
             if r_run.returncode != ref_rc or r_run.stdout != ref_out:

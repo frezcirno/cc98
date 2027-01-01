@@ -19,12 +19,13 @@ class CopyCoalescePass : public Pass {
     if (fn.blocks.empty()) return false;
     bool anyChanged = false;
 
-    std::unordered_set<int> protectedVRegs;
-    for (const auto& p : fn.params) protectedVRegs.insert(p.vreg);
+    std::unordered_set<int> paramVRegs;
+    std::unordered_set<int> allocaVRegs;
+    for (const auto& p : fn.params) paramVRegs.insert(p.vreg);
     for (const auto& bb : fn.blocks) {
       for (const auto& inst : bb->insts) {
         if (inst->op == ir::Opcode::Alloca && inst->result >= 0) {
-          protectedVRegs.insert(inst->result);
+          allocaVRegs.insert(inst->result);
         }
       }
     }
@@ -110,11 +111,13 @@ class CopyCoalescePass : public Pass {
           int d = findRep(inst->result);
           int s = findRep(inst->args[0].vreg);
           if (d == s) continue;
-          if (protectedVRegs.count(d) && protectedVRegs.count(s)) continue;
+          // Never coalesce Alloca vregs (fixed stack frame addresses, not mutable vregs)
+          if (allocaVRegs.count(d) || allocaVRegs.count(s)) continue;
+          if (paramVRegs.count(d) && paramVRegs.count(s)) continue;
           if (interfere[d].count(s)) continue;
 
-          // Keep protected vreg (e.g. parameter) as the representative
-          int keep = protectedVRegs.count(s) ? s : d;
+          // Keep parameter vreg as the representative
+          int keep = paramVRegs.count(s) ? s : d;
           int drop = (keep == s) ? d : s;
           alias[drop] = keep;
           for (int nb : interfere[drop]) {

@@ -246,6 +246,11 @@ public:
     name = n;
   }
 
+  Type* getReturnType() const
+  {
+    return return_ty;
+  }
+
 private:
   // Declaration
   TypeKind kind;

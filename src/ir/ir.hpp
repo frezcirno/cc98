@@ -171,6 +171,8 @@ struct GlobalVar {
   int slots = 1;  // number of 8-byte slots
   int64_t initVal = 0;
   bool hasInit = false;
+  std::string initSym;
+  std::vector<int64_t> initList;
 };
 
 struct StringConst {

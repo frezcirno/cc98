@@ -62,7 +62,16 @@ class X86CodeGen {
       for (const auto& g : mod.globals) {
         os << ".globl " << g.name << "\n";
         os << g.name << ":\n";
-        if (g.slots == 1) {
+        if (!g.initList.empty()) {
+          for (int64_t v : g.initList) {
+            os << "  .quad " << v << "\n";
+          }
+          if (static_cast<int>(g.initList.size()) < g.slots) {
+            os << "  .zero " << ((g.slots - static_cast<int>(g.initList.size())) * 8) << "\n";
+          }
+        } else if (!g.initSym.empty()) {
+          os << "  .quad " << g.initSym << "\n";
+        } else if (g.slots == 1) {
           os << "  .quad " << (g.hasInit ? g.initVal : 0) << "\n";
         } else {
           os << "  .zero " << (g.slots * 8) << "\n";
