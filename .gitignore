@@ -13,6 +13,7 @@ scanner
 parser
 translator
 test/outputs/
+test/external/
 
 ref
 .vscode/
