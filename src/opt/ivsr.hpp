@@ -176,9 +176,17 @@ class IVSRPass : public Pass {
           }
         }
 
-        // Insert ptrPhi at top of L and ptrStep right before terminator
+        // Insert ptrPhi at top of L and ptrStep right before any fused ICmp+CondBr pair
         L->insts.insert(L->insts.begin(), std::move(ptrPhi));
-        L->insts.insert(L->insts.end() - 1, std::move(ptrStep));
+        size_t insertPos = L->insts.size() - 1;
+        if (L->insts.size() >= 2 && L->insts.back()->op == ir::Opcode::CondBr &&
+            L->insts[L->insts.size() - 2]->op == ir::Opcode::ICmp &&
+            !L->insts.back()->args.empty() && L->insts.back()->args[0].isVReg() &&
+            L->insts.back()->args[0].vreg == L->insts[L->insts.size() - 2]->result) {
+          insertPos = L->insts.size() - 2;
+        }
+        L->insts.insert(L->insts.begin() + static_cast<std::ptrdiff_t>(insertPos),
+                        std::move(ptrStep));
         ++i;  // account for inserted phi
         ++reducedCount;
         anyChanged = true;

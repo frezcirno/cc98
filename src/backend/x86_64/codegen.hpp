@@ -360,6 +360,43 @@ class X86CodeGen {
         storeVReg(p.vreg, "%rax", os);
       }
     }
+    // Re-establish the 64-bit register invariant for narrow integer params (SysV AMD64 callers
+    // such as gcc/clang may only populate the low 32/16/8 bits, e.g. `movl $-1, %edx`).
+    auto subReg = [](const char* r, int width) -> std::string {
+      std::string s(r);
+      if (s.size() >= 2 && s[0] == '%' && s[1] == 'r') {
+        if (s[2] >= '0' && s[2] <= '9') {
+          if (width == 4) return s + "d";
+          if (width == 2) return s + "w";
+          return s + "b";
+        }
+        if (s == "%rbx") return width == 4 ? "%ebx" : (width == 2 ? "%bx" : "%bl");
+        if (s == "%rsi") return width == 4 ? "%esi" : (width == 2 ? "%si" : "%sil");
+        if (s == "%rdi") return width == 4 ? "%edi" : (width == 2 ? "%di" : "%dil");
+        if (s == "%rax") return width == 4 ? "%eax" : (width == 2 ? "%ax" : "%al");
+      }
+      return s;
+    };
+    for (const auto& p : fn.params) {
+      if (p.extWidth == 0 || p.isFloat || p.onStack) continue;
+      const char* dst = physRegOfVReg(p.vreg);
+      if (!dst && !ra_.spilled.count(p.vreg)) continue;
+      const char* target = dst ? dst : "%rax";
+      if (!dst) loadOperand(ir::Operand::makeVReg(p.vreg), "%rax", os);
+      std::string sr = subReg(target, p.extWidth);
+      if (p.extWidth == 4) {
+        if (p.extUnsigned) {
+          os << "  movl " << sr << ", " << sr << "\n";
+        } else {
+          os << "  movslq " << sr << ", " << target << "\n";
+        }
+      } else if (p.extWidth == 2) {
+        os << (p.extUnsigned ? "  movzwq " : "  movswq ") << sr << ", " << target << "\n";
+      } else if (p.extWidth == 1) {
+        os << (p.extUnsigned ? "  movzbq " : "  movsbq ") << sr << ", " << target << "\n";
+      }
+      if (!dst) storeVReg(p.vreg, "%rax", os);
+    }
 
     // Count vreg uses to enable ICmp + CondBr fusion when ICmp result is single-use
     std::unordered_map<int, int> useCount;

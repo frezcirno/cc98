@@ -966,6 +966,13 @@ class IRGen {
       p.vreg = vreg;
       p.type = irTy;
       p.isFloat = Sema::isFloat(ptype);
+      if (!p.isFloat && !ptype->is_pointer()) {
+        int64_t sz = sema_.sizeOf(ptype);
+        if (sz == 1 || sz == 2 || sz == 4) {
+          p.extWidth = static_cast<int>(sz);
+          p.extUnsigned = Sema::isUnsigned(ptype);
+        }
+      }
       fn->params.push_back(p);
       if (p.isFloat) ++fpUsed;
       else ++gpUsed;

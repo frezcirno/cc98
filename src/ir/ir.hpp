@@ -174,6 +174,8 @@ struct Param {
   IRType type = IRType::I64;
   bool isFloat = false;
   bool onStack = false;  // memory-class struct chunk passed on the stack
+  int extWidth = 0;      // 1/2/4 if narrow integer param needs SysV sign/zero-ext in prologue
+  bool extUnsigned = false;
 };
 
 struct Function {
