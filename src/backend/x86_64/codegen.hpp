@@ -2,17 +2,26 @@
 
 #include <algorithm>
 #include <cassert>
+#include <iostream>
 #include <ostream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "ir.hpp"
+#include "regalloc.hpp"
 
 namespace cc98::backend::x86_64 {
 
 class X86CodeGen {
  public:
+  static constexpr int kNumAllocRegs = 5;
+  static constexpr const char* kAllocRegs[kNumAllocRegs] = {
+      "%rbx", "%r12", "%r13", "%r14", "%r15",
+  };
+
+  void setDumpRegAlloc(bool v) { dumpRegAlloc_ = v; }
+
   void emitModule(const ir::Module& mod, std::ostream& os) {
     if (!mod.globals.empty()) {
       os << ".section .data\n";
@@ -39,55 +48,68 @@ class X86CodeGen {
 
  private:
   void emitFunction(const ir::Function& fn, std::ostream& os) {
-    vregOffset_.clear();
+    ra_ = LinearScanAllocator::allocate(fn, kNumAllocRegs);
+    if (dumpRegAlloc_) {
+      LinearScanAllocator::dump(fn, ra_, kAllocRegs, std::cerr);
+    }
+
+    savedRegs_.assign(ra_.usedRegs.begin(), ra_.usedRegs.end());
+    savedBytes_ = static_cast<int>(savedRegs_.size()) * 8;
+
+    spillOffset_.clear();
     allocaOffset_.clear();
-    int stackSize = 0;
+    int localTop = savedBytes_;
 
     auto allocBytes = [&](int bytes) {
       int aligned = ((bytes + 7) / 8) * 8;
-      stackSize += aligned;
-      return stackSize;
+      localTop += aligned;
+      return localTop;
     };
 
-    // Assign stack slots for parameters
+    // Reserve stack slots for Allocas and spilled vregs only
     for (const auto& p : fn.params) {
-      vregOffset_[p.vreg] = allocBytes(8);
+      if (!ra_.regOf.count(p.vreg) && !spillOffset_.count(p.vreg)) {
+        spillOffset_[p.vreg] = allocBytes(8);
+      }
     }
-
-    // Assign stack slots for all instructions
     for (const auto& bb : fn.blocks) {
       for (const auto& inst : bb->insts) {
         if (inst->op == ir::Opcode::Alloca) {
           if (!allocaOffset_.count(inst->result))
             allocaOffset_[inst->result] = allocBytes(inst->allocSlots * 8);
-        } else if (inst->result >= 0) {
-          if (!vregOffset_.count(inst->result))
-            vregOffset_[inst->result] = allocBytes(8);
+        } else if (inst->result >= 0 && !ra_.regOf.count(inst->result)) {
+          if (!spillOffset_.count(inst->result))
+            spillOffset_[inst->result] = allocBytes(8);
         }
       }
     }
 
-    int alignedStack = ((stackSize + 15) / 16) * 16;
+    // Keep %rsp 16-byte aligned below %rbp: total = savedBytes_ + subBytes
+    int alignedTotal = ((localTop + 15) / 16) * 16;
+    int subBytes = alignedTotal - savedBytes_;
 
     os << ".globl " << fn.name << "\n";
     os << ".type " << fn.name << ", @function\n";
     os << fn.name << ":\n";
     os << "  pushq %rbp\n";
     os << "  movq %rsp, %rbp\n";
-    if (alignedStack > 0) {
-      os << "  subq $" << alignedStack << ", %rsp\n";
+    for (int r : savedRegs_) {
+      os << "  pushq " << kAllocRegs[r] << "\n";
+    }
+    if (subBytes > 0) {
+      os << "  subq $" << subBytes << ", %rsp\n";
     }
 
-    // Spill incoming System V AMD64 ABI parameters
+    // Move incoming System V AMD64 ABI parameters to their allocated reg or spill slot
     static const char* argRegs[6] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
     for (size_t i = 0; i < fn.params.size(); ++i) {
-      int off = vregOffset_.at(fn.params[i].vreg);
+      int vreg = fn.params[i].vreg;
       if (i < 6) {
-        os << "  movq " << argRegs[i] << ", -" << off << "(%rbp)\n";
+        storeVReg(vreg, argRegs[i], os);
       } else {
         int callerOff = 16 + static_cast<int>(i - 6) * 8;
         os << "  movq " << callerOff << "(%rbp), %rax\n";
-        os << "  movq %rax, -" << off << "(%rbp)\n";
+        storeVReg(vreg, "%rax", os);
       }
     }
 
@@ -114,20 +136,34 @@ class X86CodeGen {
       if (ait != allocaOffset_.end()) {
         os << "  leaq -" << ait->second << "(%rbp), " << reg << "\n";
       } else {
-        os << "  movq -" << vregOffset_.at(op.vreg) << "(%rbp), " << reg << "\n";
+        auto rit = ra_.regOf.find(op.vreg);
+        if (rit != ra_.regOf.end()) {
+          if (std::string(kAllocRegs[rit->second]) != reg)
+            os << "  movq " << kAllocRegs[rit->second] << ", " << reg << "\n";
+        } else {
+          os << "  movq -" << spillOffset_.at(op.vreg) << "(%rbp), " << reg << "\n";
+        }
       }
     }
   }
 
   void storeVReg(int vreg, const char* reg, std::ostream& os) {
     if (vreg < 0) return;
-    os << "  movq " << reg << ", -" << vregOffset_.at(vreg) << "(%rbp)\n";
+    auto rit = ra_.regOf.find(vreg);
+    if (rit != ra_.regOf.end()) {
+      if (std::string(kAllocRegs[rit->second]) != reg)
+        os << "  movq " << reg << ", " << kAllocRegs[rit->second] << "\n";
+    } else {
+      auto sit = spillOffset_.find(vreg);
+      if (sit != spillOffset_.end()) {
+        os << "  movq " << reg << ", -" << sit->second << "(%rbp)\n";
+      }
+    }
   }
 
   void emitInst(const ir::Function& fn, const ir::Inst& inst, std::ostream& os) {
     switch (inst.op) {
       case ir::Opcode::Alloca:
-        // Stack space already reserved in prologue
         break;
       case ir::Opcode::Load:
         loadOperand(inst.args[0], "%rax", os);
@@ -262,7 +298,15 @@ class X86CodeGen {
         if (!inst.args.empty()) {
           loadOperand(inst.args[0], "%rax", os);
         }
-        os << "  leave\n";
+        if (savedBytes_ > 0) {
+          os << "  leaq -" << savedBytes_ << "(%rbp), %rsp\n";
+          for (auto it = savedRegs_.rbegin(); it != savedRegs_.rend(); ++it) {
+            os << "  popq " << kAllocRegs[*it] << "\n";
+          }
+          os << "  popq %rbp\n";
+        } else {
+          os << "  leave\n";
+        }
         os << "  ret\n";
         break;
       case ir::Opcode::Call: {
@@ -295,7 +339,11 @@ class X86CodeGen {
     }
   }
 
-  std::unordered_map<int, int> vregOffset_;
+  bool dumpRegAlloc_ = false;
+  RegAllocResult ra_;
+  std::vector<int> savedRegs_;
+  int savedBytes_ = 0;
+  std::unordered_map<int, int> spillOffset_;
   std::unordered_map<int, int> allocaOffset_;
 };
 

@@ -13,34 +13,41 @@
 #include "parser.tab.hpp"
 #include "pass.hpp"
 #include "phi_elim.hpp"
+#include "rv64/codegen.hpp"
 #include "simplify_cfg.hpp"
 #include "x86_64/codegen.hpp"
 
 static void printUsage(const char* prog) {
   std::cout << "Usage: " << prog << " [options] <input file>\n"
             << "Options:\n"
-            << "  -o <file>           Write output to <file>\n"
-            << "  -O0 | -O1 | -O2     Optimization level (default: -O0)\n"
-            << "  --emit-ir           Emit textual SSA IR\n"
-            << "  --emit-cfg          Emit Graphviz .dot control flow graph\n"
-            << "  --print-after-all   Dump IR to stderr after each optimization pass\n"
-            << "  --pass-stats        Print per-pass instruction count stats to stderr\n"
-            << "  -h, --help          Show this help message\n";
+            << "  -o <file>              Write output to <file>\n"
+            << "  -O0 | -O1 | -O2        Optimization level (default: -O0)\n"
+            << "  --target=x86_64|rv64   Target architecture (default: x86_64)\n"
+            << "  --emit-ir              Emit textual SSA IR\n"
+            << "  --emit-cfg             Emit Graphviz .dot control flow graph\n"
+            << "  --print-after-all      Dump IR to stderr after each optimization pass\n"
+            << "  --pass-stats           Print per-pass instruction count stats to stderr\n"
+            << "  --dump-regalloc        Print live intervals & register allocation to stderr\n"
+            << "  -h, --help             Show this help message\n";
 }
 
 int main(int argc, char** argv) {
   std::string outPath;
+  std::string target = "x86_64";
   int optLevel = 0;
   bool emitIR = false;
   bool emitCFG = false;
   bool printAfterAll = false;
   bool passStats = false;
+  bool dumpRegAlloc = false;
 
   static struct option longOpts[] = {
       {"emit-ir", no_argument, nullptr, 1001},
       {"emit-cfg", no_argument, nullptr, 1002},
       {"print-after-all", no_argument, nullptr, 1003},
       {"pass-stats", no_argument, nullptr, 1004},
+      {"target", required_argument, nullptr, 1005},
+      {"dump-regalloc", no_argument, nullptr, 1006},
       {"help", no_argument, nullptr, 'h'},
       {nullptr, 0, nullptr, 0},
   };
@@ -66,6 +73,12 @@ int main(int argc, char** argv) {
       case 1004:
         passStats = true;
         break;
+      case 1005:
+        target = optarg;
+        break;
+      case 1006:
+        dumpRegAlloc = true;
+        break;
       case 'h':
       default:
         printUsage(argv[0]);
@@ -75,6 +88,10 @@ int main(int argc, char** argv) {
 
   if (optind >= argc) {
     std::cerr << "error: no input file\n";
+    return 1;
+  }
+  if (target != "x86_64" && target != "rv64") {
+    std::cerr << "error: unsupported target '" << target << "' (expected x86_64 or rv64)\n";
     return 1;
   }
   const char* inputFile = argv[optind];
@@ -146,8 +163,15 @@ int main(int argc, char** argv) {
         fn->rebuildCFG();
       }
     }
-    cc98::backend::x86_64::X86CodeGen codegen;
-    codegen.emitModule(*mod, *out);
+    if (target == "x86_64") {
+      cc98::backend::x86_64::X86CodeGen codegen;
+      codegen.setDumpRegAlloc(dumpRegAlloc);
+      codegen.emitModule(*mod, *out);
+    } else {
+      cc98::backend::rv64::RV64CodeGen codegen;
+      codegen.setDumpRegAlloc(dumpRegAlloc);
+      codegen.emitModule(*mod, *out);
+    }
   }
 
   return 0;

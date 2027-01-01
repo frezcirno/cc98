@@ -54,11 +54,14 @@ make clean
 ./translator -O2 --print-after-all --emit-ir test/inputs/D-1.cmm
 ./translator -O0 --emit-cfg test/inputs/D-1.cmm | dot -Tsvg -o cfg.svg
 
-# 4. Compile to x86-64 assembly (-O0 or -O2), link with gcc, and run
-./translator -O2 -o out.s test/inputs/D-1.cmm
+# 4. Compile to x86-64 or RISC-V 64 assembly (-O0 or -O2)
+./translator -O2 --target=x86_64 --dump-regalloc -o out.s test/inputs/D-1.cmm
 gcc out.s -o out
 ./out
 echo $?   # 76
+
+# Target RISC-V 64 (LP64 ABI)
+./translator -O2 --target=rv64 -o out_rv64.s test/inputs/C-1.cmm
 ```
 
 ### Running End-to-End Tests
@@ -92,6 +95,7 @@ make test
 - **Functions & Data**: System V AMD64 ABI calls (6 register arguments + stack arguments for 7+, 16-byte stack alignment, recursion), 1D/2D arrays & array parameter decay, global variables, pointers (`&x`, `*p`, `*p = val`)
 - **SSA Middle-End (`src/opt/`)**: Cooper-Harvey-Kennedy Dominator Tree + Dominance Frontier, `mem2reg` SSA construction (with address-taken escape detection), `SimplifyCFG`, `ConstFoldDCE` (constant folding, algebraic identities, trivial phi & copy propagation, DCE), Dominator-scoped `GVN` (with commutativity normalization), `PhiElim` (critical edge splitting + cycle-safe parallel copy lowering), `PassManager` (`-O0/-O1/-O2`, `--print-after-all`, `--pass-stats`)
 
-### Roadmap (Next Phases)
-- **Phase 3**: Liveness analysis, Linear Scan Register Allocation with stack spilling, and **RISC-V 64 (RV64)** backend
+- **Register Allocation & Multi-Target (`src/backend/`)**: Iterative Liveness Analysis, Linear Scan Register Allocation with stack spilling (`--dump-regalloc`), **x86-64** (System V AMD64 ABI, `%rbx/%r12-%r15`) and **RISC-V 64** (`--target=rv64`, LP64 ABI, `s1-s11`)
+
+### Roadmap (Next Phase)
 - **Phase 4**: Clang-style source diagnostics, `--emit-json` compilation trace export, and interactive Compiler Explorer-style Web Playground

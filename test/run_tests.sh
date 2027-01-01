@@ -243,6 +243,34 @@ else
   FAIL=$((FAIL + 1))
 fi
 
+# 14. Verify RV64 backend emission & --dump-regalloc (and execute via QEMU if available)
+if "$TRANSLATOR" -O2 --target=rv64 --dump-regalloc "$ROOT_DIR/test/inputs/C-1.cmm" \
+     -o "$TMP_DIR/c1_rv64.s" 2>"$TMP_DIR/c1_ra.err" && \
+   grep -q "MatrixMax:" "$TMP_DIR/c1_rv64.s" && \
+   grep -q "=== RegAlloc @MatrixMax" "$TMP_DIR/c1_ra.err"; then
+  echo "[PASS] rv64_emit_and_regalloc"
+  PASS=$((PASS + 1))
+else
+  echo "[FAIL] rv64_emit_and_regalloc"
+  FAIL=$((FAIL + 1))
+fi
+
+if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >/dev/null 2>&1; then
+  "$TRANSLATOR" -O2 --target=rv64 -o "$TMP_DIR/d1_rv64.s" "$ROOT_DIR/test/inputs/D-1.cmm"
+  riscv64-linux-gnu-gcc -static "$TMP_DIR/d1_rv64.s" -o "$TMP_DIR/d1_rv64"
+  set +e
+  qemu-riscv64 "$TMP_DIR/d1_rv64"
+  rv_exit=$?
+  set -e
+  if [ "$rv_exit" -eq 76 ]; then
+    echo "[PASS] rv64_qemu_D-1.cmm (exit=76)"
+    PASS=$((PASS + 1))
+  else
+    echo "[FAIL] rv64_qemu_D-1.cmm: expected 76, got $rv_exit"
+    FAIL=$((FAIL + 1))
+  fi
+fi
+
 echo "----------------------------------------"
 echo "Passed: $PASS, Failed: $FAIL"
 [ "$FAIL" -eq 0 ]
