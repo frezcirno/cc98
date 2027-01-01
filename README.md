@@ -80,7 +80,7 @@ make test
 make fuzz
 make fuzz N=100
 
-# Run external industrial regression gate (952 passing tests from GCC torture, LLVM C, c-testsuite)
+# Run external industrial regression gate (963 passing tests from GCC torture, LLVM C, c-testsuite)
 make test-external
 
 # Compile & differentially test 5 unmodified real-world open-source C99 projects
@@ -129,7 +129,7 @@ make test-lua
 - **SQLite 3.47.0** (260k LOC amalgamation): compiles, assembles, links, and passes in-memory SQL queries at `-O0 / -O2 / -O3`.
 - **zlib 1.4** (11/11 core `.c` files): `deflate`/`inflate` round-trip passes without `-D__attribute__` or `bswap` stubs.
 - **cJSON**, **inih**, **tiny-regex-c**, **kilo**, **stb** (12/12 headers including `stb_truetype.h`), **jsmn**, **match.c**, **base64**, **arcfour**, **sha256**: all verified.
-- **FFmpeg `libavutil`**: 87/116 `.c` files compile + assemble cleanly (only 3 compiler errors remaining).
+- **FFmpeg `libavutil`**: 88/116 `.c` files compile + assemble cleanly (only 2 compiler errors remaining).
 
 ## Feature Status
 

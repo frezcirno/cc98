@@ -1,5 +1,7 @@
 #pragma once
 
+#include <limits>
+
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -2120,6 +2122,35 @@ class IRGen {
           Operand u1 = emitFCmp(ICmpPred::NE, x, x);
           Operand u2 = emitFCmp(ICmpPred::NE, y, y);
           return {builder_.emitBinary(Opcode::Or, u1, u2), &ty_int};
+        }
+        if ((name == "__builtin_isless" || name == "__builtin_islessequal" ||
+             name == "__builtin_isgreater" || name == "__builtin_isgreaterequal" ||
+             name == "__builtin_islessgreater") &&
+            argExprs.size() == 2) {
+          Operand x = convert(genExpr(argExprs[0]), &ty_double);
+          Operand y = convert(genExpr(argExprs[1]), &ty_double);
+          Operand un = builder_.emitBinary(Opcode::Or, emitFCmp(ICmpPred::NE, x, x),
+                                           emitFCmp(ICmpPred::NE, y, y));
+          Operand ord = builder_.emitICmp(ICmpPred::EQ, un, imm(0));
+          Operand cmp;
+          if (name == "__builtin_isless") cmp = emitFCmp(ICmpPred::LT, x, y);
+          else if (name == "__builtin_islessequal") cmp = emitFCmp(ICmpPred::LE, x, y);
+          else if (name == "__builtin_isgreater") cmp = emitFCmp(ICmpPred::GT, x, y);
+          else if (name == "__builtin_isgreaterequal") cmp = emitFCmp(ICmpPred::GE, x, y);
+          else cmp = emitFCmp(ICmpPred::NE, x, y);
+          return {builder_.emitBinary(Opcode::And, ord, cmp), &ty_int};
+        }
+        if (name == "__builtin_inf" || name == "__builtin_infl" || name == "__builtin_huge_val") {
+          return {fimm(std::numeric_limits<double>::infinity()), &ty_double};
+        }
+        if (name == "__builtin_inff" || name == "__builtin_huge_valf") {
+          return {fimm(static_cast<double>(std::numeric_limits<float>::infinity())), &ty_float};
+        }
+        if (name == "__builtin_nan" || name == "__builtin_nanl") {
+          return {fimm(std::numeric_limits<double>::quiet_NaN()), &ty_double};
+        }
+        if (name == "__builtin_nanf") {
+          return {fimm(static_cast<double>(std::numeric_limits<float>::quiet_NaN())), &ty_float};
         }
         if (const char* alias = builtinAlias(name)) name = alias;
         auto fit = funcTypes_.find(name);
