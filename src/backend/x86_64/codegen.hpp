@@ -282,10 +282,118 @@ class X86CodeGen {
           emitFusedCmpBr(fn, *bb->insts[i], *bb->insts[i + 1], nextBB, os);
           break;
         }
+        // Branch fusion: single-use LNot immediately followed by CondBr
+        if (i + 2 == n && bb->insts[i]->op == ir::Opcode::LNot &&
+            bb->insts[i + 1]->op == ir::Opcode::CondBr &&
+            bb->insts[i + 1]->args[0].isVReg() &&
+            bb->insts[i + 1]->args[0].vreg == bb->insts[i]->result &&
+            useCount[bb->insts[i]->result] == 1) {
+          emitFusedLNotBr(fn, *bb->insts[i], *bb->insts[i + 1], nextBB, os);
+          break;
+        }
+        // Memory addressing fusion: single-use Gep(base, idx, 1|2|4|8) + Load/Store
+        if (i + 1 < n && bb->insts[i]->op == ir::Opcode::Gep &&
+            useCount[bb->insts[i]->result] == 1 &&
+            (bb->insts[i]->gepStride == 1 || bb->insts[i]->gepStride == 2 ||
+             bb->insts[i]->gepStride == 4 || bb->insts[i]->gepStride == 8)) {
+          const ir::Inst& gep = *bb->insts[i];
+          const ir::Inst& nxt = *bb->insts[i + 1];
+          if (nxt.op == ir::Opcode::Load && nxt.args[0].isVReg() &&
+              nxt.args[0].vreg == gep.result) {
+            emitFusedGepLoad(gep, nxt, os);
+            ++i;
+            continue;
+          }
+          if (nxt.op == ir::Opcode::Store && nxt.args[1].isVReg() &&
+              nxt.args[1].vreg == gep.result) {
+            emitFusedGepStore(gep, nxt, os);
+            ++i;
+            continue;
+          }
+        }
         emitInst(fn, *bb->insts[i], nextBB, os);
       }
     }
     os << "\n";
+  }
+
+  void emitFusedLNotBr(const ir::Function& fn, const ir::Inst& lnot, const ir::Inst& br,
+                       const ir::BasicBlock* nextBB, std::ostream& os) {
+    const char* reg = physRegOf(lnot.args[0]);
+    if (!reg) {
+      loadOperand(lnot.args[0], "%rax", os);
+      reg = "%rax";
+    }
+    os << "  testq " << reg << ", " << reg << "\n";
+    // LNot flips truthiness: jump to targetTrue when reg == 0 (je), targetFalse when reg != 0 (jne)
+    if (br.targetTrue == nextBB && br.targetFalse != nextBB) {
+      os << "  jne " << labelOf(fn, br.targetFalse) << "\n";
+    } else {
+      os << "  je " << labelOf(fn, br.targetTrue) << "\n";
+      if (br.targetFalse != nextBB) {
+        os << "  jmp " << labelOf(fn, br.targetFalse) << "\n";
+      }
+    }
+  }
+
+  std::string formatMemExpr(const ir::Inst& gep, const char* scratchBase, const char* scratchIdx,
+                            std::ostream& os) {
+    const char* base = physRegOf(gep.args[0]);
+    if (!base) {
+      loadOperand(gep.args[0], scratchBase, os);
+      base = scratchBase;
+    }
+    if (gep.args[1].isImm() && fitsImm32(gep.args[1].imm * gep.gepStride)) {
+      int64_t off = gep.args[1].imm * gep.gepStride;
+      return (off == 0 ? "" : std::to_string(off)) + "(" + std::string(base) + ")";
+    }
+    const char* idx = physRegOf(gep.args[1]);
+    if (!idx) {
+      loadOperand(gep.args[1], scratchIdx, os);
+      idx = scratchIdx;
+    }
+    return "(" + std::string(base) + ", " + std::string(idx) + ", " +
+           std::to_string(gep.gepStride) + ")";
+  }
+
+  void emitFusedGepLoad(const ir::Inst& gep, const ir::Inst& ld, std::ostream& os) {
+    std::string addr = formatMemExpr(gep, "%rax", "%rcx", os);
+    const char* dstPhys = physRegOfVReg(ld.result);
+    const char* dst = dstPhys ? dstPhys : "%rax";
+    if (ld.memWidth == 1)
+      os << "  movsbq " << addr << ", " << dst << "\n";
+    else if (ld.memWidth == 4)
+      os << "  movslq " << addr << ", " << dst << "\n";
+    else
+      os << "  movq " << addr << ", " << dst << "\n";
+    if (!dstPhys) storeVReg(ld.result, dst, os);
+  }
+
+  void emitFusedGepStore(const ir::Inst& gep, const ir::Inst& st, std::ostream& os) {
+    std::string addr = formatMemExpr(gep, "%rcx", "%rdx", os);
+    if (st.args[0].isImm() && fitsImm32(st.args[0].imm)) {
+      if (st.memWidth == 1)
+        os << "  movb $" << (st.args[0].imm & 0xff) << ", " << addr << "\n";
+      else if (st.memWidth == 4)
+        os << "  movl $" << st.args[0].imm << ", " << addr << "\n";
+      else
+        os << "  movq $" << st.args[0].imm << ", " << addr << "\n";
+      return;
+    }
+    if (st.memWidth == 1) {
+      loadOperand(st.args[0], "%rax", os);
+      os << "  movb %al, " << addr << "\n";
+    } else if (st.memWidth == 4) {
+      loadOperand(st.args[0], "%rax", os);
+      os << "  movl %eax, " << addr << "\n";
+    } else {
+      const char* valReg = physRegOf(st.args[0]);
+      if (!valReg) {
+        loadOperand(st.args[0], "%rax", os);
+        valReg = "%rax";
+      }
+      os << "  movq " << valReg << ", " << addr << "\n";
+    }
   }
 
   void emitFusedCmpBr(const ir::Function& fn, const ir::Inst& cmp, const ir::Inst& br,
@@ -425,7 +533,14 @@ class X86CodeGen {
           loadOperand(inst.args[1], "%rcx", os);
           ptrReg = "%rcx";
         }
-        if (inst.memWidth == 1) {
+        if (inst.args[0].isImm() && fitsImm32(inst.args[0].imm)) {
+          if (inst.memWidth == 1)
+            os << "  movb $" << (inst.args[0].imm & 0xff) << ", (" << ptrReg << ")\n";
+          else if (inst.memWidth == 4)
+            os << "  movl $" << inst.args[0].imm << ", (" << ptrReg << ")\n";
+          else
+            os << "  movq $" << inst.args[0].imm << ", (" << ptrReg << ")\n";
+        } else if (inst.memWidth == 1) {
           loadOperand(inst.args[0], "%rax", os);
           os << "  movb %al, (" << ptrReg << ")\n";
         } else if (inst.memWidth == 4) {

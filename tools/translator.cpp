@@ -11,6 +11,7 @@
 
 #include "ast.hpp"
 #include "const_fold_dce.hpp"
+#include "copy_coalesce.hpp"
 #include "gvn.hpp"
 #include "inline.hpp"
 #include "ir.hpp"
@@ -287,9 +288,11 @@ int main(int argc, char** argv) {
     ssaCfgJson << "\n  ]";
 
     cc98::opt::PhiElimPass phiElim;
+    cc98::opt::CopyCoalescePass copyCoalesce;
     for (auto& fn : mod->functions) {
       if (!fn->isDecl) {
         phiElim.run(*fn);
+        if (optLevel >= 1) copyCoalesce.run(*fn);
         fn->rebuildCFG();
       }
     }
@@ -353,9 +356,11 @@ int main(int argc, char** argv) {
          << "}\n";
   } else {
     cc98::opt::PhiElimPass phiElim;
+    cc98::opt::CopyCoalescePass copyCoalesce;
     for (auto& fn : mod->functions) {
       if (!fn->isDecl) {
         phiElim.run(*fn);
+        if (optLevel >= 1) copyCoalesce.run(*fn);
         fn->rebuildCFG();
       }
     }
