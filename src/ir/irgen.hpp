@@ -10,6 +10,7 @@
 
 #include "ast.hpp"
 #include "ir.hpp"
+#include "sema.hpp"
 #include "type.hpp"
 
 namespace cc98::ir {
@@ -18,7 +19,9 @@ class IRGen {
  public:
   std::unique_ptr<Module> generate(TranslationUnit* root) {
     mod_ = std::make_unique<Module>();
+    sema_.reset();
     scopes_.clear();
+    strCounter_ = 0;
     pushScope();
     for (auto* decl : root->decls) {
       genTopLevel(decl);
@@ -37,9 +40,10 @@ class IRGen {
     bool isArrayParam = false;
   };
 
-  struct LoopTargets {
-    BasicBlock* continueBB;
-    BasicBlock* breakBB;
+  struct SwitchContext {
+    BasicBlock* endBB = nullptr;
+    BasicBlock* defaultBB = nullptr;
+    std::unordered_map<const CaseStatement*, BasicBlock*> caseBlocks;
   };
 
   void pushScope() { scopes_.emplace_back(); }
@@ -65,132 +69,6 @@ class IRGen {
     return bb;
   }
 
-  // ---- Type parsing helpers (mirroring frontend Type) ----
-  static int arrayTotalSlots(Type* ty) {
-    if (!ty->is_array()) return 1;
-    int total = 1;
-    Type* cur = ty;
-    while (cur && cur->is_array()) {
-      int len = cur->getSize() / (cur->getBaseTy() ? cur->getBaseTy()->getSize() : 8);
-      if (len <= 0) len = 1;
-      total *= len;
-      cur = cur->getBaseTy();
-    }
-    return total;
-  }
-
-  static int elementStrideBytes(Type* ty) {
-    if (!ty) return 8;
-    if (ty->is_array() || ty->is_pointer()) {
-      Type* base = ty->getBaseTy();
-      if (!base) return 8;
-      if (base->is_array()) return arrayTotalSlots(base) * 8;
-      return 8;
-    }
-    return 8;
-  }
-
-  Type* parseFullSpecs(DeclarationSpecifierList* n) {
-    return parseFullSpecs(n->specs);
-  }
-
-  Type* parseFullSpecs(const std::vector<DeclarationSpecifier*>& specs) {
-    Type* typ = &ty_int;
-    for (auto* s : specs) {
-      if (auto* ts = dyn_cast<TypeSpecifier>(s)) {
-        if (auto* bts = dyn_cast<BuiltinTypeSpecifier>(ts)) {
-          switch (bts->type) {
-            case BuiltinTypeSpecifier::VOID: typ = &ty_void; break;
-            case BuiltinTypeSpecifier::BOOL: typ = &ty_bool; break;
-            case BuiltinTypeSpecifier::CHAR: typ = &ty_char; break;
-            case BuiltinTypeSpecifier::SHORT: typ = &ty_short; break;
-            case BuiltinTypeSpecifier::INT: typ = &ty_int; break;
-            case BuiltinTypeSpecifier::LONG: typ = &ty_long; break;
-            case BuiltinTypeSpecifier::FLOAT: typ = &ty_float; break;
-            case BuiltinTypeSpecifier::DOUBLE: typ = &ty_double; break;
-            default: break;
-          }
-        }
-      }
-    }
-    return typ;
-  }
-
-  Type* parsePointer(Pointer* n, Type* base) {
-    Type* typ = base->pointer_to();
-    if (n->pointer) return parsePointer(n->pointer, typ);
-    return typ;
-  }
-
-  struct ParsedDecl {
-    std::string name;
-    Type* type = nullptr;
-    std::vector<std::pair<std::string, Type*>> params;
-  };
-
-  ParsedDecl parseDeclarator(Declarator* n, Type* base) {
-    Type* typ = base;
-    if (n->pointer) typ = parsePointer(n->pointer, typ);
-    return parseDirectDeclarator(n->decl, typ);
-  }
-
-  int evalConstExpr(Expression* e) {
-    if (auto* ci = dyn_cast<ConstantI>(e)) return ci->val;
-    if (auto* p = dyn_cast<ParenthesizedExpression>(e)) return evalConstExpr(p->expr);
-    if (auto* u = dyn_cast<UnaryExpressionOnExpr>(e)) {
-      int v = evalConstExpr(u->expr);
-      if (u->op == UnaryExpressionOnExpr::U_NEG_OP) return -v;
-      if (u->op == UnaryExpressionOnExpr::U_POS_OP) return v;
-      if (u->op == UnaryExpressionOnExpr::U_REV_OP) return ~v;
-      if (u->op == UnaryExpressionOnExpr::U_NOT_OP) return !v;
-    }
-    if (auto* a = dyn_cast<ArithmeticExpression>(e)) {
-      int l = evalConstExpr(a->lhs);
-      int r = evalConstExpr(a->rhs);
-      switch (a->op) {
-        case ArithmeticExpression::A_ADD_OP: return l + r;
-        case ArithmeticExpression::A_SUB_OP: return l - r;
-        case ArithmeticExpression::A_MUL_OP: return l * r;
-        case ArithmeticExpression::A_DIV_OP: return r ? l / r : 0;
-        case ArithmeticExpression::A_MOD_OP: return r ? l % r : 0;
-        default: break;
-      }
-    }
-    return 0;
-  }
-
-  ParsedDecl parseDirectDeclarator(DirectDeclarator* n, Type* base) {
-    if (auto* id = dyn_cast<IdentifierDeclarator>(n)) {
-      return {id->name(), base, {}};
-    }
-    if (auto* p = dyn_cast<ParenthesizedDeclarator>(n)) {
-      return parseDeclarator(p->decl, base);
-    }
-    if (auto* arr = dyn_cast<ArrayDeclarator>(n)) {
-      int len = arr->expr ? evalConstExpr(arr->expr) : 1;
-      return parseDirectDeclarator(arr->decl, base->array_of(len));
-    }
-    if (auto* fn = dyn_cast<FunctionDeclarator>(n)) {
-      Type* fty = base->func_type();
-      std::vector<std::pair<std::string, Type*>> params;
-      if (fn->params) {
-        for (auto* p : fn->params->params) {
-          Type* pbase = parseFullSpecs(p->declSpecs);
-          if (p->decl) {
-            ParsedDecl pd = parseDeclarator(p->decl, pbase);
-            params.push_back({pd.name, pd.type});
-          } else {
-            params.push_back({"", pbase});
-          }
-        }
-      }
-      ParsedDecl res = parseDirectDeclarator(fn->decl, fty);
-      res.params = std::move(params);
-      return res;
-    }
-    throw std::runtime_error("unsupported declarator in IRGen");
-  }
-
   // ---- Top-level ----
   void genTopLevel(Node* n) {
     if (auto* fn = dyn_cast<FunctionDefinition>(n)) {
@@ -201,10 +79,15 @@ class IRGen {
   }
 
   void genGlobalDecl(NormalDeclaration* n) {
-    Type* base = parseFullSpecs(n->declSpecs);
+    bool isTypedef = sema_.hasTypedefSpec(n->declSpecs);
+    Type* base = sema_.parseFullSpecs(n->declSpecs);
     if (!n->initDecls) return;
     for (auto* initDecl : *n->initDecls) {
-      ParsedDecl pd = parseDeclarator(initDecl->decl, base);
+      frontend::ParsedDecl pd = sema_.parseDeclarator(initDecl->decl, base);
+      if (isTypedef) {
+        sema_.registerTypedef(pd.name, pd.type);
+        continue;
+      }
       if (pd.type->is_function()) {
         if (!mod_->findFunction(pd.name)) {
           IRType retTy = (base->getKind() == Type::TY_VOID) ? IRType::Void : IRType::I64;
@@ -216,10 +99,10 @@ class IRGen {
       } else {
         GlobalVar gv;
         gv.name = pd.name;
-        gv.slots = pd.type->is_array() ? arrayTotalSlots(pd.type) : 1;
+        gv.slots = sema_.typeSlots(pd.type);
         if (initDecl->initializer) {
           if (auto* ei = dyn_cast<ExpressionInitializer>(initDecl->initializer)) {
-            gv.initVal = evalConstExpr(ei->expr);
+            gv.initVal = sema_.evalConstExpr(ei->expr);
             gv.hasInit = true;
           }
         }
@@ -230,8 +113,8 @@ class IRGen {
   }
 
   void genFunction(FunctionDefinition* n) {
-    Type* retBase = parseFullSpecs(n->declSpecs);
-    ParsedDecl pd = parseDeclarator(n->decl, retBase);
+    Type* retBase = sema_.parseFullSpecs(n->declSpecs);
+    frontend::ParsedDecl pd = sema_.parseDeclarator(n->decl, retBase);
     IRType retTy = (retBase->getKind() == Type::TY_VOID) ? IRType::Void : IRType::I64;
 
     Function* fn = mod_->findFunction(pd.name);
@@ -248,13 +131,14 @@ class IRGen {
 
     curFn_ = fn;
     userLabels_.clear();
-    loopStack_.clear();
+    breakTargets_.clear();
+    continueTargets_.clear();
+    switchStack_.clear();
 
     BasicBlock* entry = fn->createBlock("entry");
     builder_.setInsertPoint(fn, entry);
 
     pushScope();
-    // Allocate param vregs and spill them to allocas so mem2reg can uniformly promote them
     for (const auto& [pname, ptype] : pd.params) {
       int vreg = fn->allocVReg();
       IRType irTy = (ptype->is_pointer() || ptype->is_array()) ? IRType::Ptr : IRType::I64;
@@ -262,7 +146,6 @@ class IRGen {
       if (!pname.empty()) {
         Operand slot = builder_.emitAlloca(1);
         builder_.emitStore(Operand::makeVReg(vreg), slot);
-        // Array parameter in C decays to pointer to first element
         bool isArrParam = ptype->is_array();
         bindVar(pname, {slot, ptype, isArrParam});
       }
@@ -270,7 +153,6 @@ class IRGen {
 
     genStmt(n->body);
 
-    // Ensure current block is terminated
     if (!builder_.currentBlock()->isTerminated()) {
       if (retTy == IRType::Void)
         builder_.emitRet();
@@ -278,7 +160,6 @@ class IRGen {
         builder_.emitRet(Operand::makeImm(0));
     }
 
-    // Ensure any user-defined blocks that ended up empty/unterminated are valid
     for (auto& bb : fn->blocks) {
       if (!bb->isTerminated()) {
         builder_.setInsertPoint(fn, bb.get());
@@ -293,14 +174,40 @@ class IRGen {
     curFn_ = nullptr;
   }
 
+  // Recursively collect CaseStatement / DefaultStatement belonging to the current switch
+  void collectSwitchCases(Node* n, std::vector<const CaseStatement*>& cases,
+                          const DefaultStatement*& defStmt) {
+    if (!n || isa<SwitchStatement>(n)) return;  // don't descend into nested switches
+    if (auto* cs = dyn_cast<CaseStatement>(n)) {
+      cases.push_back(cs);
+      collectSwitchCases(cs->stmt, cases, defStmt);
+    } else if (auto* ds = dyn_cast<DefaultStatement>(n)) {
+      defStmt = ds;
+      collectSwitchCases(ds->stmt, cases, defStmt);
+    } else if (auto* comp = dyn_cast<CompoundStatement>(n)) {
+      for (auto* item : comp->blockItems) collectSwitchCases(item, cases, defStmt);
+    } else if (auto* ifs = dyn_cast<IfStatement>(n)) {
+      collectSwitchCases(ifs->then, cases, defStmt);
+      collectSwitchCases(ifs->els, cases, defStmt);
+    } else if (auto* ws = dyn_cast<WhileStatement>(n)) {
+      collectSwitchCases(ws->body, cases, defStmt);
+    } else if (auto* dws = dyn_cast<DoWhileStatement>(n)) {
+      collectSwitchCases(dws->body, cases, defStmt);
+    } else if (auto* fs = dyn_cast<ForStatement>(n)) {
+      collectSwitchCases(fs->body, cases, defStmt);
+    } else if (auto* ls = dyn_cast<LabeledStatement>(n)) {
+      collectSwitchCases(ls->stmt, cases, defStmt);
+    }
+  }
+
   // ---- Statements ----
   void genStmt(Node* n) {
     if (!n) return;
     if (auto* cs = dyn_cast<CompoundStatement>(n)) {
       pushScope();
       for (auto* item : cs->blockItems) {
-        if (builder_.currentBlock()->isTerminated()) {
-          // Only continue emitting if there's a label inside; create an unreachable block
+        if (builder_.currentBlock()->isTerminated() && !isa<CaseStatement>(item) &&
+            !isa<DefaultStatement>(item) && !isa<LabeledStatement>(item)) {
           BasicBlock* dead = curFn_->createBlock("unreachable");
           builder_.setInsertPoint(curFn_, dead);
         }
@@ -336,6 +243,69 @@ class IRGen {
       builder_.setInsertPoint(curFn_, endBB);
       return;
     }
+    if (auto* sw = dyn_cast<SwitchStatement>(n)) {
+      Operand condVal = genExpr(sw->cond);
+      BasicBlock* endBB = curFn_->createBlock("sw.end");
+
+      std::vector<const CaseStatement*> cases;
+      const DefaultStatement* defStmt = nullptr;
+      collectSwitchCases(sw->body, cases, defStmt);
+
+      SwitchContext ctx;
+      ctx.endBB = endBB;
+      for (const auto* c : cases) {
+        ctx.caseBlocks[c] = curFn_->createBlock("sw.case");
+      }
+      if (defStmt) {
+        ctx.defaultBB = curFn_->createBlock("sw.default");
+      }
+
+      // Emit dispatch chain
+      for (size_t i = 0; i < cases.size(); ++i) {
+        int64_t cval = sema_.evalConstExpr(cases[i]->expr);
+        Operand eq = builder_.emitICmp(ICmpPred::EQ, condVal, Operand::makeImm(cval));
+        BasicBlock* nextCheck =
+            (i + 1 < cases.size()) ? curFn_->createBlock("sw.check")
+                                   : (ctx.defaultBB ? ctx.defaultBB : endBB);
+        builder_.emitCondBr(eq, ctx.caseBlocks[cases[i]], nextCheck);
+        if (i + 1 < cases.size()) {
+          builder_.setInsertPoint(curFn_, nextCheck);
+        }
+      }
+      if (cases.empty()) {
+        builder_.emitBr(ctx.defaultBB ? ctx.defaultBB : endBB);
+      }
+
+      // Emit switch body starting in a dead pre-case block
+      BasicBlock* preBody = curFn_->createBlock("sw.pre");
+      builder_.setInsertPoint(curFn_, preBody);
+
+      breakTargets_.push_back(endBB);
+      switchStack_.push_back(std::move(ctx));
+      genStmt(sw->body);
+      builder_.emitBr(endBB);
+      switchStack_.pop_back();
+      breakTargets_.pop_back();
+
+      builder_.setInsertPoint(curFn_, endBB);
+      return;
+    }
+    if (auto* cs = dyn_cast<CaseStatement>(n)) {
+      assert(!switchStack_.empty() && "case outside switch");
+      BasicBlock* targetBB = switchStack_.back().caseBlocks.at(cs);
+      builder_.emitBr(targetBB);
+      builder_.setInsertPoint(curFn_, targetBB);
+      genStmt(cs->stmt);
+      return;
+    }
+    if (auto* ds = dyn_cast<DefaultStatement>(n)) {
+      assert(!switchStack_.empty() && "default outside switch");
+      BasicBlock* targetBB = switchStack_.back().defaultBB;
+      builder_.emitBr(targetBB);
+      builder_.setInsertPoint(curFn_, targetBB);
+      genStmt(ds->stmt);
+      return;
+    }
     if (auto* ws = dyn_cast<WhileStatement>(n)) {
       BasicBlock* condBB = curFn_->createBlock("while.cond");
       BasicBlock* bodyBB = curFn_->createBlock("while.body");
@@ -346,11 +316,13 @@ class IRGen {
       Operand cond = genExpr(ws->cond);
       builder_.emitCondBr(cond, bodyBB, endBB);
 
-      loopStack_.push_back({condBB, endBB});
+      continueTargets_.push_back(condBB);
+      breakTargets_.push_back(endBB);
       builder_.setInsertPoint(curFn_, bodyBB);
       genStmt(ws->body);
       builder_.emitBr(condBB);
-      loopStack_.pop_back();
+      breakTargets_.pop_back();
+      continueTargets_.pop_back();
 
       builder_.setInsertPoint(curFn_, endBB);
       return;
@@ -361,11 +333,13 @@ class IRGen {
       BasicBlock* endBB = curFn_->createBlock("do.end");
       builder_.emitBr(bodyBB);
 
-      loopStack_.push_back({condBB, endBB});
+      continueTargets_.push_back(condBB);
+      breakTargets_.push_back(endBB);
       builder_.setInsertPoint(curFn_, bodyBB);
       genStmt(dws->body);
       builder_.emitBr(condBB);
-      loopStack_.pop_back();
+      breakTargets_.pop_back();
+      continueTargets_.pop_back();
 
       builder_.setInsertPoint(curFn_, condBB);
       Operand cond = genExpr(dws->cond);
@@ -395,11 +369,13 @@ class IRGen {
         builder_.emitBr(bodyBB);
       }
 
-      loopStack_.push_back({incBB, endBB});
+      continueTargets_.push_back(incBB);
+      breakTargets_.push_back(endBB);
       builder_.setInsertPoint(curFn_, bodyBB);
       genStmt(fs->body);
       builder_.emitBr(incBB);
-      loopStack_.pop_back();
+      breakTargets_.pop_back();
+      continueTargets_.pop_back();
 
       builder_.setInsertPoint(curFn_, incBB);
       if (fs->inc) genExpr(fs->inc);
@@ -410,13 +386,13 @@ class IRGen {
       return;
     }
     if (isa<BreakStatement>(n)) {
-      assert(!loopStack_.empty() && "break outside loop");
-      builder_.emitBr(loopStack_.back().breakBB);
+      assert(!breakTargets_.empty() && "break outside loop or switch");
+      builder_.emitBr(breakTargets_.back());
       return;
     }
     if (isa<ContinueStatement>(n)) {
-      assert(!loopStack_.empty() && "continue outside loop");
-      builder_.emitBr(loopStack_.back().continueBB);
+      assert(!continueTargets_.empty() && "continue outside loop");
+      builder_.emitBr(continueTargets_.back());
       return;
     }
     if (auto* rs = dyn_cast<ReturnStatement>(n)) {
@@ -442,12 +418,17 @@ class IRGen {
   }
 
   void genLocalDecl(NormalDeclaration* n) {
-    Type* base = parseFullSpecs(n->declSpecs);
+    bool isTypedef = sema_.hasTypedefSpec(n->declSpecs);
+    Type* base = sema_.parseFullSpecs(n->declSpecs);
     if (!n->initDecls) return;
     for (auto* initDecl : *n->initDecls) {
-      ParsedDecl pd = parseDeclarator(initDecl->decl, base);
+      frontend::ParsedDecl pd = sema_.parseDeclarator(initDecl->decl, base);
+      if (isTypedef) {
+        sema_.registerTypedef(pd.name, pd.type);
+        continue;
+      }
       if (pd.type->is_function()) continue;
-      int slots = pd.type->is_array() ? arrayTotalSlots(pd.type) : 1;
+      int slots = sema_.typeSlots(pd.type);
       Operand addr = builder_.emitAlloca(slots);
       bindVar(pd.name, {addr, pd.type, false});
       if (initDecl->initializer) {
@@ -473,7 +454,6 @@ class IRGen {
       VarBinding* vb = lookupVar(id->name);
       if (!vb) throw std::runtime_error(std::string("undefined variable: ") + id->name);
       if (vb->isArrayParam) {
-        // Array parameter holds the base pointer in its alloca slot
         Operand basePtr = builder_.emitLoad(vb->addr);
         return {basePtr, vb->type};
       }
@@ -485,8 +465,31 @@ class IRGen {
         return {ptr, &ty_int};
       }
     }
+    if (auto* dot = dyn_cast<PostfixExpressionDotOp>(e)) {
+      LValInfo base = genLValue(dot->expr);
+      const frontend::StructLayout* sl = sema_.findStruct(base.type);
+      if (!sl) throw std::runtime_error("member access '.' on non-struct type");
+      const frontend::FieldLayout* fl = sl->findField(dot->field);
+      if (!fl) throw std::runtime_error(std::string("unknown struct field: ") + dot->field);
+      Operand fieldAddr = fl->offsetBytes == 0
+                              ? base.addr
+                              : builder_.emitGep(base.addr, Operand::makeImm(fl->offsetBytes), 1);
+      return {fieldAddr, fl->type};
+    }
+    if (auto* ptrOp = dyn_cast<PostfixExpressionPtrOp>(e)) {
+      LValInfo ptrLv = genLValue(ptrOp->expr);
+      Operand basePtr = builder_.emitLoad(ptrLv.addr);
+      Type* pointee = (ptrLv.type && ptrLv.type->is_pointer()) ? ptrLv.type->getBaseTy() : nullptr;
+      const frontend::StructLayout* sl = sema_.findStruct(pointee);
+      if (!sl) throw std::runtime_error("member access '->' on non-struct pointer");
+      const frontend::FieldLayout* fl = sl->findField(ptrOp->field);
+      if (!fl) throw std::runtime_error(std::string("unknown struct field: ") + ptrOp->field);
+      Operand fieldAddr = fl->offsetBytes == 0
+                              ? basePtr
+                              : builder_.emitGep(basePtr, Operand::makeImm(fl->offsetBytes), 1);
+      return {fieldAddr, fl->type};
+    }
     if (auto* idx = dyn_cast<PostfixExpressionIndexOp>(e)) {
-      // Base can be an array (address directly) or pointer (load pointer value)
       Type* baseType = nullptr;
       Operand basePtr;
       if (auto* id = dyn_cast<Identifier>(idx->expr)) {
@@ -498,7 +501,9 @@ class IRGen {
         } else {
           basePtr = builder_.emitLoad(vb->addr);
         }
-      } else if (isa<PostfixExpressionIndexOp>(idx->expr)) {
+      } else if (isa<PostfixExpressionIndexOp>(idx->expr) ||
+                 isa<PostfixExpressionDotOp>(idx->expr) ||
+                 isa<PostfixExpressionPtrOp>(idx->expr)) {
         LValInfo inner = genLValue(idx->expr);
         baseType = inner.type;
         basePtr = (baseType && baseType->is_array()) ? inner.addr : builder_.emitLoad(inner.addr);
@@ -507,7 +512,7 @@ class IRGen {
         baseType = ty_int.pointer_to();
       }
       Operand indexVal = genExpr(idx->index);
-      int stride = elementStrideBytes(baseType);
+      int stride = sema_.elementStrideBytes(baseType);
       Operand elemAddr = builder_.emitGep(basePtr, indexVal, stride);
       Type* elemType = (baseType && baseType->getBaseTy()) ? baseType->getBaseTy() : &ty_int;
       return {elemAddr, elemType};
@@ -520,6 +525,11 @@ class IRGen {
     if (auto* ci = dyn_cast<ConstantI>(e)) {
       return Operand::makeImm(ci->val);
     }
+    if (auto* sl = dyn_cast<StringLiteral>(e)) {
+      std::string label = ".Lstr." + std::to_string(strCounter_++);
+      mod_->strings.push_back({label, sl->val});
+      return Operand::makeGlobal(label);
+    }
     if (auto* p = dyn_cast<ParenthesizedExpression>(e)) {
       return genExpr(p->expr);
     }
@@ -527,13 +537,23 @@ class IRGen {
       VarBinding* vb = lookupVar(id->name);
       if (!vb) throw std::runtime_error(std::string("undefined variable: ") + id->name);
       if (vb->type->is_array() && !vb->isArrayParam) {
-        return vb->addr;  // array decays to pointer
+        return vb->addr;
       }
       return builder_.emitLoad(vb->addr);
     }
+    if (auto* dot = dyn_cast<PostfixExpressionDotOp>(e)) {
+      LValInfo lv = genLValue(dot);
+      if (lv.type && (lv.type->is_array() || lv.type->getKind() == Type::TY_STRUCT)) return lv.addr;
+      return builder_.emitLoad(lv.addr);
+    }
+    if (auto* ptrOp = dyn_cast<PostfixExpressionPtrOp>(e)) {
+      LValInfo lv = genLValue(ptrOp);
+      if (lv.type && (lv.type->is_array() || lv.type->getKind() == Type::TY_STRUCT)) return lv.addr;
+      return builder_.emitLoad(lv.addr);
+    }
     if (auto* idx = dyn_cast<PostfixExpressionIndexOp>(e)) {
       LValInfo lv = genLValue(idx);
-      if (lv.type && lv.type->is_array()) return lv.addr;
+      if (lv.type && (lv.type->is_array() || lv.type->getKind() == Type::TY_STRUCT)) return lv.addr;
       return builder_.emitLoad(lv.addr);
     }
     if (auto* ce = dyn_cast<CastExpression>(e)) {
@@ -717,10 +737,14 @@ class IRGen {
   }
 
   std::unique_ptr<Module> mod_;
+  frontend::Sema sema_;
   IRBuilder builder_;
   Function* curFn_ = nullptr;
+  int strCounter_ = 0;
   std::vector<std::unordered_map<std::string, VarBinding>> scopes_;
-  std::vector<LoopTargets> loopStack_;
+  std::vector<BasicBlock*> breakTargets_;
+  std::vector<BasicBlock*> continueTargets_;
+  std::vector<SwitchContext> switchStack_;
   std::unordered_map<std::string, BasicBlock*> userLabels_;
 };
 

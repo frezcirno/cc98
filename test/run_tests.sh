@@ -292,6 +292,63 @@ assert len(d["asm"]) > 20
   fi
 done
 
+# 16. Structs (. and ->) + typedef
+run_inline "struct_typedef" 42 '
+typedef struct Point {
+  int x;
+  int y;
+} Point;
+
+int dot_prod(Point* a, Point* b) {
+  return a->x * b->x + a->y * b->y;
+}
+
+int main() {
+  Point p;
+  Point q;
+  p.x = 3;
+  p.y = 6;
+  q.x = 4;
+  q.y = 5;
+  return dot_prod(&p, &q);
+}
+'
+
+# 17. Switch / case / default (with break & fallthrough)
+run_inline "switch_case" 27 '
+int classify(int x) {
+  int r = 0;
+  switch (x) {
+    case 1:
+      r = 10;
+      break;
+    case 2:
+    case 3:
+      r = 20;
+      break;
+    default:
+      r = 7;
+      break;
+  }
+  return r;
+}
+
+int main() {
+  return classify(2) + classify(99);
+}
+'
+
+# 18. String literals & libc printf call
+run_inline "string_printf" 0 '
+int printf(char* fmt, ...);
+
+int main() {
+  int x = 6 * 7;
+  printf("cc98 answer=%ld\n", x);
+  return 0;
+}
+'
+
 echo "----------------------------------------"
 echo "Passed: $PASS, Failed: $FAIL"
 [ "$FAIL" -eq 0 ]

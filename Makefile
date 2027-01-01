@@ -45,7 +45,7 @@ scanner: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) tools/scanner.cpp $(GEN_PARSER
 parser: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/parser.cpp
 	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/parser.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
 
-translator: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp $(wildcard src/ir/*.hpp src/opt/*.hpp src/backend/*.hpp src/backend/x86_64/*.hpp src/backend/rv64/*.hpp)
+translator: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp $(wildcard src/frontend/*.hpp src/ir/*.hpp src/opt/*.hpp src/backend/*.hpp src/backend/x86_64/*.hpp src/backend/rv64/*.hpp)
 	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
 
 test: translator

@@ -27,6 +27,14 @@ class X86CodeGen {
 
   void emitModule(const ir::Module& mod, std::ostream& os) {
     allRegAlloc_.clear();
+    if (!mod.strings.empty()) {
+      os << ".section .rodata\n";
+      for (const auto& s : mod.strings) {
+        os << s.label << ":\n";
+        os << "  .asciz " << s.raw << "\n";
+      }
+      os << "\n";
+    }
     if (!mod.globals.empty()) {
       os << ".section .data\n";
       os << ".align 8\n";
@@ -166,112 +174,197 @@ class X86CodeGen {
     }
   }
 
+  const char* physRegOf(const ir::Operand& op) const {
+    if (!op.isVReg() || allocaOffset_.count(op.vreg)) return nullptr;
+    auto it = ra_.regOf.find(op.vreg);
+    return it != ra_.regOf.end() ? kAllocRegs[it->second] : nullptr;
+  }
+
+  const char* physRegOfVReg(int vreg) const {
+    if (vreg < 0) return nullptr;
+    auto it = ra_.regOf.find(vreg);
+    return it != ra_.regOf.end() ? kAllocRegs[it->second] : nullptr;
+  }
+
+  static bool fitsImm32(int64_t v) { return v >= -2147483648LL && v <= 2147483647LL; }
+
+  void emitBinOpX86(const char* opName, const ir::Inst& inst, std::ostream& os) {
+    const char* dstPhys = physRegOfVReg(inst.result);
+    const char* rhsPhys = physRegOf(inst.args[1]);
+    // Compute directly in dstPhys if it doesn't alias rhs
+    const char* target = (dstPhys && (!rhsPhys || std::string(dstPhys) != rhsPhys)) ? dstPhys : "%rax";
+    loadOperand(inst.args[0], target, os);
+    if (inst.args[1].isImm() && fitsImm32(inst.args[1].imm)) {
+      os << "  " << opName << " $" << inst.args[1].imm << ", " << target << "\n";
+    } else if (rhsPhys) {
+      os << "  " << opName << " " << rhsPhys << ", " << target << "\n";
+    } else {
+      loadOperand(inst.args[1], "%rcx", os);
+      os << "  " << opName << " %rcx, " << target << "\n";
+    }
+    if (target != dstPhys) storeVReg(inst.result, target, os);
+  }
+
   void emitInst(const ir::Function& fn, const ir::Inst& inst, std::ostream& os) {
     switch (inst.op) {
       case ir::Opcode::Alloca:
         break;
-      case ir::Opcode::Load:
-        loadOperand(inst.args[0], "%rax", os);
-        os << "  movq (%rax), %rax\n";
-        storeVReg(inst.result, "%rax", os);
-        break;
-      case ir::Opcode::Store:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  movq %rax, (%rcx)\n";
-        break;
-      case ir::Opcode::Gep:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        if (inst.gepStride != 1) {
-          os << "  imulq $" << inst.gepStride << ", %rcx, %rcx\n";
+      case ir::Opcode::Load: {
+        const char* ptrReg = physRegOf(inst.args[0]);
+        if (!ptrReg) {
+          loadOperand(inst.args[0], "%rax", os);
+          ptrReg = "%rax";
         }
-        os << "  addq %rcx, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* dst = dstPhys ? dstPhys : "%rax";
+        os << "  movq (" << ptrReg << "), " << dst << "\n";
+        if (!dstPhys) storeVReg(inst.result, dst, os);
         break;
+      }
+      case ir::Opcode::Store: {
+        const char* valReg = physRegOf(inst.args[0]);
+        if (!valReg) {
+          loadOperand(inst.args[0], "%rax", os);
+          valReg = "%rax";
+        }
+        const char* ptrReg = physRegOf(inst.args[1]);
+        if (!ptrReg) {
+          loadOperand(inst.args[1], "%rcx", os);
+          ptrReg = "%rcx";
+        }
+        os << "  movq " << valReg << ", (" << ptrReg << ")\n";
+        break;
+      }
+      case ir::Opcode::Gep: {
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* rhsPhys = physRegOf(inst.args[1]);
+        const char* target = (dstPhys && (!rhsPhys || std::string(dstPhys) != rhsPhys)) ? dstPhys : "%rax";
+        loadOperand(inst.args[0], target, os);
+        if (inst.args[1].isImm() && fitsImm32(inst.args[1].imm * inst.gepStride)) {
+          int64_t off = inst.args[1].imm * inst.gepStride;
+          if (off != 0) os << "  addq $" << off << ", " << target << "\n";
+        } else {
+          loadOperand(inst.args[1], "%rcx", os);
+          if (inst.gepStride != 1) {
+            os << "  imulq $" << inst.gepStride << ", %rcx, %rcx\n";
+          }
+          os << "  addq %rcx, " << target << "\n";
+        }
+        if (target != dstPhys) storeVReg(inst.result, target, os);
+        break;
+      }
       case ir::Opcode::Add:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  addq %rcx, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        emitBinOpX86("addq", inst, os);
         break;
       case ir::Opcode::Sub:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  subq %rcx, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        emitBinOpX86("subq", inst, os);
         break;
       case ir::Opcode::Mul:
+        emitBinOpX86("imulq", inst, os);
+        break;
+      case ir::Opcode::SDiv: {
         loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  imulq %rcx, %rax\n";
+        const char* rhsReg = physRegOf(inst.args[1]);
+        if (!rhsReg) {
+          loadOperand(inst.args[1], "%rcx", os);
+          rhsReg = "%rcx";
+        }
+        os << "  cqto\n";
+        os << "  idivq " << rhsReg << "\n";
         storeVReg(inst.result, "%rax", os);
         break;
-      case ir::Opcode::SDiv:
+      }
+      case ir::Opcode::SRem: {
         loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
+        const char* rhsReg = physRegOf(inst.args[1]);
+        if (!rhsReg) {
+          loadOperand(inst.args[1], "%rcx", os);
+          rhsReg = "%rcx";
+        }
         os << "  cqto\n";
-        os << "  idivq %rcx\n";
-        storeVReg(inst.result, "%rax", os);
-        break;
-      case ir::Opcode::SRem:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  cqto\n";
-        os << "  idivq %rcx\n";
+        os << "  idivq " << rhsReg << "\n";
         storeVReg(inst.result, "%rdx", os);
         break;
+      }
       case ir::Opcode::And:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  andq %rcx, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        emitBinOpX86("andq", inst, os);
         break;
       case ir::Opcode::Or:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  orq %rcx, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        emitBinOpX86("orq", inst, os);
         break;
       case ir::Opcode::Xor:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  xorq %rcx, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        emitBinOpX86("xorq", inst, os);
         break;
-      case ir::Opcode::Shl:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  salq %cl, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+      case ir::Opcode::Shl: {
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* target = dstPhys ? dstPhys : "%rax";
+        loadOperand(inst.args[0], target, os);
+        if (inst.args[1].isImm()) {
+          os << "  salq $" << (inst.args[1].imm & 63) << ", " << target << "\n";
+        } else {
+          loadOperand(inst.args[1], "%rcx", os);
+          os << "  salq %cl, " << target << "\n";
+        }
+        if (!dstPhys) storeVReg(inst.result, target, os);
         break;
-      case ir::Opcode::AShr:
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  sarq %cl, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+      }
+      case ir::Opcode::AShr: {
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* target = dstPhys ? dstPhys : "%rax";
+        loadOperand(inst.args[0], target, os);
+        if (inst.args[1].isImm()) {
+          os << "  sarq $" << (inst.args[1].imm & 63) << ", " << target << "\n";
+        } else {
+          loadOperand(inst.args[1], "%rcx", os);
+          os << "  sarq %cl, " << target << "\n";
+        }
+        if (!dstPhys) storeVReg(inst.result, target, os);
         break;
-      case ir::Opcode::Neg:
-        loadOperand(inst.args[0], "%rax", os);
-        os << "  negq %rax\n";
-        storeVReg(inst.result, "%rax", os);
+      }
+      case ir::Opcode::Neg: {
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* target = dstPhys ? dstPhys : "%rax";
+        loadOperand(inst.args[0], target, os);
+        os << "  negq " << target << "\n";
+        if (!dstPhys) storeVReg(inst.result, target, os);
         break;
-      case ir::Opcode::Not:
-        loadOperand(inst.args[0], "%rax", os);
-        os << "  notq %rax\n";
-        storeVReg(inst.result, "%rax", os);
+      }
+      case ir::Opcode::Not: {
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* target = dstPhys ? dstPhys : "%rax";
+        loadOperand(inst.args[0], target, os);
+        os << "  notq " << target << "\n";
+        if (!dstPhys) storeVReg(inst.result, target, os);
         break;
-      case ir::Opcode::LNot:
-        loadOperand(inst.args[0], "%rax", os);
-        os << "  testq %rax, %rax\n";
+      }
+      case ir::Opcode::LNot: {
+        const char* srcReg = physRegOf(inst.args[0]);
+        if (!srcReg) {
+          loadOperand(inst.args[0], "%rax", os);
+          srcReg = "%rax";
+        }
+        os << "  testq " << srcReg << ", " << srcReg << "\n";
         os << "  sete %al\n";
-        os << "  movzbq %al, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* dst = dstPhys ? dstPhys : "%rax";
+        os << "  movzbq %al, " << dst << "\n";
+        if (!dstPhys) storeVReg(inst.result, dst, os);
         break;
+      }
       case ir::Opcode::ICmp: {
-        loadOperand(inst.args[0], "%rax", os);
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  cmpq %rcx, %rax\n";
+        const char* lhsReg = physRegOf(inst.args[0]);
+        if (!lhsReg) {
+          loadOperand(inst.args[0], "%rax", os);
+          lhsReg = "%rax";
+        }
+        if (inst.args[1].isImm() && fitsImm32(inst.args[1].imm)) {
+          os << "  cmpq $" << inst.args[1].imm << ", " << lhsReg << "\n";
+        } else if (const char* rhsReg = physRegOf(inst.args[1])) {
+          os << "  cmpq " << rhsReg << ", " << lhsReg << "\n";
+        } else {
+          loadOperand(inst.args[1], "%rcx", os);
+          os << "  cmpq %rcx, " << lhsReg << "\n";
+        }
         const char* setcc = "sete";
         switch (inst.pred) {
           case ir::ICmpPred::LT: setcc = "setl"; break;
@@ -282,23 +375,36 @@ class X86CodeGen {
           case ir::ICmpPred::NE: setcc = "setne"; break;
         }
         os << "  " << setcc << " %al\n";
-        os << "  movzbq %al, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* dst = dstPhys ? dstPhys : "%rax";
+        os << "  movzbq %al, " << dst << "\n";
+        if (!dstPhys) storeVReg(inst.result, dst, os);
         break;
       }
-      case ir::Opcode::Copy:
-        loadOperand(inst.args[0], "%rax", os);
-        storeVReg(inst.result, "%rax", os);
+      case ir::Opcode::Copy: {
+        const char* dstPhys = physRegOfVReg(inst.result);
+        if (dstPhys) {
+          loadOperand(inst.args[0], dstPhys, os);
+        } else {
+          loadOperand(inst.args[0], "%rax", os);
+          storeVReg(inst.result, "%rax", os);
+        }
         break;
+      }
       case ir::Opcode::Br:
         os << "  jmp " << labelOf(fn, inst.targetTrue) << "\n";
         break;
-      case ir::Opcode::CondBr:
-        loadOperand(inst.args[0], "%rax", os);
-        os << "  testq %rax, %rax\n";
+      case ir::Opcode::CondBr: {
+        const char* condReg = physRegOf(inst.args[0]);
+        if (!condReg) {
+          loadOperand(inst.args[0], "%rax", os);
+          condReg = "%rax";
+        }
+        os << "  testq " << condReg << ", " << condReg << "\n";
         os << "  jne " << labelOf(fn, inst.targetTrue) << "\n";
         os << "  jmp " << labelOf(fn, inst.targetFalse) << "\n";
         break;
+      }
       case ir::Opcode::Ret:
         if (!inst.args.empty()) {
           loadOperand(inst.args[0], "%rax", os);

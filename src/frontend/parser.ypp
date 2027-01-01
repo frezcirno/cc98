@@ -100,6 +100,31 @@
 
 /* internal function prototype */
 %{
+    #include <string>
+    #include <unordered_set>
+
+    static std::unordered_set<std::string> g_typedef_names;
+
+    static void register_typedef_decl(DeclarationSpecifierList* specs,
+                                      std::vector<InitDeclarator*>* initDecls) {
+        if (!specs || !initDecls) return;
+        bool isTypedef = false;
+        for (auto* s : specs->specs) {
+            if (auto* scs = dyn_cast<StorageClassSpecifier>(s)) {
+                if (scs->storageClass == StorageClassSpecifier::TYPEDEF) {
+                    isTypedef = true;
+                    break;
+                }
+            }
+        }
+        if (!isTypedef) return;
+        for (auto* id : *initDecls) {
+            if (id && id->decl && id->decl->name()) {
+                g_typedef_names.insert(id->decl->name());
+            }
+        }
+    }
+
     static inline int yylex(YYSTYPE *yylval_param, YYLTYPE *yylloc_param, driver_t *driver) {
         return yylex_orig(yylval_param, yylloc_param, driver->scanner);
     }
@@ -370,7 +395,7 @@ declaration
     // int   i = 1;
     // int   i, j = 0;
     // int   i = 1, j = 0;
-    | declaration_specifiers init_declarator_list ';'   { $$ = new NormalDeclaration($1, $2); }
+    | declaration_specifiers init_declarator_list ';'   { register_typedef_decl($1, $2); $$ = new NormalDeclaration($1, $2); }
     | static_assert_declaration                         { $$ = $1; }
     ;
 
@@ -719,11 +744,13 @@ void yyerror(YYLTYPE *loc, void *driver, const char *msg) {
     fprintf(stderr, "%s:%d:%d: error: %s\n", ((driver_t *)driver)->file, loc->first_line, loc->first_column, msg);
 }
 
-int sym_type(const char *) {
+int sym_type(const char *name) {
+    if (name && g_typedef_names.count(name)) return TYPEDEF_NAME;
     return IDENTIFIER;
 }
 
 int parse(const char *file, TranslationUnit **root) {
+    g_typedef_names.clear();
     int rv;
     driver_t driver;
     memset(&driver, 0, sizeof(driver));

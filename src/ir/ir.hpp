@@ -172,8 +172,14 @@ struct GlobalVar {
   bool hasInit = false;
 };
 
+struct StringConst {
+  std::string label;
+  std::string raw;  // quoted C string literal, e.g. "\"hello\\n\""
+};
+
 struct Module {
   std::vector<GlobalVar> globals;
+  std::vector<StringConst> strings;
   std::vector<std::unique_ptr<Function>> functions;
 
   Function* createFunction(const std::string& name, IRType ret = IRType::I64,

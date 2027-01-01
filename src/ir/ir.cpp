@@ -156,12 +156,15 @@ std::string formatInst(const Inst& inst) {
 }
 
 void printModule(const Module& mod, std::ostream& os) {
+  for (const auto& s : mod.strings) {
+    os << "@" << s.label << " = const str " << s.raw << "\n";
+  }
   for (const auto& g : mod.globals) {
     os << "@" << g.name << " = global i64[" << g.slots << "]";
     if (g.hasInit) os << " = " << g.initVal;
     os << "\n";
   }
-  if (!mod.globals.empty()) os << "\n";
+  if (!mod.globals.empty() || !mod.strings.empty()) os << "\n";
 
   for (const auto& fn : mod.functions) {
     os << (fn->isDecl ? "declare " : "define ") << typeName(fn->retType) << " @" << fn->name << "(";

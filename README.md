@@ -81,24 +81,22 @@ make test
 
 | File / Directory | Description |
 | :--- | :--- |
-| `lexer.l`, `scanner.cpp` | Flex lexical specification (decimal/hex/octal integers, floats, strings, C11 keywords) and standalone scanner driver |
-| `parser.ypp`, `parser.cpp` | Bison C11-style grammar and standalone AST printer driver |
-| `ast.hpp`, `ast.cpp`, `ast_printer.hpp`, `c2.hpp` | AST node hierarchy, RTTI helpers (`isa`/`cast`/`dyn_cast`), and tree printer |
-| `type.hpp`, `type.cpp` | Type system, `Symbol`, `Value`, and lexical `ScopeManager` |
-| `translator.hpp`, `translator.cpp` | Visitor-based semantic analysis and code generation driver |
-| `backend.hpp`, `x86.hpp` | Abstract `AsmHelper` interface and x86-64 AT&T backend with ref-counted scratch registers |
-| `ir.hpp` | Early-stage IR opcode definitions (WIP, not yet wired into codegen) |
-| `mips.hpp`, `mips.cpp` | Legacy MIPS writer (unused in current build) |
-| `test/` | Sample `.cmm` test inputs and `run_tests.sh` end-to-end test suite |
+| `src/frontend/` | Flex lexer (`lexer.l`), Bison C11 grammar (`parser.ypp` with `typedef` tracking), AST (`ast.hpp`, `ast_printer.hpp`), type system (`type.hpp`), and `Sema` (`sema.hpp`: struct layouts, typedefs, const eval) |
+| `src/ir/` | SSA-ready IR (`ir.hpp`/`ir.cpp`), `AST -> IR` lowering (`irgen.hpp`), CFG `.dot` & JSON trace exporter (`json_export.hpp`), and `IRVerifier` |
+| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SimplifyCFG`, `ConstFoldDCE`, `GVN`, and `PhiElim` |
+| `src/backend/` | Liveness Analysis & Linear Scan RegAlloc (`regalloc.hpp`), x86-64 backend (`x86_64/codegen.hpp`), and RISC-V 64 backend (`rv64/codegen.hpp`) |
+| `tools/` | `scanner`, `parser`, and `translator` CLI drivers |
+| `playground/` | Zero-dependency interactive Compiler Playground (`server.py` + `index.html`) |
+| `docs/` | Architecture and IR specification (`docs/architecture.md`) |
+| `test/` | Sample `.cmm` inputs and `run_tests.sh` end-to-end test suite (34 checks) |
 
 ## Feature Status
 
-### Implemented & Verified End-to-End
-- **Literals & Arithmetic**: Decimal/hex/octal integer constants, `+`, `-`, `*`, `/`, `%`, unary `-`/`!`/`~`, bitwise `&`/`|`/`^`, shifts `<<`/`>>`, compound assignments (`+=`, `-=`, etc.), prefix/postfix `++`/`--`
+### Implemented & Verified End-to-End (C99 Core Subset)
+- **Literals & Arithmetic**: Decimal/hex/octal integer constants, string literals (`.rodata` `.asciz`, callable with libc `printf`), `+`, `-`, `*`, `/`, `%`, unary `-`/`!`/`~`, bitwise `&`/`|`/`^`, shifts `<<`/`>>`, compound assignments (`+=`, `-=`, etc.), prefix/postfix `++`/`--`
 - **Comparisons & Logic**: `<`, `>`, `<=`, `>=`, `==`, `!=`, short-circuit `&&` / `||`, ternary `?:`
-- **Control Flow**: `if`/`else`, `while`, `do-while`, `for` (with `break`/`continue`), `goto`/labels, `return`, nested block scopes
-- **Functions & Data**: System V AMD64 ABI calls (6 register arguments + stack arguments for 7+, 16-byte stack alignment, recursion), 1D/2D arrays & array parameter decay, global variables, pointers (`&x`, `*p`, `*p = val`)
+- **Control Flow**: `if`/`else`, `switch`/`case`/`default` (with fallthrough & `break`), `while`, `do-while`, `for` (with `break`/`continue`), `goto`/labels, `return`, nested block scopes
+- **Types, Functions & Data**: `struct` layout & `.`/`->` member access, `typedef`, System V AMD64 & RV64 LP64 ABI calls (register + stack arguments, recursion, external libc calls), 1D/2D arrays & array parameter decay, global variables, pointers (`&x`, `*p`, `*p = val`)
 - **SSA Middle-End (`src/opt/`)**: Cooper-Harvey-Kennedy Dominator Tree + Dominance Frontier, `mem2reg` SSA construction (with address-taken escape detection), `SimplifyCFG`, `ConstFoldDCE` (constant folding, algebraic identities, trivial phi & copy propagation, DCE), Dominator-scoped `GVN` (with commutativity normalization), `PhiElim` (critical edge splitting + cycle-safe parallel copy lowering), `PassManager` (`-O0/-O1/-O2`, `--print-after-all`, `--pass-stats`)
-
-- **Register Allocation & Multi-Target (`src/backend/`)**: Iterative Liveness Analysis, Linear Scan Register Allocation with stack spilling (`--dump-regalloc`), **x86-64** (System V AMD64 ABI, `%rbx/%r12-%r15`) and **RISC-V 64** (`--target=rv64`, LP64 ABI, `s1-s11`)
+- **Register Allocation & Multi-Target (`src/backend/`)**: Iterative Liveness Analysis, Linear Scan Register Allocation with stack spilling (`--dump-regalloc`), direct physical-register instruction emission for **x86-64** (`%rbx/%r12-%r15`) and **RISC-V 64** (`--target=rv64`, `s1-s11`)
 - **Observability & Interactive Playground (`playground/`)**: `--emit-json` full-pipeline trace exporter + zero-dependency web Playground (`make playground`) featuring Pass-by-Pass SSA IR diff, interactive SVG CFG graph, Live Intervals Gantt chart, target assembly viewer, and native x86-64 execution

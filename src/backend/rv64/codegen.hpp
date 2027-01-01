@@ -28,6 +28,14 @@ class RV64CodeGen {
 
   void emitModule(const ir::Module& mod, std::ostream& os) {
     allRegAlloc_.clear();
+    if (!mod.strings.empty()) {
+      os << ".section .rodata\n";
+      for (const auto& s : mod.strings) {
+        os << s.label << ":\n";
+        os << "  .asciz " << s.raw << "\n";
+      }
+      os << "\n";
+    }
     if (!mod.globals.empty()) {
       os << ".section .data\n";
       os << ".align 3\n";
@@ -219,146 +227,155 @@ class RV64CodeGen {
     }
   }
 
+  const char* resolveSrc(const ir::Operand& op, const char* scratch, std::ostream& os) {
+    if (op.isVReg() && !allocaOffset_.count(op.vreg)) {
+      auto it = ra_.regOf.find(op.vreg);
+      if (it != ra_.regOf.end()) return kAllocRegs[it->second];
+    }
+    loadOperand(op, scratch, os);
+    return scratch;
+  }
+
+  const char* resolveDst(int vreg) const {
+    if (vreg < 0) return "t0";
+    auto it = ra_.regOf.find(vreg);
+    return it != ra_.regOf.end() ? kAllocRegs[it->second] : "t0";
+  }
+
+  void finishDst(int vreg, const char* dst, std::ostream& os) {
+    if (vreg >= 0 && !ra_.regOf.count(vreg)) {
+      storeVReg(vreg, dst, os);
+    }
+  }
+
+  void emitBinOpRV(const char* mnem, const ir::Inst& inst, std::ostream& os) {
+    const char* r0 = resolveSrc(inst.args[0], "t0", os);
+    const char* r1 = resolveSrc(inst.args[1], "t1", os);
+    const char* rd = resolveDst(inst.result);
+    os << "  " << mnem << " " << rd << ", " << r0 << ", " << r1 << "\n";
+    finishDst(inst.result, rd, os);
+  }
+
   void emitInst(const ir::Function& fn, const ir::Inst& inst, std::ostream& os) {
     switch (inst.op) {
       case ir::Opcode::Alloca:
         break;
-      case ir::Opcode::Load:
-        loadOperand(inst.args[0], "t0", os);
-        os << "  ld t0, 0(t0)\n";
-        storeVReg(inst.result, "t0", os);
+      case ir::Opcode::Load: {
+        const char* p = resolveSrc(inst.args[0], "t0", os);
+        const char* rd = resolveDst(inst.result);
+        os << "  ld " << rd << ", 0(" << p << ")\n";
+        finishDst(inst.result, rd, os);
         break;
-      case ir::Opcode::Store:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  sd t0, 0(t1)\n";
+      }
+      case ir::Opcode::Store: {
+        const char* v = resolveSrc(inst.args[0], "t0", os);
+        const char* p = resolveSrc(inst.args[1], "t1", os);
+        os << "  sd " << v << ", 0(" << p << ")\n";
         break;
-      case ir::Opcode::Gep:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        if (inst.gepStride != 1) {
-          os << "  li t2, " << inst.gepStride << "\n";
-          os << "  mul t1, t1, t2\n";
+      }
+      case ir::Opcode::Gep: {
+        const char* base = resolveSrc(inst.args[0], "t0", os);
+        const char* rd = resolveDst(inst.result);
+        if (inst.args[1].isImm()) {
+          int64_t off = inst.args[1].imm * inst.gepStride;
+          if (off == 0) {
+            if (std::string(rd) != base) os << "  mv " << rd << ", " << base << "\n";
+          } else if (off >= -2048 && off <= 2047) {
+            os << "  addi " << rd << ", " << base << ", " << off << "\n";
+          } else {
+            os << "  li t2, " << off << "\n";
+            os << "  add " << rd << ", " << base << ", t2\n";
+          }
+        } else {
+          const char* idx = resolveSrc(inst.args[1], "t1", os);
+          if (inst.gepStride != 1) {
+            os << "  li t2, " << inst.gepStride << "\n";
+            os << "  mul t1, " << idx << ", t2\n";
+            os << "  add " << rd << ", " << base << ", t1\n";
+          } else {
+            os << "  add " << rd << ", " << base << ", " << idx << "\n";
+          }
         }
-        os << "  add t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
+        finishDst(inst.result, rd, os);
         break;
-      case ir::Opcode::Add:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  add t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
+      }
+      case ir::Opcode::Add: emitBinOpRV("add", inst, os); break;
+      case ir::Opcode::Sub: emitBinOpRV("sub", inst, os); break;
+      case ir::Opcode::Mul: emitBinOpRV("mul", inst, os); break;
+      case ir::Opcode::SDiv: emitBinOpRV("div", inst, os); break;
+      case ir::Opcode::SRem: emitBinOpRV("rem", inst, os); break;
+      case ir::Opcode::And: emitBinOpRV("and", inst, os); break;
+      case ir::Opcode::Or: emitBinOpRV("or", inst, os); break;
+      case ir::Opcode::Xor: emitBinOpRV("xor", inst, os); break;
+      case ir::Opcode::Shl: emitBinOpRV("sll", inst, os); break;
+      case ir::Opcode::AShr: emitBinOpRV("sra", inst, os); break;
+      case ir::Opcode::Neg: {
+        const char* r0 = resolveSrc(inst.args[0], "t0", os);
+        const char* rd = resolveDst(inst.result);
+        os << "  neg " << rd << ", " << r0 << "\n";
+        finishDst(inst.result, rd, os);
         break;
-      case ir::Opcode::Sub:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  sub t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
+      }
+      case ir::Opcode::Not: {
+        const char* r0 = resolveSrc(inst.args[0], "t0", os);
+        const char* rd = resolveDst(inst.result);
+        os << "  not " << rd << ", " << r0 << "\n";
+        finishDst(inst.result, rd, os);
         break;
-      case ir::Opcode::Mul:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  mul t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
+      }
+      case ir::Opcode::LNot: {
+        const char* r0 = resolveSrc(inst.args[0], "t0", os);
+        const char* rd = resolveDst(inst.result);
+        os << "  seqz " << rd << ", " << r0 << "\n";
+        finishDst(inst.result, rd, os);
         break;
-      case ir::Opcode::SDiv:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  div t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::SRem:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  rem t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::And:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  and t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::Or:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  or t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::Xor:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  xor t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::Shl:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  sll t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::AShr:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
-        os << "  sra t0, t0, t1\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::Neg:
-        loadOperand(inst.args[0], "t0", os);
-        os << "  neg t0, t0\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::Not:
-        loadOperand(inst.args[0], "t0", os);
-        os << "  not t0, t0\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::LNot:
-        loadOperand(inst.args[0], "t0", os);
-        os << "  seqz t0, t0\n";
-        storeVReg(inst.result, "t0", os);
-        break;
-      case ir::Opcode::ICmp:
-        loadOperand(inst.args[0], "t0", os);
-        loadOperand(inst.args[1], "t1", os);
+      }
+      case ir::Opcode::ICmp: {
+        const char* r0 = resolveSrc(inst.args[0], "t0", os);
+        const char* r1 = resolveSrc(inst.args[1], "t1", os);
+        const char* rd = resolveDst(inst.result);
         switch (inst.pred) {
           case ir::ICmpPred::LT:
-            os << "  slt t0, t0, t1\n";
+            os << "  slt " << rd << ", " << r0 << ", " << r1 << "\n";
             break;
           case ir::ICmpPred::GT:
-            os << "  slt t0, t1, t0\n";
+            os << "  slt " << rd << ", " << r1 << ", " << r0 << "\n";
             break;
           case ir::ICmpPred::LE:
-            os << "  slt t0, t1, t0\n";
-            os << "  xori t0, t0, 1\n";
+            os << "  slt " << rd << ", " << r1 << ", " << r0 << "\n";
+            os << "  xori " << rd << ", " << rd << ", 1\n";
             break;
           case ir::ICmpPred::GE:
-            os << "  slt t0, t0, t1\n";
-            os << "  xori t0, t0, 1\n";
+            os << "  slt " << rd << ", " << r0 << ", " << r1 << "\n";
+            os << "  xori " << rd << ", " << rd << ", 1\n";
             break;
           case ir::ICmpPred::EQ:
-            os << "  sub t0, t0, t1\n";
-            os << "  seqz t0, t0\n";
+            os << "  sub " << rd << ", " << r0 << ", " << r1 << "\n";
+            os << "  seqz " << rd << ", " << rd << "\n";
             break;
           case ir::ICmpPred::NE:
-            os << "  sub t0, t0, t1\n";
-            os << "  snez t0, t0\n";
+            os << "  sub " << rd << ", " << r0 << ", " << r1 << "\n";
+            os << "  snez " << rd << ", " << rd << "\n";
             break;
         }
-        storeVReg(inst.result, "t0", os);
+        finishDst(inst.result, rd, os);
         break;
-      case ir::Opcode::Copy:
-        loadOperand(inst.args[0], "t0", os);
-        storeVReg(inst.result, "t0", os);
+      }
+      case ir::Opcode::Copy: {
+        const char* rd = resolveDst(inst.result);
+        loadOperand(inst.args[0], rd, os);
+        finishDst(inst.result, rd, os);
         break;
+      }
       case ir::Opcode::Br:
         os << "  j " << labelOf(fn, inst.targetTrue) << "\n";
         break;
-      case ir::Opcode::CondBr:
-        loadOperand(inst.args[0], "t0", os);
-        os << "  bnez t0, " << labelOf(fn, inst.targetTrue) << "\n";
+      case ir::Opcode::CondBr: {
+        const char* c = resolveSrc(inst.args[0], "t0", os);
+        os << "  bnez " << c << ", " << labelOf(fn, inst.targetTrue) << "\n";
         os << "  j " << labelOf(fn, inst.targetFalse) << "\n";
         break;
+      }
       case ir::Opcode::Ret:
         if (!inst.args.empty()) {
           loadOperand(inst.args[0], "a0", os);
