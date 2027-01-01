@@ -26,6 +26,7 @@ class IfConvertPass : public Pass {
       case ir::Opcode::Xor:
       case ir::Opcode::Shl:
       case ir::Opcode::AShr:
+      case ir::Opcode::LShr:
       case ir::Opcode::Neg:
       case ir::Opcode::Not:
       case ir::Opcode::LNot:

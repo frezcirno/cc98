@@ -136,7 +136,12 @@ class IRGen {
         gv.name = pd.name;
         gv.slots = sema_.typeSlots(pd.type);
         if (initDecl->initializer) {
-          if (auto* ei = dyn_cast<ExpressionInitializer>(initDecl->initializer)) {
+          bool isCharArr = pd.type->is_array() && pd.type->getBaseTy() &&
+                           pd.type->getBaseTy()->getKind() == Type::TY_CHAR;
+          if (isCharArr && extractStringInit(initDecl->initializer)) {
+            gv.initStr = normalizeStringLiteral(extractStringInit(initDecl->initializer)->val);
+            gv.hasInit = true;
+          } else if (auto* ei = dyn_cast<ExpressionInitializer>(initDecl->initializer)) {
             if (auto* sl = dyn_cast<StringLiteral>(ei->expr)) {
               std::string label = ".Lstr." + std::to_string(strCounter_++);
               mod_->strings.push_back({label, normalizeStringLiteral(sl->val)});
@@ -173,6 +178,7 @@ class IRGen {
           if (gv.hasInit) {
             existing->initVal = gv.initVal;
             existing->initSym = gv.initSym;
+            existing->initStr = gv.initStr;
             existing->initList = gv.initList;
             existing->hasInit = true;
           }
@@ -510,6 +516,95 @@ class IRGen {
     }
   }
 
+  static std::vector<uint8_t> unescapeCString(const std::string& raw) {
+    std::string norm = normalizeStringLiteral(raw);
+    std::vector<uint8_t> bytes;
+    for (size_t i = 1; i + 1 < norm.size(); ++i) {
+      if (norm[i] == '\\' && i + 2 < norm.size()) {
+        char esc = norm[++i];
+        switch (esc) {
+          case 'n': bytes.push_back('\n'); break;
+          case 't': bytes.push_back('\t'); break;
+          case 'r': bytes.push_back('\r'); break;
+          case '0': bytes.push_back('\0'); break;
+          case '\\': bytes.push_back('\\'); break;
+          case '"': bytes.push_back('"'); break;
+          default: bytes.push_back(static_cast<uint8_t>(esc)); break;
+        }
+      } else {
+        bytes.push_back(static_cast<uint8_t>(norm[i]));
+      }
+    }
+    bytes.push_back(0);
+    return bytes;
+  }
+
+  Operand maskForType(Operand val, Type* ty) {
+    if (sema_.isUint32Type(ty)) {
+      return builder_.emitBinary(Opcode::And, val, Operand::makeImm(0xffffffffLL));
+    }
+    if (sema_.isUint8Type(ty)) {
+      return builder_.emitBinary(Opcode::And, val, Operand::makeImm(0xff));
+    }
+    return val;
+  }
+
+  static StringLiteral* extractStringInit(Initializer* init) {
+    if (!init) return nullptr;
+    if (auto* ei = dyn_cast<ExpressionInitializer>(init)) {
+      return dyn_cast<StringLiteral>(ei->expr);
+    }
+    if (auto* ni = dyn_cast<NestedInitializer>(init)) {
+      if (ni->initializers && ni->initializers->size() == 1) {
+        return extractStringInit((*ni->initializers)[0]);
+      }
+    }
+    return nullptr;
+  }
+
+  void emitLocalInit(Operand addr, Type* ty, Initializer* init) {
+    if (!init) return;
+    bool isCharArr =
+        ty && ty->is_array() && ty->getBaseTy() && ty->getBaseTy()->getKind() == Type::TY_CHAR;
+    if (isCharArr) {
+      if (auto* sl = extractStringInit(init)) {
+        auto bytes = unescapeCString(sl->val);
+        for (size_t i = 0; i < bytes.size(); ++i) {
+          Operand dst = (i == 0) ? addr : builder_.emitGep(addr, Operand::makeImm(static_cast<int64_t>(i)), 1);
+          builder_.emitStore(Operand::makeImm(bytes[i]), dst, 1);
+        }
+        return;
+      }
+    }
+    if (auto* ei = dyn_cast<ExpressionInitializer>(init)) {
+      Operand val = maskForType(genExpr(ei->expr), ty);
+      builder_.emitStore(val, addr, sema_.memWidthBytes(ty));
+      return;
+    }
+    if (auto* ni = dyn_cast<NestedInitializer>(init)) {
+      if (!ni->initializers) return;
+      int stride = (ty && ty->is_array()) ? sema_.elementStrideBytes(ty) : 8;
+      const frontend::StructLayout* sl = sema_.findStruct(ty);
+      int idx = 0;
+      for (auto* elem : *ni->initializers) {
+        Type* elemTy = &ty_int;
+        Operand dst;
+        if (ty && ty->is_array()) {
+          elemTy = ty->getBaseTy() ? ty->getBaseTy() : &ty_int;
+          dst = (idx == 0) ? addr : builder_.emitGep(addr, Operand::makeImm(idx), stride);
+        } else if (sl && idx < static_cast<int>(sl->fields.size())) {
+          elemTy = sl->fields[idx].type;
+          int off = sl->fields[idx].offsetBytes;
+          dst = (off == 0) ? addr : builder_.emitGep(addr, Operand::makeImm(off), 1);
+        } else {
+          dst = (idx == 0) ? addr : builder_.emitGep(addr, Operand::makeImm(idx), 8);
+        }
+        emitLocalInit(dst, elemTy, elem);
+        ++idx;
+      }
+    }
+  }
+
   void genLocalDecl(NormalDeclaration* n) {
     bool isTypedef = sema_.hasTypedefSpec(n->declSpecs);
     Type* base = sema_.parseFullSpecs(n->declSpecs);
@@ -522,6 +617,14 @@ class IRGen {
       }
       if (pd.type->is_function()) continue;
       int slots = sema_.typeSlots(pd.type);
+      bool isCharArr = pd.type->is_array() && pd.type->getBaseTy() &&
+                       pd.type->getBaseTy()->getKind() == Type::TY_CHAR;
+      if (isCharArr) {
+        if (auto* sl = extractStringInit(initDecl->initializer)) {
+          int byteSlots = static_cast<int>((unescapeCString(sl->val).size() + 7) / 8);
+          if (byteSlots > slots) slots = byteSlots;
+        }
+      }
       auto* ni = initDecl->initializer ? dyn_cast<NestedInitializer>(initDecl->initializer) : nullptr;
       if (ni && ni->initializers && static_cast<int>(ni->initializers->size()) > slots) {
         slots = static_cast<int>(ni->initializers->size());
@@ -529,24 +632,7 @@ class IRGen {
       Operand addr = builder_.emitAlloca(slots);
       bindVar(pd.name, {addr, pd.type, false});
       if (initDecl->initializer) {
-        if (auto* ei = dyn_cast<ExpressionInitializer>(initDecl->initializer)) {
-          Operand val = genExpr(ei->expr);
-          builder_.emitStore(val, addr, sema_.memWidthBytes(pd.type));
-        } else if (ni && ni->initializers) {
-          int stride = pd.type->is_array() ? sema_.elementStrideBytes(pd.type) : 8;
-          int elemW = (pd.type->is_array() && pd.type->getBaseTy())
-                          ? sema_.memWidthBytes(pd.type->getBaseTy())
-                          : 8;
-          int idx = 0;
-          for (auto* elem : *ni->initializers) {
-            if (auto* ei = dyn_cast<ExpressionInitializer>(elem)) {
-              Operand val = genExpr(ei->expr);
-              Operand dst = (idx == 0) ? addr : builder_.emitGep(addr, Operand::makeImm(idx), stride);
-              builder_.emitStore(val, dst, elemW);
-            }
-            ++idx;
-          }
-        }
+        emitLocalInit(addr, pd.type, initDecl->initializer);
       }
     }
   }
@@ -653,7 +739,9 @@ class IRGen {
           return inner->getBaseTy();
         }
       }
-      if (u->op == UnaryExpressionOnExpr::U_INC_OP || u->op == UnaryExpressionOnExpr::U_DEC_OP) {
+      if (u->op == UnaryExpressionOnExpr::U_INC_OP || u->op == UnaryExpressionOnExpr::U_DEC_OP ||
+          u->op == UnaryExpressionOnExpr::U_REV_OP || u->op == UnaryExpressionOnExpr::U_POS_OP ||
+          u->op == UnaryExpressionOnExpr::U_NEG_OP) {
         return inferExprType(u->expr);
       }
     }
@@ -679,20 +767,32 @@ class IRGen {
       if (fl && fl->type) return fl->type;
     }
     if (auto* bin = dyn_cast<ArithmeticExpression>(e)) {
+      Type* lt = inferExprType(bin->lhs);
+      Type* rt = inferExprType(bin->rhs);
       if (bin->op == ArithmeticExpression::A_ADD_OP) {
-        Type* lt = inferExprType(bin->lhs);
-        Type* rt = inferExprType(bin->rhs);
         if (lt && (lt->is_pointer() || lt->is_array())) return lt;
         if (rt && (rt->is_pointer() || rt->is_array())) return rt;
       } else if (bin->op == ArithmeticExpression::A_SUB_OP) {
-        Type* lt = inferExprType(bin->lhs);
-        Type* rt = inferExprType(bin->rhs);
         bool lp = lt && (lt->is_pointer() || lt->is_array());
         bool rp = rt && (rt->is_pointer() || rt->is_array());
         if (lp && !rp) return lt;
       }
+      if (bin->op == ArithmeticExpression::A_LEFT_OP || bin->op == ArithmeticExpression::A_RIGHT_OP ||
+          bin->op == ArithmeticExpression::B_AND_OP || bin->op == ArithmeticExpression::B_OR_OP ||
+          bin->op == ArithmeticExpression::B_XOR_OP || bin->op == ArithmeticExpression::A_ADD_OP ||
+          bin->op == ArithmeticExpression::A_SUB_OP || bin->op == ArithmeticExpression::A_MUL_OP) {
+        if (sema_.isUnsignedType(lt)) return lt;
+        if (sema_.isUnsignedType(rt)) return rt;
+      }
     }
-    if (auto* ce = dyn_cast<CastExpression>(e)) return inferExprType(ce->expr);
+    if (auto* ce = dyn_cast<CastExpression>(e)) {
+      if (ce->typeName && ce->typeName->declSpecs) {
+        Type* ty = sema_.parseSpecs(ce->typeName->declSpecs);
+        if (ce->typeName->adecl && ce->typeName->adecl->pointer) ty = ty->pointer_to();
+        return ty;
+      }
+      return inferExprType(ce->expr);
+    }
     if (auto* assign = dyn_cast<AssignmentExpression>(e)) return inferExprType(assign->lhs);
     return &ty_int;
   }
@@ -720,25 +820,31 @@ class IRGen {
       if (vb->type->is_array() && !vb->isArrayParam) {
         return vb->addr;
       }
-      return builder_.emitLoad(vb->addr, sema_.memWidthBytes(vb->type));
+      return builder_.emitLoad(vb->addr, sema_.memWidthBytes(vb->type), sema_.isUnsignedType(vb->type));
     }
     if (auto* dot = dyn_cast<PostfixExpressionDotOp>(e)) {
       LValInfo lv = genLValue(dot);
       if (lv.type && (lv.type->is_array() || lv.type->getKind() == Type::TY_STRUCT)) return lv.addr;
-      return builder_.emitLoad(lv.addr);
+      return builder_.emitLoad(lv.addr, sema_.memWidthBytes(lv.type), sema_.isUnsignedType(lv.type));
     }
     if (auto* ptrOp = dyn_cast<PostfixExpressionPtrOp>(e)) {
       LValInfo lv = genLValue(ptrOp);
       if (lv.type && (lv.type->is_array() || lv.type->getKind() == Type::TY_STRUCT)) return lv.addr;
-      return builder_.emitLoad(lv.addr);
+      return builder_.emitLoad(lv.addr, sema_.memWidthBytes(lv.type), sema_.isUnsignedType(lv.type));
     }
     if (auto* idx = dyn_cast<PostfixExpressionIndexOp>(e)) {
       LValInfo lv = genLValue(idx);
       if (lv.type && (lv.type->is_array() || lv.type->getKind() == Type::TY_STRUCT)) return lv.addr;
-      return builder_.emitLoad(lv.addr, sema_.memWidthBytes(lv.type));
+      return builder_.emitLoad(lv.addr, sema_.memWidthBytes(lv.type), sema_.isUnsignedType(lv.type));
     }
     if (auto* ce = dyn_cast<CastExpression>(e)) {
-      return genExpr(ce->expr);
+      Operand v = genExpr(ce->expr);
+      if (ce->typeName && ce->typeName->declSpecs) {
+        Type* ty = sema_.parseSpecs(ce->typeName->declSpecs);
+        if (ce->typeName->adecl && ce->typeName->adecl->pointer) ty = ty->pointer_to();
+        return maskForType(v, ty);
+      }
+      return v;
     }
     if (auto* comma = dyn_cast<CommaExpression>(e)) {
       Operand res = Operand::makeImm(0);
@@ -833,7 +939,8 @@ class IRGen {
           Type* elemTy = (ptrTy && (ptrTy->is_pointer() || ptrTy->is_array()) && ptrTy->getBaseTy())
                              ? ptrTy->getBaseTy()
                              : &ty_int;
-          return builder_.emitLoad(genExpr(u->expr), sema_.memWidthBytes(elemTy));
+          return builder_.emitLoad(genExpr(u->expr), sema_.memWidthBytes(elemTy),
+                                   sema_.isUnsignedType(elemTy));
         }
         case UnaryExpressionOnExpr::U_POS_OP:
           return genExpr(u->expr);
@@ -860,12 +967,14 @@ class IRGen {
     if (auto* assign = dyn_cast<AssignmentExpression>(e)) {
       LValInfo lv = genLValue(assign->lhs);
       int w = sema_.memWidthBytes(lv.type);
+      bool isUns = sema_.isUnsignedType(lv.type);
       Operand rhs = genExpr(assign->rhs);
       if (assign->op == AssignmentExpression::ASSIGN) {
+        rhs = maskForType(rhs, lv.type);
         builder_.emitStore(rhs, lv.addr, w);
         return rhs;
       }
-      Operand cur = builder_.emitLoad(lv.addr, w);
+      Operand cur = builder_.emitLoad(lv.addr, w, isUns);
       Opcode op = Opcode::Add;
       switch (assign->op) {
         case AssignmentExpression::ADD_ASSIGN: op = Opcode::Add; break;
@@ -874,7 +983,7 @@ class IRGen {
         case AssignmentExpression::DIV_ASSIGN: op = Opcode::SDiv; break;
         case AssignmentExpression::MOD_ASSIGN: op = Opcode::SRem; break;
         case AssignmentExpression::LEFT_ASSIGN: op = Opcode::Shl; break;
-        case AssignmentExpression::RIGHT_ASSIGN: op = Opcode::AShr; break;
+        case AssignmentExpression::RIGHT_ASSIGN: op = isUns ? Opcode::LShr : Opcode::AShr; break;
         case AssignmentExpression::AND_ASSIGN: op = Opcode::And; break;
         case AssignmentExpression::XOR_ASSIGN: op = Opcode::Xor; break;
         case AssignmentExpression::OR_ASSIGN: op = Opcode::Or; break;
@@ -886,7 +995,7 @@ class IRGen {
         int step = sema_.elementStrideBytes(lv.type);
         if (step != 1) rhs = builder_.emitBinary(Opcode::Mul, rhs, Operand::makeImm(step));
       }
-      Operand res = builder_.emitBinary(op, cur, rhs);
+      Operand res = maskForType(builder_.emitBinary(op, cur, rhs), lv.type);
       builder_.emitStore(res, lv.addr, w);
       return res;
     }
@@ -973,7 +1082,16 @@ class IRGen {
         case ArithmeticExpression::A_DIV_OP: return builder_.emitBinary(Opcode::SDiv, lhs, rhs);
         case ArithmeticExpression::A_MOD_OP: return builder_.emitBinary(Opcode::SRem, lhs, rhs);
         case ArithmeticExpression::A_LEFT_OP: return builder_.emitBinary(Opcode::Shl, lhs, rhs);
-        case ArithmeticExpression::A_RIGHT_OP: return builder_.emitBinary(Opcode::AShr, lhs, rhs);
+        case ArithmeticExpression::A_RIGHT_OP: {
+          Type* lt = inferExprType(bin->lhs);
+          if (sema_.isUnsignedType(lt)) {
+            if (sema_.isUint32Type(lt)) {
+              lhs = builder_.emitBinary(Opcode::And, lhs, Operand::makeImm(0xffffffffLL));
+            }
+            return builder_.emitBinary(Opcode::LShr, lhs, rhs);
+          }
+          return builder_.emitBinary(Opcode::AShr, lhs, rhs);
+        }
         case ArithmeticExpression::B_AND_OP: return builder_.emitBinary(Opcode::And, lhs, rhs);
         case ArithmeticExpression::B_XOR_OP: return builder_.emitBinary(Opcode::Xor, lhs, rhs);
         case ArithmeticExpression::B_OR_OP: return builder_.emitBinary(Opcode::Or, lhs, rhs);

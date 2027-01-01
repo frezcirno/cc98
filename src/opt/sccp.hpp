@@ -220,6 +220,9 @@ class SCCPPass : public Pass {
           case ir::Opcode::Xor: r = x ^ y; break;
           case ir::Opcode::Shl: r = x << (y & 63); break;
           case ir::Opcode::AShr: r = x >> (y & 63); break;
+          case ir::Opcode::LShr:
+            r = static_cast<int64_t>(static_cast<uint64_t>(x) >> (y & 63));
+            break;
           case ir::Opcode::ICmp: {
             bool cmp = false;
             switch (inst->pred) {

@@ -62,7 +62,9 @@ class X86CodeGen {
       for (const auto& g : mod.globals) {
         os << ".globl " << g.name << "\n";
         os << g.name << ":\n";
-        if (!g.initList.empty()) {
+        if (!g.initStr.empty()) {
+          os << "  .asciz " << g.initStr << "\n";
+        } else if (!g.initList.empty()) {
           for (int64_t v : g.initList) {
             os << "  .quad " << v << "\n";
           }
@@ -377,7 +379,7 @@ class X86CodeGen {
     const char* dstPhys = physRegOfVReg(ld.result);
     const char* dst = dstPhys ? dstPhys : "%rax";
     if (ld.memWidth == 1)
-      os << "  movsbq " << addr << ", " << dst << "\n";
+      os << (ld.memUnsigned ? "  movzbq " : "  movsbq ") << addr << ", " << dst << "\n";
     else if (ld.memWidth == 4)
       os << "  movslq " << addr << ", " << dst << "\n";
     else
@@ -563,7 +565,7 @@ class X86CodeGen {
         const char* dstPhys = physRegOfVReg(inst.result);
         const char* dst = dstPhys ? dstPhys : "%rax";
         if (inst.memWidth == 1) {
-          os << "  movsbq (" << ptrReg << "), " << dst << "\n";
+          os << (inst.memUnsigned ? "  movzbq (" : "  movsbq (") << ptrReg << "), " << dst << "\n";
         } else if (inst.memWidth == 4) {
           os << "  movslq (" << ptrReg << "), " << dst << "\n";
         } else {
@@ -713,16 +715,18 @@ class X86CodeGen {
         if (!dstPhys) storeVReg(inst.result, target, os);
         break;
       }
-      case ir::Opcode::AShr: {
+      case ir::Opcode::AShr:
+      case ir::Opcode::LShr: {
+        const char* shiftOp = (inst.op == ir::Opcode::LShr) ? "shrq" : "sarq";
         const char* dstPhys = physRegOfVReg(inst.result);
         const char* target = dstPhys ? dstPhys : "%rax";
         if (inst.args[1].isImm()) {
           loadOperand(inst.args[0], target, os);
-          os << "  sarq $" << (inst.args[1].imm & 63) << ", " << target << "\n";
+          os << "  " << shiftOp << " $" << (inst.args[1].imm & 63) << ", " << target << "\n";
         } else {
           loadOperand(inst.args[1], "%rcx", os);
           loadOperand(inst.args[0], target, os);
-          os << "  sarq %cl, " << target << "\n";
+          os << "  " << shiftOp << " %cl, " << target << "\n";
         }
         if (!dstPhys) storeVReg(inst.result, target, os);
         break;

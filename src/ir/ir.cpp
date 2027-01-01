@@ -51,6 +51,7 @@ const char* opcodeName(Opcode op) {
     case Opcode::Xor: return "xor";
     case Opcode::Shl: return "shl";
     case Opcode::AShr: return "ashr";
+    case Opcode::LShr: return "lshr";
     case Opcode::Neg: return "neg";
     case Opcode::Not: return "not";
     case Opcode::LNot: return "lnot";

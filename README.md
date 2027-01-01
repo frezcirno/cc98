@@ -80,8 +80,12 @@ make test
 make fuzz
 make fuzz N=100
 
-# Run external industrial regression gate (502 passing tests from GCC torture, LLVM C, c-testsuite)
+# Run external industrial regression gate (525 passing tests from GCC torture, LLVM C, c-testsuite)
 make test-external
+
+# Compile & differentially test 5 unmodified real-world open-source C99 projects
+# (zserge/jsmn JSON parser, tidwall/match.c, B-Con/base64, B-Con/arcfour RC4, B-Con/sha256)
+make test-realworld
 ```
 
 - `test/run_suite.py` runs `test/suite/` (`01_arith` .. `06_opt_stress`) in parallel against `gcc -O0` as the ground-truth oracle (verifying both exit code and `stdout` across `-O0/-O1/-O2/-O3`, plus RV64 QEMU when `riscv64-linux-gnu-gcc` & `qemu-riscv64` are installed), checks clean failure diagnostics on `test/negative/`, and validates `--emit-ir`, `--emit-cfg` (`dot -Tsvg`), `--emit-json`, and `--preprocess`.

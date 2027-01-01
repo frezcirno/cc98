@@ -32,6 +32,7 @@ enum class Opcode {
   Xor,
   Shl,
   AShr,
+  LShr,
   // Unary
   Neg,
   Not,
@@ -111,6 +112,7 @@ struct Inst {
   int allocSlots = 1;      // for Alloca (number of 8-byte slots)
   int gepStride = 8;       // for Gep (bytes per index step)
   int memWidth = 8;        // for Load / Store (1 = i8, 4 = i32, 8 = i64)
+  bool memUnsigned = false;  // for Load: zero-extend (movzbq/lbu) instead of sign-extend
 
   BasicBlock* targetTrue = nullptr;   // for Br / CondBr
   BasicBlock* targetFalse = nullptr;  // for CondBr
@@ -177,6 +179,7 @@ struct GlobalVar {
   int64_t initVal = 0;
   bool hasInit = false;
   std::string initSym;
+  std::string initStr;
   std::vector<int64_t> initList;
 };
 
@@ -229,13 +232,14 @@ class IRBuilder {
     return Operand::makeVReg(id);
   }
 
-  Operand emitLoad(Operand ptr, int width = 8) {
+  Operand emitLoad(Operand ptr, int width = 8, bool isUnsigned = false) {
     auto inst = std::make_unique<Inst>();
     inst->op = Opcode::Load;
     inst->type = IRType::I64;
     inst->result = fn_->allocVReg();
     inst->args = {std::move(ptr)};
     inst->memWidth = width;
+    inst->memUnsigned = isUnsigned;
     int id = inst->result;
     bb_->insts.push_back(std::move(inst));
     return Operand::makeVReg(id);

@@ -45,7 +45,9 @@ class RV64CodeGen {
       for (const auto& g : mod.globals) {
         os << ".globl " << g.name << "\n";
         os << g.name << ":\n";
-        if (!g.initList.empty()) {
+        if (!g.initStr.empty()) {
+          os << "  .asciz " << g.initStr << "\n";
+        } else if (!g.initList.empty()) {
           for (int64_t v : g.initList) {
             os << "  .dword " << v << "\n";
           }
@@ -359,7 +361,9 @@ class RV64CodeGen {
       case ir::Opcode::Load: {
         const char* p = resolveSrc(inst.args[0], "t0", os);
         const char* rd = resolveDst(inst.result);
-        const char* mnem = inst.memWidth == 1 ? "lb" : (inst.memWidth == 4 ? "lw" : "ld");
+        const char* mnem = inst.memWidth == 1
+                               ? (inst.memUnsigned ? "lbu" : "lb")
+                               : (inst.memWidth == 4 ? (inst.memUnsigned ? "lwu" : "lw") : "ld");
         os << "  " << mnem << " " << rd << ", 0(" << p << ")\n";
         finishDst(inst.result, rd, os);
         break;
@@ -427,6 +431,7 @@ class RV64CodeGen {
       case ir::Opcode::Xor: emitBinOpRV("xor", inst, os, "xori"); break;
       case ir::Opcode::Shl: emitBinOpRV("sll", inst, os, "slli"); break;
       case ir::Opcode::AShr: emitBinOpRV("sra", inst, os, "srai"); break;
+      case ir::Opcode::LShr: emitBinOpRV("srl", inst, os, "srli"); break;
       case ir::Opcode::Neg: {
         const char* r0 = resolveSrc(inst.args[0], "t0", os);
         const char* rd = resolveDst(inst.result);

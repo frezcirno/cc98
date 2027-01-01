@@ -98,6 +98,19 @@ class Sema {
     return 8;
   }
 
+  // Note: in type.cpp, the 4th constructor arg (`is_signed`) marks unsigned types (ty_uchar/ty_uint/ty_ulong).
+  bool isUnsignedType(Type* ty) const {
+    return ty && ty->is_signed;
+  }
+
+  bool isUint32Type(Type* ty) const {
+    return ty && ty->getKind() == Type::TY_INT && isUnsignedType(ty);
+  }
+
+  bool isUint8Type(Type* ty) const {
+    return ty && ty->getKind() == Type::TY_CHAR && isUnsignedType(ty);
+  }
+
   int memWidthBytes(Type* ty) const {
     if (!ty) return 8;
     if (ty->getKind() == Type::TY_CHAR || ty->getKind() == Type::TY_BOOL) return 1;
@@ -179,6 +192,7 @@ class Sema {
 
   Type* parseFullSpecs(const std::vector<DeclarationSpecifier*>& specs) {
     Type* typ = &ty_int;
+    bool isUnsigned = false;
     for (auto* s : specs) {
       if (auto* ts = dyn_cast<TypeSpecifier>(s)) {
         if (auto* bts = dyn_cast<BuiltinTypeSpecifier>(ts)) {
@@ -191,6 +205,7 @@ class Sema {
             case BuiltinTypeSpecifier::LONG: typ = &ty_long; break;
             case BuiltinTypeSpecifier::FLOAT: typ = &ty_float; break;
             case BuiltinTypeSpecifier::DOUBLE: typ = &ty_double; break;
+            case BuiltinTypeSpecifier::UNSIGNED: isUnsigned = true; break;
             default: break;
           }
         } else if (auto* suts = dyn_cast<StructUnionTypeSpecifier>(ts)) {
@@ -214,6 +229,12 @@ class Sema {
           typ = it->second;
         }
       }
+    }
+    if (isUnsigned) {
+      if (typ == &ty_char) typ = &ty_uchar;
+      else if (typ == &ty_short) typ = &ty_ushort;
+      else if (typ == &ty_int) typ = &ty_uint;
+      else if (typ == &ty_long) typ = &ty_ulong;
     }
     return typ;
   }

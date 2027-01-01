@@ -26,6 +26,18 @@ PROJECTS = [
         [RW / "crypto-algorithms"],
         [],
     ),
+    (
+        "B-Con/arcfour (RC4)",
+        [RW / "crypto-algorithms/arcfour.c", RW / "crypto-algorithms/arcfour_test.c"],
+        [RW / "crypto-algorithms"],
+        [],
+    ),
+    (
+        "B-Con/sha256 (SHA-256)",
+        [RW / "crypto-algorithms/sha256.c", RW / "crypto-algorithms/sha256_test.c"],
+        [RW / "crypto-algorithms"],
+        [],
+    ),
 ]
 
 

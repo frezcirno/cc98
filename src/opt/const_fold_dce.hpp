@@ -163,6 +163,9 @@ class ConstFoldDCEPass : public Pass {
           case ir::Opcode::Xor: return ir::Operand::makeImm(x ^ y);
           case ir::Opcode::Shl: return ir::Operand::makeImm(x << (y & 63));
           case ir::Opcode::AShr: return ir::Operand::makeImm(x >> (y & 63));
+          case ir::Opcode::LShr:
+            return ir::Operand::makeImm(
+                static_cast<int64_t>(static_cast<uint64_t>(x) >> (y & 63)));
           case ir::Opcode::ICmp: {
             bool r = false;
             switch (inst.pred) {
