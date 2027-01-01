@@ -51,6 +51,10 @@ class PhiElimPass : public Pass {
       ir::Inst* predTerm = pred->insts.back().get();
       if (predTerm->targetTrue == succ) predTerm->targetTrue = mid;
       if (predTerm->targetFalse == succ) predTerm->targetFalse = mid;
+      if (predTerm->switchDefault == succ) predTerm->switchDefault = mid;
+      for (auto& [cv, tb] : predTerm->switchCases) {
+        if (tb == succ) tb = mid;
+      }
 
       for (auto& inst : succ->insts) {
         if (inst->op != ir::Opcode::Phi) break;

@@ -93,8 +93,8 @@ make test-external
 | :--- | :--- |
 | `src/frontend/` | Flex lexer (`lexer.l`), Bison C11 grammar (`parser.ypp` with `typedef` tracking), AST (`ast.hpp`, `ast_printer.hpp`), type system (`type.hpp`), and `Sema` (`sema.hpp`: struct layouts, typedefs, const eval) |
 | `src/ir/` | SSA-ready IR (`ir.hpp`/`ir.cpp`), `AST -> IR` lowering (`irgen.hpp`), CFG `.dot` & JSON trace exporter (`json_export.hpp`), and `IRVerifier` |
-| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SCCP` (`sccp.hpp`), `MemOpt` (`mem_opt.hpp`: store-to-load forwarding & DSE), `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp` with pure-function call hoisting), `LoopRotate` (`loop_rotate.hpp`), `IfConvert` (`if_convert.hpp`: branchless triangle/diamond `select`), `TRE` (`tre.hpp`: tail-recursion + additive accumulator elimination), Function & Self-Inlining (`inline.hpp`), `PhiElim`, and `CopyCoalesce` (`copy_coalesce.hpp`: exact-liveness interference coalescing + empty trampoline bypass) |
-| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp` with in-place reuse & Copy coalescing), x86-64 backend (`x86_64/codegen.hpp`: 11-reg leaf pool, frameless leaf, fast 32-bit `divl` with 64-bit `idivq` fallback, branchless `cmov` `Select`, 3-address `leaq` `Add`/`Sub`, commutative in-place binary ops, pow2 `Gep` `shlq`, `Gep+Load/Store` addressing fusion, `LNot/ICmp+CondBr` fusion/inversion, imm stores, peephole), and RISC-V 64 backend (`rv64/codegen.hpp`: 12-bit imm ops, frameless leaf, fused/inverted branches, `Select`) |
+| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SCCP` (`sccp.hpp`), `MemOpt` (`mem_opt.hpp`: store-to-load forwarding & DSE), `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp`: pure-function call + loop-invariant global base hoisting), `LoopRotate` (`loop_rotate.hpp`), `LoopIdiom` (`loop_idiom.hpp`: `memset` recognition), `IVSR` (`ivsr.hpp`: pointer induction variable strength reduction), `IfConvert` (`if_convert.hpp`: branchless triangle/diamond `select`), `TRE` (`tre.hpp`: tail-recursion + additive accumulator elimination), Function & Self-Inlining (`inline.hpp`), `PhiElim`, `CopyCoalesce` (`copy_coalesce.hpp`), and `BlockLayout` (`block_layout.hpp`: hot-cold trace layout) |
+| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp` with in-place reuse & Copy coalescing), x86-64 backend (`x86_64/codegen.hpp`: 11-reg leaf pool, frameless leaf, fast 32-bit `divl` with 64-bit `idivq` fallback, PIC-safe `.rodata` O(1) `Switch` jump tables, branchless `cmov` `Select`, 3-address `leaq` `Add`/`Sub`, commutative in-place binary ops, pow2 `Gep` `shlq`, `Gep+Load/Store` addressing fusion, `LNot/ICmp+CondBr` fusion/inversion, imm stores, peephole), and RISC-V 64 backend (`rv64/codegen.hpp`: 12-bit imm ops, frameless leaf, fused/inverted branches, `Select`, `Switch`) |
 | `tools/` | `scanner`, `parser`, and `translator` CLI drivers (`-O0..-O3`, `--target=x86_64\|rv64`, `--preprocess`, `--emit-ir\|cfg\|json`) |
 | `playground/` | Zero-dependency interactive Compiler Playground (`server.py` + `index.html`) |
 | `bench/` | Automated x86-64 benchmark suite comparing `cc98 -O0/-O2/-O3` vs `gcc -O1/-O2` (`make bench`) |
@@ -106,16 +106,16 @@ make test-external
 
 | Benchmark | cc98 -O0 | cc98 -O2 | **cc98 -O3** | gcc -O0 | gcc -O1 | gcc -O2 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `fib35` | 54 ins / 50.1ms | 44 ins / 28.3ms | **89 ins / 16.4ms** | 41 ins / 43.4ms | 35 ins / 28.5ms | 320 ins / 17.6ms |
-| `primes` | 102 ins / 4.4ms | 82 ins / 4.3ms | **82 ins / 4.2ms** | 56 ins / 4.3ms | 49 ins / 4.2ms | 64 ins / 4.1ms |
-| `loop_licm` | 108 ins / 19.2ms | 66 ins / 0.3ms | **66 ins / 0.3ms** | 54 ins / 10.9ms | 37 ins / 0.4ms | 63 ins / 2.3ms |
-| `matmul` | 177 ins / 2.4ms | 96 ins / 0.9ms | **96 ins / 0.7ms** | 105 ins / 1.5ms | 64 ins / 0.6ms | 91 ins / 0.5ms |
-| `quicksort` | 210 ins / 1.9ms | 155 ins / 1.5ms | **241 ins / 1.5ms** | 134 ins / 1.6ms | 106 ins / 1.3ms | 108 ins / 1.4ms |
-| `sieve` | 134 ins / 4.6ms | 66 ins / 1.9ms | **69 ins / 2.4ms** | 72 ins / 4.1ms | 49 ins / 1.7ms | 53 ins / 1.3ms |
-| `struct_list` | 105 ins / 5.1ms | 54 ins / 3.6ms | **57 ins / 3.6ms** | 64 ins / 4.7ms | 35 ins / 4.0ms | 26 ins / 4.0ms |
-| `vm_switch` | 99 ins / 0.9ms | 57 ins / 0.6ms | **57 ins / 0.7ms** | 61 ins / 0.9ms | 44 ins / 0.4ms | 43 ins / 0.4ms |
+| `fib35` | 54 ins / 47.6ms | 44 ins / 27.2ms | **88 ins / 13.6ms** | 41 ins / 32.2ms | 35 ins / 26.6ms | 320 ins / 10.3ms |
+| `primes` | 102 ins / 4.0ms | 78 ins / 3.6ms | **78 ins / 3.6ms** | 56 ins / 3.8ms | 49 ins / 3.8ms | 64 ins / 3.5ms |
+| `loop_licm` | 108 ins / 12.8ms | 59 ins / 0.3ms | **59 ins / 0.3ms** | 54 ins / 10.5ms | 37 ins / 0.2ms | 63 ins / 1.9ms |
+| `matmul` | 177 ins / 1.6ms | 100 ins / 0.7ms | **100 ins / 0.7ms** | 105 ins / 1.3ms | 64 ins / 0.6ms | 91 ins / 0.5ms |
+| `quicksort` | 210 ins / 1.7ms | 157 ins / 1.4ms | **243 ins / 1.4ms** | 134 ins / 1.5ms | 106 ins / 1.2ms | 108 ins / 1.3ms |
+| `sieve` | 134 ins / 4.2ms | 77 ins / 1.7ms | **77 ins / 1.6ms** | 72 ins / 4.2ms | 49 ins / 1.9ms | 53 ins / 1.3ms |
+| `struct_list` | 105 ins / 5.0ms | 51 ins / 3.3ms | **51 ins / 3.4ms** | 64 ins / 4.3ms | 35 ins / 3.9ms | 26 ins / 3.8ms |
+| `vm_switch` | 97 ins / 0.7ms | 54 ins / 0.6ms | **54 ins / 0.6ms** | 61 ins / 0.6ms | 44 ins / 0.4ms | 43 ins / 0.4ms |
 
-**Geometric-mean speedup of `cc98 -O3`**: **2.73x** vs `cc98 -O0`, **2.26x** vs `gcc -O0`, **0.96x** of `gcc -O1`, **1.07x** of `gcc -O2`.
+**Geometric-mean speedup of `cc98 -O3`**: **2.63x** vs `cc98 -O0`, **2.23x** vs `gcc -O0`, **1.02x** of `gcc -O1`, **1.08x** of `gcc -O2`.
 
 ## Feature Status
 

@@ -93,7 +93,7 @@ class ConstFoldDCEPass : public Pass {
  private:
   static bool isSideEffecting(ir::Opcode op) {
     return op == ir::Opcode::Store || op == ir::Opcode::Call || op == ir::Opcode::Br ||
-           op == ir::Opcode::CondBr || op == ir::Opcode::Ret;
+           op == ir::Opcode::CondBr || op == ir::Opcode::Switch || op == ir::Opcode::Ret;
   }
 
   static bool sameOperand(const ir::Operand& a, const ir::Operand& b) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -129,6 +130,40 @@ class LICMPass : public Pass {
                 ++it;
               }
             }
+          }
+        }
+
+        // Materialize & hoist loop-invariant Global base addresses used in Gep
+        // (up to 2 per loop when the loop has no calls, to avoid spilling).
+        bool loopHasCall = false;
+        std::unordered_map<std::string, int> globalGepCount;
+        for (ir::BasicBlock* bb : loopBlocks) {
+          for (const auto& inst : bb->insts) {
+            if (inst->op == ir::Opcode::Call) loopHasCall = true;
+            if (inst->op == ir::Opcode::Gep && !inst->args.empty() && inst->args[0].isGlobal()) {
+              globalGepCount[inst->args[0].globalName]++;
+            }
+          }
+        }
+        if (!loopHasCall && !globalGepCount.empty() && globalGepCount.size() <= 2) {
+          for (const auto& [gname, cnt] : globalGepCount) {
+            int baseVReg = fn.newVReg();
+            auto mat = std::make_unique<ir::Inst>();
+            mat->op = ir::Opcode::Gep;
+            mat->result = baseVReg;
+            mat->type = ir::IRType::Ptr;
+            mat->args = {ir::Operand::makeGlobal(gname), ir::Operand::makeImm(0)};
+            mat->gepStride = 1;
+            preheader->insts.insert(preheader->insts.end() - 1, std::move(mat));
+            for (ir::BasicBlock* bb : loopBlocks) {
+              for (auto& inst : bb->insts) {
+                if (inst->op == ir::Opcode::Gep && !inst->args.empty() &&
+                    inst->args[0].isGlobal() && inst->args[0].globalName == gname) {
+                  inst->args[0] = ir::Operand::makeVReg(baseVReg);
+                }
+              }
+            }
+            anyChanged = true;
           }
         }
       }

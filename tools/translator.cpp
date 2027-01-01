@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "ast.hpp"
+#include "block_layout.hpp"
 #include "const_fold_dce.hpp"
 #include "copy_coalesce.hpp"
 #include "gvn.hpp"
@@ -17,8 +18,10 @@
 #include "inline.hpp"
 #include "ir.hpp"
 #include "irgen.hpp"
+#include "ivsr.hpp"
 #include "json_export.hpp"
 #include "licm.hpp"
+#include "loop_idiom.hpp"
 #include "loop_rotate.hpp"
 #include "mem2reg.hpp"
 #include "mem_opt.hpp"
@@ -197,7 +200,10 @@ int main(int argc, char** argv) {
       pm.addPass(std::make_unique<cc98::opt::SCCPPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
+      pm.addPass(std::make_unique<cc98::opt::LoopIdiomPass>());
+      pm.addPass(std::make_unique<cc98::opt::IVSRPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
+      pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
     }
 
     if (optLevel >= 3) {
@@ -206,7 +212,6 @@ int main(int argc, char** argv) {
       pm.addPass(std::make_unique<cc98::opt::SCCPPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
-      pm.addPass(std::make_unique<cc98::opt::GVNPass>());
       pm.addPass(std::make_unique<cc98::opt::LoopRotatePass>());
       pm.addPass(std::make_unique<cc98::opt::IfConvertPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
@@ -298,10 +303,12 @@ int main(int argc, char** argv) {
 
     cc98::opt::PhiElimPass phiElim;
     cc98::opt::CopyCoalescePass copyCoalesce;
+    cc98::opt::BlockLayoutPass blockLayout;
     for (auto& fn : mod->functions) {
       if (!fn->isDecl) {
         phiElim.run(*fn);
         if (optLevel >= 1) copyCoalesce.run(*fn);
+        if (optLevel >= 2) blockLayout.run(*fn);
         fn->rebuildCFG();
       }
     }
@@ -366,10 +373,12 @@ int main(int argc, char** argv) {
   } else {
     cc98::opt::PhiElimPass phiElim;
     cc98::opt::CopyCoalescePass copyCoalesce;
+    cc98::opt::BlockLayoutPass blockLayout;
     for (auto& fn : mod->functions) {
       if (!fn->isDecl) {
         phiElim.run(*fn);
         if (optLevel >= 1) copyCoalesce.run(*fn);
+        if (optLevel >= 2) blockLayout.run(*fn);
         fn->rebuildCFG();
       }
     }

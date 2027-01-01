@@ -26,6 +26,11 @@ void Function::rebuildCFG() {
     } else if (term->op == Opcode::CondBr) {
       addEdge(bb.get(), term->targetTrue);
       addEdge(bb.get(), term->targetFalse);
+    } else if (term->op == Opcode::Switch) {
+      addEdge(bb.get(), term->switchDefault);
+      for (const auto& [cval, target] : term->switchCases) {
+        addEdge(bb.get(), target);
+      }
     }
   }
 }
@@ -53,6 +58,7 @@ const char* opcodeName(Opcode op) {
     case Opcode::Select: return "select";
     case Opcode::Br: return "br";
     case Opcode::CondBr: return "condbr";
+    case Opcode::Switch: return "switch";
     case Opcode::Ret: return "ret";
     case Opcode::Call: return "call";
     case Opcode::Phi: return "phi";
@@ -126,6 +132,15 @@ std::string formatInst(const Inst& inst) {
       os << "condbr " << formatOperand(inst.args[0]) << ", %"
          << (inst.targetTrue ? inst.targetTrue->name : "<null>") << ", %"
          << (inst.targetFalse ? inst.targetFalse->name : "<null>");
+      break;
+    case Opcode::Switch:
+      os << "switch " << formatOperand(inst.args[0]) << ", default %"
+         << (inst.switchDefault ? inst.switchDefault->name : "<null>") << " [";
+      for (size_t i = 0; i < inst.switchCases.size(); ++i) {
+        if (i > 0) os << ", ";
+        os << inst.switchCases[i].first << ": %" << inst.switchCases[i].second->name;
+      }
+      os << "]";
       break;
     case Opcode::Ret:
       if (inst.args.empty())

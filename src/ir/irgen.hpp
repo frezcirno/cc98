@@ -301,20 +301,40 @@ class IRGen {
         ctx.defaultBB = curFn_->createBlock("sw.default");
       }
 
-      // Emit dispatch chain
-      for (size_t i = 0; i < cases.size(); ++i) {
-        int64_t cval = sema_.evalConstExpr(cases[i]->expr);
-        Operand eq = builder_.emitICmp(ICmpPred::EQ, condVal, Operand::makeImm(cval));
-        BasicBlock* nextCheck =
-            (i + 1 < cases.size()) ? curFn_->createBlock("sw.check")
-                                   : (ctx.defaultBB ? ctx.defaultBB : endBB);
-        builder_.emitCondBr(eq, ctx.caseBlocks[cases[i]], nextCheck);
-        if (i + 1 < cases.size()) {
-          builder_.setInsertPoint(curFn_, nextCheck);
+      // Emit O(1) jump-table Switch if dense (4+ cases, range <= 256, density >= 50%), else chain
+      bool emittedSwitch = false;
+      if (cases.size() >= 4) {
+        std::vector<std::pair<int64_t, BasicBlock*>> sc;
+        sc.reserve(cases.size());
+        int64_t minC = sema_.evalConstExpr(cases[0]->expr);
+        int64_t maxC = minC;
+        for (const auto* c : cases) {
+          int64_t v = sema_.evalConstExpr(c->expr);
+          if (v < minC) minC = v;
+          if (v > maxC) maxC = v;
+          sc.push_back({v, ctx.caseBlocks[c]});
+        }
+        int64_t range = maxC - minC + 1;
+        if (range > 0 && range <= 256 && static_cast<size_t>(range) <= cases.size() * 2) {
+          builder_.emitSwitch(condVal, ctx.defaultBB ? ctx.defaultBB : endBB, std::move(sc));
+          emittedSwitch = true;
         }
       }
-      if (cases.empty()) {
-        builder_.emitBr(ctx.defaultBB ? ctx.defaultBB : endBB);
+      if (!emittedSwitch) {
+        for (size_t i = 0; i < cases.size(); ++i) {
+          int64_t cval = sema_.evalConstExpr(cases[i]->expr);
+          Operand eq = builder_.emitICmp(ICmpPred::EQ, condVal, Operand::makeImm(cval));
+          BasicBlock* nextCheck =
+              (i + 1 < cases.size()) ? curFn_->createBlock("sw.check")
+                                     : (ctx.defaultBB ? ctx.defaultBB : endBB);
+          builder_.emitCondBr(eq, ctx.caseBlocks[cases[i]], nextCheck);
+          if (i + 1 < cases.size()) {
+            builder_.setInsertPoint(curFn_, nextCheck);
+          }
+        }
+        if (cases.empty()) {
+          builder_.emitBr(ctx.defaultBB ? ctx.defaultBB : endBB);
+        }
       }
 
       // Emit switch body starting in a dead pre-case block

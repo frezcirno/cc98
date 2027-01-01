@@ -122,6 +122,23 @@ class SCCPPass : public Pass {
         }
         return;
       }
+      if (inst->op == ir::Opcode::Switch) {
+        Lattice c = getLat(inst->args[0]);
+        if (c.state == State::Const) {
+          ir::BasicBlock* matched = inst->switchDefault;
+          for (const auto& [cv, tb] : inst->switchCases) {
+            if (cv == c.val) {
+              matched = tb;
+              break;
+            }
+          }
+          markEdge(bb, matched);
+        } else if (c.state == State::Bottom) {
+          markEdge(bb, inst->switchDefault);
+          for (const auto& [cv, tb] : inst->switchCases) markEdge(bb, tb);
+        }
+        return;
+      }
       if (inst->result < 0) return;
 
       if (inst->op == ir::Opcode::Copy) {

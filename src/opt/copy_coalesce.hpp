@@ -165,6 +165,10 @@ class CopyCoalescePass : public Pass {
             ir::Inst* term = other->insts.back().get();
             if (term->targetTrue == bb) term->targetTrue = target;
             if (term->targetFalse == bb) term->targetFalse = target;
+            if (term->switchDefault == bb) term->switchDefault = target;
+            for (auto& [cv, tb] : term->switchCases) {
+              if (tb == bb) tb = target;
+            }
           }
           if (bb != entry) {
             fn.blocks.erase(fn.blocks.begin() + static_cast<ptrdiff_t>(i));

@@ -513,6 +513,17 @@ class RV64CodeGen {
         }
         break;
       }
+      case ir::Opcode::Switch: {
+        const char* c = resolveSrc(inst.args[0], "t0", os);
+        for (const auto& [cv, tb] : inst.switchCases) {
+          os << "  li t1, " << cv << "\n";
+          os << "  beq " << c << ", t1, " << labelOf(fn, tb) << "\n";
+        }
+        if (inst.switchDefault != nextBB) {
+          os << "  j " << labelOf(fn, inst.switchDefault) << "\n";
+        }
+        break;
+      }
       case ir::Opcode::Ret:
         if (!inst.args.empty()) {
           loadOperand(inst.args[0], "a0", os);

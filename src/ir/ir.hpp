@@ -42,6 +42,7 @@ enum class Opcode {
   // Control flow (terminators)
   Br,
   CondBr,
+  Switch,
   Ret,
   // Calls & SSA
   Call,
@@ -113,12 +114,14 @@ struct Inst {
 
   BasicBlock* targetTrue = nullptr;   // for Br / CondBr
   BasicBlock* targetFalse = nullptr;  // for CondBr
+  BasicBlock* switchDefault = nullptr;  // for Switch
+  std::vector<std::pair<int64_t, BasicBlock*>> switchCases;  // for Switch
 
   // For Phi: (incoming value, predecessor block)
   std::vector<std::pair<Operand, BasicBlock*>> phiIncoming;
 
   bool isTerminator() const {
-    return op == Opcode::Br || op == Opcode::CondBr || op == Opcode::Ret;
+    return op == Opcode::Br || op == Opcode::CondBr || op == Opcode::Switch || op == Opcode::Ret;
   }
 };
 
@@ -149,6 +152,7 @@ struct Function {
   std::vector<std::unique_ptr<BasicBlock>> blocks;
   int nextVReg = 0;
   int nextBlockId = 0;
+  int newVReg() { return nextVReg++; }
 
   explicit Function(std::string n, IRType ret = IRType::I64, bool decl = false)
       : name(std::move(n)), retType(ret), isDecl(decl) {}
@@ -323,6 +327,17 @@ class IRBuilder {
     inst->args = {std::move(cond)};
     inst->targetTrue = trueBB;
     inst->targetFalse = falseBB;
+    bb_->insts.push_back(std::move(inst));
+  }
+
+  void emitSwitch(Operand cond, BasicBlock* defBB,
+                  std::vector<std::pair<int64_t, BasicBlock*>> cases) {
+    if (bb_->isTerminated()) return;
+    auto inst = std::make_unique<Inst>();
+    inst->op = Opcode::Switch;
+    inst->args = {std::move(cond)};
+    inst->switchDefault = defBB;
+    inst->switchCases = std::move(cases);
     bb_->insts.push_back(std::move(inst));
   }
 

@@ -90,6 +90,8 @@ class InlinePass : public Pass {
         auto c = std::make_unique<ir::Inst>(*inst);
         if (c->targetTrue) c->targetTrue = bmap[c->targetTrue];
         if (c->targetFalse) c->targetFalse = bmap[c->targetFalse];
+        if (c->switchDefault) c->switchDefault = bmap[c->switchDefault];
+        for (auto& [cv, tb] : c->switchCases) tb = bmap[tb];
         for (auto& [v, pbb] : c->phiIncoming) pbb = bmap[pbb];
         dst->insts.push_back(std::move(c));
       }
@@ -195,6 +197,10 @@ class InlinePass : public Pass {
         for (const auto& arg : inst->args) cloned->args.push_back(remapOp(arg));
         if (inst->targetTrue) cloned->targetTrue = blockMap[inst->targetTrue];
         if (inst->targetFalse) cloned->targetFalse = blockMap[inst->targetFalse];
+        if (inst->switchDefault) cloned->switchDefault = blockMap[inst->switchDefault];
+        for (const auto& [cv, tb] : inst->switchCases) {
+          cloned->switchCases.push_back({cv, blockMap[tb]});
+        }
         for (const auto& [v, pbb] : inst->phiIncoming) {
           cloned->phiIncoming.push_back({remapOp(v), blockMap[pbb]});
         }

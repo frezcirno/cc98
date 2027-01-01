@@ -80,6 +80,8 @@ class X86CodeGen {
       os << "\n";
     }
 
+    jumpTables_.str("");
+    jumpTables_.clear();
     os << ".section .text\n";
     os << ".align 16\n";
     for (const auto& fn : mod.functions) {
@@ -88,6 +90,11 @@ class X86CodeGen {
         emitFunction(*fn, fnBuf);
         peepholeEmit(fnBuf.str(), os);
       }
+    }
+    if (!jumpTables_.str().empty()) {
+      os << ".section .rodata\n";
+      os << ".align 4\n";
+      os << jumpTables_.str();
     }
     os << ".section .note.GNU-stack,\"\",@progbits\n";
   }
@@ -849,6 +856,37 @@ class X86CodeGen {
         }
         break;
       }
+      case ir::Opcode::Switch: {
+        // PIC-safe O(1) PC-relative jump table in .rodata
+        int64_t minC = inst.switchCases[0].first;
+        int64_t maxC = minC;
+        std::unordered_map<int64_t, ir::BasicBlock*> caseMap;
+        for (const auto& [cv, tb] : inst.switchCases) {
+          if (cv < minC) minC = cv;
+          if (cv > maxC) maxC = cv;
+          caseMap[cv] = tb;
+        }
+        int64_t range = maxC - minC + 1;
+        std::string jtLbl = ".Ljt_" + std::to_string(jtCounter_++);
+        std::string defLbl = labelOf(fn, inst.switchDefault);
+
+        jumpTables_ << jtLbl << ":\n";
+        for (int64_t v = minC; v <= maxC; ++v) {
+          auto it = caseMap.find(v);
+          std::string tLbl = (it != caseMap.end()) ? labelOf(fn, it->second) : defLbl;
+          jumpTables_ << "  .long " << tLbl << " - " << jtLbl << "\n";
+        }
+
+        loadOperand(inst.args[0], "%rax", os);
+        if (minC != 0) os << "  subq $" << minC << ", %rax\n";
+        os << "  cmpq $" << range << ", %rax\n";
+        os << "  jae " << defLbl << "\n";
+        os << "  leaq " << jtLbl << "(%rip), %rcx\n";
+        os << "  movslq (%rcx, %rax, 4), %rdx\n";
+        os << "  addq %rcx, %rdx\n";
+        os << "  jmp *%rdx\n";
+        break;
+      }
       case ir::Opcode::Ret:
         if (!inst.args.empty()) {
           loadOperand(inst.args[0], "%rax", os);
@@ -912,6 +950,8 @@ class X86CodeGen {
   int savedBytes_ = 0;
   int subBytes_ = 0;
   int divLabelCounter_ = 0;
+  int jtCounter_ = 0;
+  std::ostringstream jumpTables_;
   std::unordered_set<std::string> definedFuncs_;
   std::unordered_map<int, int> spillOffset_;
   std::unordered_map<int, int> allocaOffset_;
