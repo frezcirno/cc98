@@ -62,6 +62,11 @@ class Mem2RegPass : public Pass {
           if (inst->op == ir::Opcode::Load && inst->args[0].isVReg()) a = inst->args[0].vreg;
           if (inst->op == ir::Opcode::Store && inst->args[1].isVReg()) a = inst->args[1].vreg;
           if (a < 0 || !promotable.count(a)) continue;
+          if (inst->memFloat32) {
+            // Keep 32-bit float allocas in memory so cvtsd2ss/cvtss2sd rounding is preserved.
+            promotable.erase(a);
+            continue;
+          }
           auto it = width.find(a);
           if (it == width.end()) {
             width[a] = inst->memWidth;

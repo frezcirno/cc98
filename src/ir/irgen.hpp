@@ -2140,7 +2140,8 @@ class IRGen {
           else cmp = emitFCmp(ICmpPred::NE, x, y);
           return {builder_.emitBinary(Opcode::And, ord, cmp), &ty_int};
         }
-        if (name == "__builtin_inf" || name == "__builtin_infl" || name == "__builtin_huge_val") {
+        if (name == "__builtin_inf" || name == "__builtin_infl" || name == "__builtin_huge_val" ||
+            name == "__builtin_huge_vall") {
           return {fimm(std::numeric_limits<double>::infinity()), &ty_double};
         }
         if (name == "__builtin_inff" || name == "__builtin_huge_valf") {

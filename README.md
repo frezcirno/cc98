@@ -80,7 +80,7 @@ make test
 make fuzz
 make fuzz N=100
 
-# Run external industrial regression gate (963 passing tests from GCC torture, LLVM C, c-testsuite)
+# Run external industrial regression gate (967 passing tests from GCC torture, LLVM C, c-testsuite)
 make test-external
 
 # Compile & differentially test 5 unmodified real-world open-source C99 projects

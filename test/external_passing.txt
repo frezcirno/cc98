@@ -549,9 +549,11 @@ gcc-torture/float-floor.c
 gcc-torture/floatunsisf-1.c
 gcc-torture/ieee/20000320-1.c
 gcc-torture/ieee/20001122-1.c
+gcc-torture/ieee/20010114-2.c
 gcc-torture/ieee/20010226-1.c
 gcc-torture/ieee/20030331-1.c
 gcc-torture/ieee/20041213-1.c
+gcc-torture/ieee/980619-1.c
 gcc-torture/ieee/acc1.c
 gcc-torture/ieee/compare-fp-1.c
 gcc-torture/ieee/compare-fp-2.c
@@ -566,7 +568,9 @@ gcc-torture/ieee/fp-cmp-8.c
 gcc-torture/ieee/fp-cmp-8e.c
 gcc-torture/ieee/fp-cmp-8f.c
 gcc-torture/ieee/fp-cmp-8l.c
+gcc-torture/ieee/inf-1.c
 gcc-torture/ieee/inf-2.c
+gcc-torture/ieee/inf-3.c
 gcc-torture/ieee/mul-subnormal-single-1.c
 gcc-torture/ieee/mzero5.c
 gcc-torture/ieee/pr28634.c
