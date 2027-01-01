@@ -15,9 +15,12 @@ namespace cc98::backend::x86_64 {
 
 class X86CodeGen {
  public:
-  static constexpr int kNumAllocRegs = 5;
+  static constexpr int kNumCallerSaved = 2;
+  static constexpr int kNumCalleeSaved = 5;
+  static constexpr int kNumAllocRegs = kNumCallerSaved + kNumCalleeSaved;
   static constexpr const char* kAllocRegs[kNumAllocRegs] = {
-      "%rbx", "%r12", "%r13", "%r14", "%r15",
+      "%r10", "%r11",                         // caller-saved (non-arg)
+      "%rbx", "%r12", "%r13", "%r14", "%r15", // callee-saved
   };
 
   void setDumpRegAlloc(bool v) { dumpRegAlloc_ = v; }
@@ -60,13 +63,13 @@ class X86CodeGen {
 
  private:
   void emitFunction(const ir::Function& fn, std::ostream& os) {
-    ra_ = LinearScanAllocator::allocate(fn, kNumAllocRegs);
+    ra_ = LinearScanAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
     allRegAlloc_.push_back({fn.name, ra_});
     if (dumpRegAlloc_) {
       LinearScanAllocator::dump(fn, ra_, kAllocRegs, std::cerr);
     }
 
-    savedRegs_.assign(ra_.usedRegs.begin(), ra_.usedRegs.end());
+    savedRegs_.assign(ra_.usedCalleeRegs.begin(), ra_.usedCalleeRegs.end());
     savedBytes_ = static_cast<int>(savedRegs_.size()) * 8;
 
     spillOffset_.clear();
@@ -126,13 +129,65 @@ class X86CodeGen {
       }
     }
 
+    // Count vreg uses to enable ICmp + CondBr fusion when ICmp result is single-use
+    std::unordered_map<int, int> useCount;
     for (const auto& bb : fn.blocks) {
-      os << labelOf(fn, bb.get()) << ":\n";
       for (const auto& inst : bb->insts) {
-        emitInst(fn, *inst, os);
+        for (const auto& arg : inst->args) {
+          if (arg.isVReg()) useCount[arg.vreg]++;
+        }
+      }
+    }
+
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+      const auto& bb = fn.blocks[bi];
+      const ir::BasicBlock* nextBB = (bi + 1 < fn.blocks.size()) ? fn.blocks[bi + 1].get() : nullptr;
+      os << labelOf(fn, bb.get()) << ":\n";
+      const size_t n = bb->insts.size();
+      for (size_t i = 0; i < n; ++i) {
+        // Branch fusion: single-use ICmp immediately followed by CondBr
+        if (i + 2 == n && bb->insts[i]->op == ir::Opcode::ICmp &&
+            bb->insts[i + 1]->op == ir::Opcode::CondBr &&
+            bb->insts[i + 1]->args[0].isVReg() &&
+            bb->insts[i + 1]->args[0].vreg == bb->insts[i]->result &&
+            useCount[bb->insts[i]->result] == 1) {
+          emitFusedCmpBr(fn, *bb->insts[i], *bb->insts[i + 1], nextBB, os);
+          break;
+        }
+        emitInst(fn, *bb->insts[i], nextBB, os);
       }
     }
     os << "\n";
+  }
+
+  void emitFusedCmpBr(const ir::Function& fn, const ir::Inst& cmp, const ir::Inst& br,
+                      const ir::BasicBlock* nextBB, std::ostream& os) {
+    const char* lhsReg = physRegOf(cmp.args[0]);
+    if (!lhsReg) {
+      loadOperand(cmp.args[0], "%rax", os);
+      lhsReg = "%rax";
+    }
+    if (cmp.args[1].isImm() && fitsImm32(cmp.args[1].imm)) {
+      os << "  cmpq $" << cmp.args[1].imm << ", " << lhsReg << "\n";
+    } else if (const char* rhsReg = physRegOf(cmp.args[1])) {
+      os << "  cmpq " << rhsReg << ", " << lhsReg << "\n";
+    } else {
+      loadOperand(cmp.args[1], "%rcx", os);
+      os << "  cmpq %rcx, " << lhsReg << "\n";
+    }
+    const char* jcc = "je";
+    switch (cmp.pred) {
+      case ir::ICmpPred::LT: jcc = "jl"; break;
+      case ir::ICmpPred::LE: jcc = "jle"; break;
+      case ir::ICmpPred::GT: jcc = "jg"; break;
+      case ir::ICmpPred::GE: jcc = "jge"; break;
+      case ir::ICmpPred::EQ: jcc = "je"; break;
+      case ir::ICmpPred::NE: jcc = "jne"; break;
+    }
+    os << "  " << jcc << " " << labelOf(fn, br.targetTrue) << "\n";
+    if (br.targetFalse != nextBB) {
+      os << "  jmp " << labelOf(fn, br.targetFalse) << "\n";
+    }
   }
 
   std::string labelOf(const ir::Function& fn, const ir::BasicBlock* bb) const {
@@ -205,7 +260,8 @@ class X86CodeGen {
     if (target != dstPhys) storeVReg(inst.result, target, os);
   }
 
-  void emitInst(const ir::Function& fn, const ir::Inst& inst, std::ostream& os) {
+  void emitInst(const ir::Function& fn, const ir::Inst& inst,
+                const ir::BasicBlock* nextBB, std::ostream& os) {
     switch (inst.op) {
       case ir::Opcode::Alloca:
         break;
@@ -217,22 +273,36 @@ class X86CodeGen {
         }
         const char* dstPhys = physRegOfVReg(inst.result);
         const char* dst = dstPhys ? dstPhys : "%rax";
-        os << "  movq (" << ptrReg << "), " << dst << "\n";
+        if (inst.memWidth == 1) {
+          os << "  movsbq (" << ptrReg << "), " << dst << "\n";
+        } else if (inst.memWidth == 4) {
+          os << "  movslq (" << ptrReg << "), " << dst << "\n";
+        } else {
+          os << "  movq (" << ptrReg << "), " << dst << "\n";
+        }
         if (!dstPhys) storeVReg(inst.result, dst, os);
         break;
       }
       case ir::Opcode::Store: {
-        const char* valReg = physRegOf(inst.args[0]);
-        if (!valReg) {
-          loadOperand(inst.args[0], "%rax", os);
-          valReg = "%rax";
-        }
         const char* ptrReg = physRegOf(inst.args[1]);
         if (!ptrReg) {
           loadOperand(inst.args[1], "%rcx", os);
           ptrReg = "%rcx";
         }
-        os << "  movq " << valReg << ", (" << ptrReg << ")\n";
+        if (inst.memWidth == 1) {
+          loadOperand(inst.args[0], "%rax", os);
+          os << "  movb %al, (" << ptrReg << ")\n";
+        } else if (inst.memWidth == 4) {
+          loadOperand(inst.args[0], "%rax", os);
+          os << "  movl %eax, (" << ptrReg << ")\n";
+        } else {
+          const char* valReg = physRegOf(inst.args[0]);
+          if (!valReg) {
+            loadOperand(inst.args[0], "%rax", os);
+            valReg = "%rax";
+          }
+          os << "  movq " << valReg << ", (" << ptrReg << ")\n";
+        }
         break;
       }
       case ir::Opcode::Gep: {
@@ -392,7 +462,9 @@ class X86CodeGen {
         break;
       }
       case ir::Opcode::Br:
-        os << "  jmp " << labelOf(fn, inst.targetTrue) << "\n";
+        if (inst.targetTrue != nextBB) {
+          os << "  jmp " << labelOf(fn, inst.targetTrue) << "\n";
+        }
         break;
       case ir::Opcode::CondBr: {
         const char* condReg = physRegOf(inst.args[0]);
@@ -402,7 +474,9 @@ class X86CodeGen {
         }
         os << "  testq " << condReg << ", " << condReg << "\n";
         os << "  jne " << labelOf(fn, inst.targetTrue) << "\n";
-        os << "  jmp " << labelOf(fn, inst.targetFalse) << "\n";
+        if (inst.targetFalse != nextBB) {
+          os << "  jmp " << labelOf(fn, inst.targetFalse) << "\n";
+        }
         break;
       }
       case ir::Opcode::Ret:

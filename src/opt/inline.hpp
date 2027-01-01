@@ -1,0 +1,185 @@
+#pragma once
+
+#include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "pass.hpp"
+
+namespace cc98::opt {
+
+// Module-level Function Inlining for small non-recursive helper functions
+class InlinePass : public Pass {
+ public:
+  explicit InlinePass(size_t maxInsts = 32) : maxInsts_(maxInsts) {}
+  const char* name() const override { return "inline"; }
+
+  bool runModule(ir::Module& mod) override {
+    bool anyChanged = false;
+
+    for (auto& callerPtr : mod.functions) {
+      ir::Function& caller = *callerPtr;
+      if (caller.isDecl) continue;
+
+      bool changed = true;
+      int inlineBudget = 8;
+      while (changed && inlineBudget-- > 0) {
+        changed = false;
+        for (size_t bi = 0; bi < caller.blocks.size() && !changed; ++bi) {
+          ir::BasicBlock* callBB = caller.blocks[bi].get();
+          for (size_t ii = 0; ii < callBB->insts.size(); ++ii) {
+            ir::Inst* callInst = callBB->insts[ii].get();
+            if (callInst->op != ir::Opcode::Call) continue;
+
+            ir::Function* callee = mod.findFunction(callInst->callee);
+            if (!isInlineCandidate(caller, callee, callInst->args.size())) continue;
+
+            inlineCallSite(caller, bi, ii, *callee);
+            caller.rebuildCFG();
+            changed = true;
+            anyChanged = true;
+            break;
+          }
+        }
+      }
+    }
+    return anyChanged;
+  }
+
+ private:
+  bool isInlineCandidate(const ir::Function& caller, const ir::Function* callee,
+                         size_t argCount) const {
+    if (!callee || callee->isDecl) return false;
+    if (callee->name == caller.name || callee->name == "main") return false;
+    if (callee->blocks.empty() || callee->params.size() != argCount) return false;
+
+    size_t total = 0;
+    for (const auto& bb : callee->blocks) {
+      total += bb->insts.size();
+      for (const auto& inst : bb->insts) {
+        // Avoid inlining recursive callees
+        if (inst->op == ir::Opcode::Call && inst->callee == callee->name) return false;
+      }
+    }
+    return total <= maxInsts_;
+  }
+
+  void inlineCallSite(ir::Function& caller, size_t callBBIdx, size_t callInstIdx,
+                      const ir::Function& callee) {
+    ir::BasicBlock* callBB = caller.blocks[callBBIdx].get();
+    std::unique_ptr<ir::Inst> callOwned = std::move(callBB->insts[callInstIdx]);
+    int callResult = callOwned->result;
+    std::vector<ir::Operand> callArgs = callOwned->args;
+
+    // 1. Create afterBB containing instructions after the call
+    ir::BasicBlock* afterBB = caller.createBlock("inl.after");
+    for (size_t k = callInstIdx + 1; k < callBB->insts.size(); ++k) {
+      afterBB->insts.push_back(std::move(callBB->insts[k]));
+    }
+    callBB->insts.resize(callInstIdx);
+
+    // Update Phi nodes in original successors of callBB: pred callBB -> afterBB
+    for (ir::BasicBlock* succ : callBB->succs) {
+      for (auto& inst : succ->insts) {
+        if (inst->op != ir::Opcode::Phi) break;
+        for (auto& [val, predBB] : inst->phiIncoming) {
+          if (predBB == callBB) predBB = afterBB;
+        }
+      }
+    }
+
+    // 2. Map callee blocks -> freshly created blocks in caller
+    std::unordered_map<const ir::BasicBlock*, ir::BasicBlock*> blockMap;
+    for (const auto& cbb : callee.blocks) {
+      blockMap[cbb.get()] = caller.createBlock("inl." + callee.name);
+    }
+
+    // Map callee vregs -> operands in caller
+    std::unordered_map<int, ir::Operand> valMap;
+    for (size_t i = 0; i < callee.params.size(); ++i) {
+      valMap[callee.params[i].vreg] = callArgs[i];
+    }
+    for (const auto& cbb : callee.blocks) {
+      for (const auto& inst : cbb->insts) {
+        if (inst->result >= 0) {
+          valMap[inst->result] = ir::Operand::makeVReg(caller.allocVReg());
+        }
+      }
+    }
+
+    auto remapOp = [&](const ir::Operand& op) -> ir::Operand {
+      if (op.isVReg()) {
+        auto it = valMap.find(op.vreg);
+        if (it != valMap.end()) return it->second;
+      }
+      return op;
+    };
+
+    // 3. Clone instructions into caller
+    std::vector<std::pair<ir::Operand, ir::BasicBlock*>> retIncoming;
+    ir::BasicBlock* callerEntry = caller.blocks.front().get();
+
+    for (const auto& cbb : callee.blocks) {
+      ir::BasicBlock* dstBB = blockMap[cbb.get()];
+      for (const auto& inst : cbb->insts) {
+        if (inst->op == ir::Opcode::Ret) {
+          if (callResult >= 0) {
+            ir::Operand rv = inst->args.empty() ? ir::Operand::makeImm(0) : remapOp(inst->args[0]);
+            retIncoming.push_back({rv, dstBB});
+          }
+          auto br = std::make_unique<ir::Inst>();
+          br->op = ir::Opcode::Br;
+          br->targetTrue = afterBB;
+          dstBB->insts.push_back(std::move(br));
+          continue;
+        }
+
+        auto cloned = std::make_unique<ir::Inst>();
+        cloned->op = inst->op;
+        cloned->type = inst->type;
+        cloned->pred = inst->pred;
+        cloned->callee = inst->callee;
+        cloned->allocSlots = inst->allocSlots;
+        cloned->gepStride = inst->gepStride;
+        cloned->memWidth = inst->memWidth;
+        if (inst->result >= 0) cloned->result = valMap[inst->result].vreg;
+        for (const auto& arg : inst->args) cloned->args.push_back(remapOp(arg));
+        if (inst->targetTrue) cloned->targetTrue = blockMap[inst->targetTrue];
+        if (inst->targetFalse) cloned->targetFalse = blockMap[inst->targetFalse];
+        for (const auto& [v, pbb] : inst->phiIncoming) {
+          cloned->phiIncoming.push_back({remapOp(v), blockMap[pbb]});
+        }
+
+        if (cloned->op == ir::Opcode::Alloca) {
+          // Hoist cloned allocas to caller's entry block
+          auto pos = callerEntry->insts.begin();
+          while (pos != callerEntry->insts.end() && (*pos)->op == ir::Opcode::Alloca) ++pos;
+          callerEntry->insts.insert(pos, std::move(cloned));
+        } else {
+          dstBB->insts.push_back(std::move(cloned));
+        }
+      }
+    }
+
+    // 4. Connect callBB -> clonedEntry
+    auto entryBr = std::make_unique<ir::Inst>();
+    entryBr->op = ir::Opcode::Br;
+    entryBr->targetTrue = blockMap[callee.blocks.front().get()];
+    callBB->insts.push_back(std::move(entryBr));
+
+    // 5. Merge return values into callResult at the top of afterBB
+    if (callResult >= 0 && !retIncoming.empty()) {
+      auto phi = std::make_unique<ir::Inst>();
+      phi->op = ir::Opcode::Phi;
+      phi->type = ir::IRType::I64;
+      phi->result = callResult;
+      phi->phiIncoming = std::move(retIncoming);
+      afterBB->insts.insert(afterBB->insts.begin(), std::move(phi));
+    }
+  }
+
+  size_t maxInsts_;
+};
+
+}  // namespace cc98::opt

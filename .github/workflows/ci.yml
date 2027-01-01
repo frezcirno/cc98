@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (x86-64 + RV64 cross + QEMU)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flex bison g++ gcc-riscv64-linux-gnu qemu-user
+
+      - name: Build scanner, parser, translator
+        run: make clean && make all
+
+      - name: Run full end-to-end test suite (x86-64 + RV64 QEMU)
+        run: make test
+
+      - name: Syntax-check Playground server
+        run: python3 -m py_compile playground/server.py

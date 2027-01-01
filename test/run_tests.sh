@@ -349,6 +349,87 @@ int main() {
 }
 '
 
+# 19. char* byte indexing (i8 load) & char literals
+cat << 'EOF' > "$TMP_DIR/char_str.c"
+int my_strlen(char* s) {
+  int n = 0;
+  while (s[n] != '\0') {
+    n++;
+  }
+  return n;
+}
+
+int main() {
+  char* msg = "hello";
+  if (msg[0] == 'h' && msg[4] == 'o') {
+    return my_strlen(msg);
+  }
+  return 1;
+}
+EOF
+run_case "char_string_indexing" 5 "$TMP_DIR/char_str.c"
+
+# 20. LICM (loop-invariant code motion) & Function Inlining
+run_inline "licm_and_inline" 50 '
+int helper(int a, int b) {
+  return a * b + 1;
+}
+
+int loop_work(int n, int x, int y) {
+  int acc = 0;
+  for (int i = 0; i < n; i++) {
+    int inv = x * y + 3;
+    acc += inv;
+  }
+  return acc;
+}
+
+int main() {
+  return loop_work(5, 2, 3) + helper(2, 2);
+}
+'
+
+# 21. Verify --preprocess (gcc -E) with #define macros
+cat << 'EOF' > "$TMP_DIR/pp_test.c"
+#define BASE 14
+#define TRIPLE(x) ((x) * 3)
+int main() {
+  return TRIPLE(BASE);
+}
+EOF
+if "$TRANSLATOR" -O2 --preprocess -o "$TMP_DIR/pp_test.s" "$TMP_DIR/pp_test.c" && \
+   gcc "$TMP_DIR/pp_test.s" -o "$TMP_DIR/pp_test" && \
+   (set +e; "$TMP_DIR/pp_test"; [ $? -eq 42 ]); then
+  echo "[PASS] preprocess_macros (exit=42)"
+  PASS=$((PASS + 1))
+else
+  echo "[FAIL] preprocess_macros"
+  FAIL=$((FAIL + 1))
+fi
+
+# 22. Verify Inline + LICM actually trigger in -O2 --pass-stats
+cat << 'EOF' > "$TMP_DIR/opt_check.c"
+int add1(int x) { return x + 1; }
+int f(int n, int a, int b) {
+  int s = 0;
+  for (int i = 0; i < n; i++) {
+    s += (a * b + 7) + add1(i);
+  }
+  return s;
+}
+int main() { return f(4, 2, 3); }
+EOF
+"$TRANSLATOR" -O2 --pass-stats --emit-ir "$TMP_DIR/opt_check.c" >/dev/null 2>"$TMP_DIR/opt_stats.err"
+if grep -q "inline:.*(changed)" "$TMP_DIR/opt_stats.err" && \
+   grep -q "licm:.*(changed)" "$TMP_DIR/opt_stats.err"; then
+  echo "[PASS] opt_inline_and_licm_triggered"
+  PASS=$((PASS + 1))
+else
+  echo "[FAIL] opt_inline_and_licm_triggered"
+  cat "$TMP_DIR/opt_stats.err"
+  FAIL=$((FAIL + 1))
+fi
+
 echo "----------------------------------------"
 echo "Passed: $PASS, Failed: $FAIL"
 [ "$FAIL" -eq 0 ]

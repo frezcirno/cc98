@@ -1,17 +1,22 @@
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <getopt.h>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "ast.hpp"
 #include "const_fold_dce.hpp"
 #include "gvn.hpp"
+#include "inline.hpp"
 #include "ir.hpp"
 #include "irgen.hpp"
 #include "json_export.hpp"
+#include "licm.hpp"
 #include "mem2reg.hpp"
 #include "parser.tab.hpp"
 #include "pass.hpp"
@@ -26,6 +31,7 @@ static void printUsage(const char* prog) {
             << "  -o <file>              Write output to <file>\n"
             << "  -O0 | -O1 | -O2        Optimization level (default: -O0)\n"
             << "  --target=x86_64|rv64   Target architecture (default: x86_64)\n"
+            << "  --preprocess           Run `gcc -E -P` preprocessor before parsing\n"
             << "  --emit-ir              Emit textual SSA IR\n"
             << "  --emit-cfg             Emit Graphviz .dot control flow graph\n"
             << "  --emit-json            Emit full pipeline trace as JSON (passes, CFG, regalloc, asm)\n"
@@ -51,6 +57,7 @@ int main(int argc, char** argv) {
   bool emitIR = false;
   bool emitCFG = false;
   bool emitJSON = false;
+  bool preprocess = false;
   bool printAfterAll = false;
   bool passStats = false;
   bool dumpRegAlloc = false;
@@ -63,6 +70,7 @@ int main(int argc, char** argv) {
       {"target", required_argument, nullptr, 1005},
       {"dump-regalloc", no_argument, nullptr, 1006},
       {"emit-json", no_argument, nullptr, 1007},
+      {"preprocess", no_argument, nullptr, 1008},
       {"help", no_argument, nullptr, 'h'},
       {nullptr, 0, nullptr, 0},
   };
@@ -97,6 +105,9 @@ int main(int argc, char** argv) {
       case 1007:
         emitJSON = true;
         break;
+      case 1008:
+        preprocess = true;
+        break;
       case 'h':
       default:
         printUsage(argv[0]);
@@ -113,9 +124,20 @@ int main(int argc, char** argv) {
     return 1;
   }
   const char* inputFile = argv[optind];
+  std::string preprocessedPath;
+  if (preprocess) {
+    preprocessedPath = "/tmp/cc98_pp_" + std::to_string(getpid()) + ".c";
+    std::string cmd = "gcc -E -P -x c \"" + std::string(inputFile) + "\" -o \"" + preprocessedPath + "\"";
+    if (std::system(cmd.c_str()) != 0) {
+      std::cerr << "Preprocessor (gcc -E) failed\n";
+      return 1;
+    }
+    inputFile = preprocessedPath.c_str();
+  }
 
   TranslationUnit* root = nullptr;
   int res = parse(inputFile, &root);
+  if (!preprocessedPath.empty()) std::remove(preprocessedPath.c_str());
   if (res != 0) {
     std::cerr << "Parse error\n";
     return res;
@@ -149,7 +171,12 @@ int main(int argc, char** argv) {
     pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
 
     if (optLevel >= 2) {
+      pm.addPass(std::make_unique<cc98::opt::InlinePass>());
+      pm.addPass(std::make_unique<cc98::opt::Mem2RegPass>());
+      pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
+      pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
       pm.addPass(std::make_unique<cc98::opt::GVNPass>());
+      pm.addPass(std::make_unique<cc98::opt::LICMPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());

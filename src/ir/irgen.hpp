@@ -554,7 +554,7 @@ class IRGen {
     if (auto* idx = dyn_cast<PostfixExpressionIndexOp>(e)) {
       LValInfo lv = genLValue(idx);
       if (lv.type && (lv.type->is_array() || lv.type->getKind() == Type::TY_STRUCT)) return lv.addr;
-      return builder_.emitLoad(lv.addr);
+      return builder_.emitLoad(lv.addr, sema_.memWidthBytes(lv.type));
     }
     if (auto* ce = dyn_cast<CastExpression>(e)) {
       return genExpr(ce->expr);
@@ -643,12 +643,13 @@ class IRGen {
     }
     if (auto* assign = dyn_cast<AssignmentExpression>(e)) {
       LValInfo lv = genLValue(assign->lhs);
+      int w = sema_.memWidthBytes(lv.type);
       Operand rhs = genExpr(assign->rhs);
       if (assign->op == AssignmentExpression::ASSIGN) {
-        builder_.emitStore(rhs, lv.addr);
+        builder_.emitStore(rhs, lv.addr, w);
         return rhs;
       }
-      Operand cur = builder_.emitLoad(lv.addr);
+      Operand cur = builder_.emitLoad(lv.addr, w);
       Opcode op = Opcode::Add;
       switch (assign->op) {
         case AssignmentExpression::ADD_ASSIGN: op = Opcode::Add; break;
@@ -664,7 +665,7 @@ class IRGen {
         default: break;
       }
       Operand res = builder_.emitBinary(op, cur, rhs);
-      builder_.emitStore(res, lv.addr);
+      builder_.emitStore(res, lv.addr, w);
       return res;
     }
     if (auto* bin = dyn_cast<ArithmeticExpression>(e)) {

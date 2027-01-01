@@ -83,8 +83,16 @@ class Sema {
   int elementStrideBytes(Type* ty) const {
     if (!ty) return 8;
     if (ty->is_array() || ty->is_pointer()) {
-      return typeSlots(ty->getBaseTy()) * 8;
+      Type* base = ty->getBaseTy();
+      if (base && (base->getKind() == Type::TY_CHAR || base->getKind() == Type::TY_BOOL)) return 1;
+      return typeSlots(base) * 8;
     }
+    return 8;
+  }
+
+  int memWidthBytes(Type* ty) const {
+    if (!ty) return 8;
+    if (ty->getKind() == Type::TY_CHAR || ty->getKind() == Type::TY_BOOL) return 1;
     return 8;
   }
 

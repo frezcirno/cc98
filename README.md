@@ -83,20 +83,22 @@ make test
 | :--- | :--- |
 | `src/frontend/` | Flex lexer (`lexer.l`), Bison C11 grammar (`parser.ypp` with `typedef` tracking), AST (`ast.hpp`, `ast_printer.hpp`), type system (`type.hpp`), and `Sema` (`sema.hpp`: struct layouts, typedefs, const eval) |
 | `src/ir/` | SSA-ready IR (`ir.hpp`/`ir.cpp`), `AST -> IR` lowering (`irgen.hpp`), CFG `.dot` & JSON trace exporter (`json_export.hpp`), and `IRVerifier` |
-| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SimplifyCFG`, `ConstFoldDCE`, `GVN`, and `PhiElim` |
-| `src/backend/` | Liveness Analysis & Linear Scan RegAlloc (`regalloc.hpp`), x86-64 backend (`x86_64/codegen.hpp`), and RISC-V 64 backend (`rv64/codegen.hpp`) |
-| `tools/` | `scanner`, `parser`, and `translator` CLI drivers |
+| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp`), Function Inlining (`inline.hpp`), and `PhiElim` |
+| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp`), x86-64 backend (`x86_64/codegen.hpp`), and RISC-V 64 backend (`rv64/codegen.hpp`) with branch fusion & fallthrough elimination |
+| `tools/` | `scanner`, `parser`, and `translator` CLI drivers (supports `--preprocess` via `gcc -E`) |
 | `playground/` | Zero-dependency interactive Compiler Playground (`server.py` + `index.html`) |
 | `docs/` | Architecture and IR specification (`docs/architecture.md`) |
-| `test/` | Sample `.cmm` inputs and `run_tests.sh` end-to-end test suite (34 checks) |
+| `test/` | Sample `.cmm` inputs and `run_tests.sh` end-to-end test suite (40 checks, x86-64 + optional QEMU RV64) |
+| `.github/workflows/` | GitHub Actions CI running full x86-64 + QEMU RV64 test suite on every push/PR |
 
 ## Feature Status
 
 ### Implemented & Verified End-to-End (C99 Core Subset)
-- **Literals & Arithmetic**: Decimal/hex/octal integer constants, string literals (`.rodata` `.asciz`, callable with libc `printf`), `+`, `-`, `*`, `/`, `%`, unary `-`/`!`/`~`, bitwise `&`/`|`/`^`, shifts `<<`/`>>`, compound assignments (`+=`, `-=`, etc.), prefix/postfix `++`/`--`
+- **Literals & Arithmetic**: Decimal/hex/octal integer constants, character literals (`'a'`, `'\n'`, `'\0'`), string literals (`.rodata` `.asciz`, callable with libc `printf`), `+`, `-`, `*`, `/`, `%`, unary `-`/`!`/`~`, bitwise `&`/`|`/`^`, shifts `<<`/`>>`, compound assignments (`+=`, `-=`, etc.), prefix/postfix `++`/`--`
+- **Preprocessing**: `--preprocess` runs `gcc -E -P` before parsing (`#define`, `#include`, etc.)
 - **Comparisons & Logic**: `<`, `>`, `<=`, `>=`, `==`, `!=`, short-circuit `&&` / `||`, ternary `?:`
 - **Control Flow**: `if`/`else`, `switch`/`case`/`default` (with fallthrough & `break`), `while`, `do-while`, `for` (with `break`/`continue`), `goto`/labels, `return`, nested block scopes
-- **Types, Functions & Data**: `struct` layout & `.`/`->` member access, `typedef`, System V AMD64 & RV64 LP64 ABI calls (register + stack arguments, recursion, external libc calls), 1D/2D arrays & array parameter decay, global variables, pointers (`&x`, `*p`, `*p = val`)
-- **SSA Middle-End (`src/opt/`)**: Cooper-Harvey-Kennedy Dominator Tree + Dominance Frontier, `mem2reg` SSA construction (with address-taken escape detection), `SimplifyCFG`, `ConstFoldDCE` (constant folding, algebraic identities, trivial phi & copy propagation, DCE), Dominator-scoped `GVN` (with commutativity normalization), `PhiElim` (critical edge splitting + cycle-safe parallel copy lowering), `PassManager` (`-O0/-O1/-O2`, `--print-after-all`, `--pass-stats`)
-- **Register Allocation & Multi-Target (`src/backend/`)**: Iterative Liveness Analysis, Linear Scan Register Allocation with stack spilling (`--dump-regalloc`), direct physical-register instruction emission for **x86-64** (`%rbx/%r12-%r15`) and **RISC-V 64** (`--target=rv64`, `s1-s11`)
+- **Types, Functions & Data**: `char*` byte-indexed `i8` loads/stores (`movsbq`/`movb`, `lb`/`sb`), `struct` layout & `.`/`->` member access, `typedef`, System V AMD64 & RV64 LP64 ABI calls (register + stack arguments, recursion, external libc calls), 1D/2D arrays & array parameter decay, global variables, pointers (`&x`, `*p`, `*p = val`)
+- **SSA Middle-End (`src/opt/`)**: Cooper-Harvey-Kennedy Dominator Tree + Dominance Frontier, `mem2reg` SSA construction (with address-taken escape detection), `InlinePass` (small non-recursive helper inlining), `LICMPass` (natural loop detection + loop-invariant hoisting), `SimplifyCFG`, `ConstFoldDCE`, Dominator-scoped `GVN`, `PhiElim`, `PassManager` (`-O0/-O1/-O2`, `--print-after-all`, `--pass-stats`)
+- **Register Allocation & Multi-Target (`src/backend/`)**: Iterative Liveness Analysis, Linear Scan Register Allocation with separate caller-saved & callee-saved pools (`crossesCall`-aware) and stack spilling (`--dump-regalloc`), fused compare-and-branch (`cmp + jcc` / `blt..bne`), fallthrough jump elimination, and direct physical-register instruction emission for **x86-64** (`%r10-%r11`, `%rbx/%r12-%r15`) and **RISC-V 64** (`--target=rv64`, `t3-t6`, `s1-s11`)
 - **Observability & Interactive Playground (`playground/`)**: `--emit-json` full-pipeline trace exporter + zero-dependency web Playground (`make playground`) featuring Pass-by-Pass SSA IR diff, interactive SVG CFG graph, Live Intervals Gantt chart, target assembly viewer, and native x86-64 execution

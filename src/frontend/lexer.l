@@ -18,6 +18,25 @@
 
     #define LOAD_STR yylval->stringValue = strdup(yytext)
     #define LOAD_INT yylval->iVal = strtol(yytext, NULL, 0)
+    #define LOAD_CHAR do { \
+        const char* p = yytext; \
+        while (*p && *p != '\'') ++p; \
+        if (*p == '\'') ++p; \
+        if (*p == '\\') { \
+            ++p; \
+            switch (*p) { \
+                case 'n': yylval->iVal = '\n'; break; \
+                case 't': yylval->iVal = '\t'; break; \
+                case 'r': yylval->iVal = '\r'; break; \
+                case '0': yylval->iVal = '\0'; break; \
+                case '\\': yylval->iVal = '\\'; break; \
+                case '\'': yylval->iVal = '\''; break; \
+                default: yylval->iVal = (unsigned char)*p; break; \
+            } \
+        } else { \
+            yylval->iVal = (unsigned char)*p; \
+        } \
+    } while (0)
     #define LOAD_FLOAT yylval->fVal = strtod(yytext, NULL)
 %}
 
@@ -135,7 +154,7 @@ done:
 {hex}                                   { LOAD_INT; return I_CONSTANT; }
 {decimal}                               { LOAD_INT; return I_CONSTANT; }
 {octal}                                 { LOAD_INT; return I_CONSTANT; }
-{char}                                  { LOAD_INT; return I_CONSTANT; }
+{char}                                  { LOAD_CHAR; return I_CONSTANT; }
 {float1} |
 {float2} |
 {floatp1} |

@@ -108,6 +108,7 @@ struct Inst {
   std::string callee;      // for Call
   int allocSlots = 1;      // for Alloca (number of 8-byte slots)
   int gepStride = 8;       // for Gep (bytes per index step)
+  int memWidth = 8;        // for Load / Store (1 = i8, 4 = i32, 8 = i64)
 
   BasicBlock* targetTrue = nullptr;   // for Br / CondBr
   BasicBlock* targetFalse = nullptr;  // for CondBr
@@ -221,22 +222,24 @@ class IRBuilder {
     return Operand::makeVReg(id);
   }
 
-  Operand emitLoad(Operand ptr) {
+  Operand emitLoad(Operand ptr, int width = 8) {
     auto inst = std::make_unique<Inst>();
     inst->op = Opcode::Load;
     inst->type = IRType::I64;
     inst->result = fn_->allocVReg();
     inst->args = {std::move(ptr)};
+    inst->memWidth = width;
     int id = inst->result;
     bb_->insts.push_back(std::move(inst));
     return Operand::makeVReg(id);
   }
 
-  void emitStore(Operand val, Operand ptr) {
+  void emitStore(Operand val, Operand ptr, int width = 8) {
     auto inst = std::make_unique<Inst>();
     inst->op = Opcode::Store;
     inst->type = IRType::Void;
     inst->args = {std::move(val), std::move(ptr)};
+    inst->memWidth = width;
     bb_->insts.push_back(std::move(inst));
   }
 

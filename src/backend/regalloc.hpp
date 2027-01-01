@@ -23,16 +23,19 @@ struct RegAllocResult {
   std::vector<LiveInterval> intervals;
   std::unordered_map<int, int> regOf;  // vreg -> physical register index [0, numRegs)
   std::unordered_set<int> spilled;     // vregs spilled to stack
-  std::set<int> usedRegs;              // physical register indices actually used
+  std::set<int> usedRegs;              // all physical register indices used
+  std::set<int> usedCalleeRegs;        // subset in [numCallerSaved, numRegs)
 };
 
 class LinearScanAllocator {
  public:
-  static RegAllocResult allocate(const ir::Function& fn, int numRegs) {
+  // Registers [0, numCallerSaved) are caller-saved (cannot hold values across Call).
+  // Registers [numCallerSaved, numCallerSaved + numCalleeSaved) are callee-saved.
+  static RegAllocResult allocate(const ir::Function& fn, int numCallerSaved, int numCalleeSaved) {
     RegAllocResult res;
     if (fn.blocks.empty()) return res;
+    const int numRegs = numCallerSaved + numCalleeSaved;
 
-    // Identify alloca vregs (compile-time stack addresses, not allocated to registers)
     std::unordered_set<int> allocaVRegs;
     for (const auto& bb : fn.blocks) {
       for (const auto& inst : bb->insts) {
@@ -42,7 +45,7 @@ class LinearScanAllocator {
       }
     }
 
-    // 1. Assign sequential program points to instructions and record Call positions
+    // 1. Sequential program points & Call positions
     std::unordered_map<const ir::BasicBlock*, int> bbStart, bbEnd;
     std::vector<int> callPositions;
     int curPos = 0;
@@ -55,7 +58,7 @@ class LinearScanAllocator {
       bbEnd[bb.get()] = curPos > bbStart[bb.get()] ? curPos - 1 : curPos;
     }
 
-    // 2. Compute per-block Use and Def sets
+    // 2. Per-block Use / Def
     std::unordered_map<const ir::BasicBlock*, std::unordered_set<int>> useSet, defSet;
     for (const auto& bb : fn.blocks) {
       auto& u = useSet[bb.get()];
@@ -72,7 +75,7 @@ class LinearScanAllocator {
       }
     }
 
-    // 3. Backward iterative liveness analysis
+    // 3. Backward iterative liveness
     std::unordered_map<const ir::BasicBlock*, std::unordered_set<int>> liveIn, liveOut;
     bool changed = true;
     while (changed) {
@@ -95,7 +98,7 @@ class LinearScanAllocator {
       }
     }
 
-    // 4. Build LiveIntervals for each non-alloca vreg
+    // 4. Build LiveIntervals
     std::unordered_map<int, LiveInterval> intervalMap;
     auto touch = [&](int vreg, int pos) {
       if (vreg < 0 || allocaVRegs.count(vreg)) return;
@@ -105,17 +108,12 @@ class LinearScanAllocator {
       if (pos > iv.end) iv.end = pos;
     };
 
-    // Parameters are live at entry (-1)
-    for (const auto& p : fn.params) {
-      touch(p.vreg, -1);
-    }
+    for (const auto& p : fn.params) touch(p.vreg, -1);
 
     for (const auto& bb : fn.blocks) {
       int bStart = bbStart[bb.get()];
       int bEnd = bbEnd[bb.get()];
-      for (int v : liveIn[bb.get()]) {
-        touch(v, bStart);
-      }
+      for (int v : liveIn[bb.get()]) touch(v, bStart);
       for (int v : liveOut[bb.get()]) {
         touch(v, bStart);
         touch(v, bEnd);
@@ -146,9 +144,10 @@ class LinearScanAllocator {
                 return a.vreg < b.vreg;
               });
 
-    // 5. Linear Scan Register Allocation
-    std::vector<int> freeRegs;
-    for (int r = numRegs - 1; r >= 0; --r) freeRegs.push_back(r);
+    // 5. Linear Scan with separate caller-saved and callee-saved free pools
+    std::vector<int> freeCaller, freeCallee;
+    for (int r = numCallerSaved - 1; r >= 0; --r) freeCaller.push_back(r);
+    for (int r = numRegs - 1; r >= numCallerSaved; --r) freeCallee.push_back(r);
 
     struct ActiveEntry {
       int vreg;
@@ -162,38 +161,62 @@ class LinearScanAllocator {
                 [](const ActiveEntry& a, const ActiveEntry& b) { return a.end < b.end; });
     };
 
+    auto recordReg = [&](int vreg, int reg) {
+      res.regOf[vreg] = reg;
+      res.usedRegs.insert(reg);
+      if (reg >= numCallerSaved) res.usedCalleeRegs.insert(reg);
+    };
+
     for (const auto& cur : res.intervals) {
       // Expire old intervals
       active.erase(
           std::remove_if(active.begin(), active.end(),
                          [&](const ActiveEntry& e) {
                            if (e.end < cur.start) {
-                             freeRegs.push_back(e.reg);
+                             if (e.reg < numCallerSaved)
+                               freeCaller.push_back(e.reg);
+                             else
+                               freeCallee.push_back(e.reg);
                              return true;
                            }
                            return false;
                          }),
           active.end());
 
-      if (!freeRegs.empty()) {
-        int r = freeRegs.back();
-        freeRegs.pop_back();
-        res.regOf[cur.vreg] = r;
-        res.usedRegs.insert(r);
-        active.push_back({cur.vreg, cur.end, r});
-        sortActive();
-      } else if (!active.empty() && active.back().end > cur.end) {
-        // Spill the active interval ending farthest in the future
-        ActiveEntry victim = active.back();
-        active.pop_back();
-        res.regOf.erase(victim.vreg);
-        res.spilled.insert(victim.vreg);
-        res.regOf[cur.vreg] = victim.reg;
-        res.usedRegs.insert(victim.reg);
-        active.push_back({cur.vreg, cur.end, victim.reg});
+      int chosen = -1;
+      if (!cur.crossesCall && !freeCaller.empty()) {
+        chosen = freeCaller.back();
+        freeCaller.pop_back();
+      } else if (!freeCallee.empty()) {
+        chosen = freeCallee.back();
+        freeCallee.pop_back();
+      }
+
+      if (chosen >= 0) {
+        recordReg(cur.vreg, chosen);
+        active.push_back({cur.vreg, cur.end, chosen});
         sortActive();
       } else {
-        res.spilled.insert(cur.vreg);
+        // Find the farthest-ending compatible active victim to spill
+        int victimIdx = -1;
+        for (int i = static_cast<int>(active.size()) - 1; i >= 0; --i) {
+          if (cur.crossesCall && active[i].reg < numCallerSaved) continue;
+          if (active[i].end > cur.end) {
+            victimIdx = i;
+          }
+          break;
+        }
+        if (victimIdx >= 0) {
+          ActiveEntry victim = active[victimIdx];
+          active.erase(active.begin() + victimIdx);
+          res.regOf.erase(victim.vreg);
+          res.spilled.insert(victim.vreg);
+          recordReg(cur.vreg, victim.reg);
+          active.push_back({cur.vreg, cur.end, victim.reg});
+          sortActive();
+        } else {
+          res.spilled.insert(cur.vreg);
+        }
       }
     }
 
@@ -203,7 +226,8 @@ class LinearScanAllocator {
   static void dump(const ir::Function& fn, const RegAllocResult& res,
                    const char* const* regNames, std::ostream& os) {
     os << "=== RegAlloc @" << fn.name << " (" << res.regOf.size() << " in regs, "
-       << res.spilled.size() << " spilled) ===\n";
+       << res.spilled.size() << " spilled, " << res.usedCalleeRegs.size()
+       << " callee-saved) ===\n";
     for (const auto& iv : res.intervals) {
       os << "  %" << iv.vreg << " [" << iv.start << ", " << iv.end << "]";
       if (iv.crossesCall) os << " (crosses-call)";

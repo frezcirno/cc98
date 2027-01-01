@@ -101,6 +101,18 @@ struct DomTree {
   }
 
   bool isReachable(ir::BasicBlock* bb) const { return rpoIndex.count(bb) > 0; }
+
+  // Returns true if block `a` dominates block `b`
+  bool dominates(ir::BasicBlock* a, ir::BasicBlock* b) const {
+    if (!a || !b || !idom.count(b)) return false;
+    ir::BasicBlock* cur = b;
+    while (cur != a) {
+      auto it = idom.find(cur);
+      if (it == idom.end() || it->second == cur) return false;
+      cur = it->second;
+    }
+    return true;
+  }
 };
 
 }  // namespace cc98::opt

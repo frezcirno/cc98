@@ -16,9 +16,12 @@ namespace cc98::backend::rv64 {
 // RISC-V 64 (RV64GC, LP64 ABI) Code Generator with Linear Scan Register Allocation
 class RV64CodeGen {
  public:
-  static constexpr int kNumAllocRegs = 11;
+  static constexpr int kNumCallerSaved = 4;
+  static constexpr int kNumCalleeSaved = 11;
+  static constexpr int kNumAllocRegs = kNumCallerSaved + kNumCalleeSaved;
   static constexpr const char* kAllocRegs[kNumAllocRegs] = {
-      "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+      "t3", "t4", "t5", "t6",                                            // caller-saved (non-arg)
+      "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11" // callee-saved
   };
 
   void setDumpRegAlloc(bool v) { dumpRegAlloc_ = v; }
@@ -103,13 +106,13 @@ class RV64CodeGen {
   }
 
   void emitFunction(const ir::Function& fn, std::ostream& os) {
-    ra_ = LinearScanAllocator::allocate(fn, kNumAllocRegs);
+    ra_ = LinearScanAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
     allRegAlloc_.push_back({fn.name, ra_});
     if (dumpRegAlloc_) {
       LinearScanAllocator::dump(fn, ra_, kAllocRegs, std::cerr);
     }
 
-    savedRegs_.assign(ra_.usedRegs.begin(), ra_.usedRegs.end());
+    savedRegs_.assign(ra_.usedCalleeRegs.begin(), ra_.usedCalleeRegs.end());
     spillOffset_.clear();
     allocaOffset_.clear();
 
@@ -179,13 +182,52 @@ class RV64CodeGen {
       }
     }
 
+    std::unordered_map<int, int> useCount;
     for (const auto& bb : fn.blocks) {
-      os << labelOf(fn, bb.get()) << ":\n";
       for (const auto& inst : bb->insts) {
-        emitInst(fn, *inst, os);
+        for (const auto& arg : inst->args) {
+          if (arg.isVReg()) useCount[arg.vreg]++;
+        }
+      }
+    }
+
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+      const auto& bb = fn.blocks[bi];
+      const ir::BasicBlock* nextBB = (bi + 1 < fn.blocks.size()) ? fn.blocks[bi + 1].get() : nullptr;
+      os << labelOf(fn, bb.get()) << ":\n";
+      const size_t n = bb->insts.size();
+      for (size_t i = 0; i < n; ++i) {
+        if (i + 2 == n && bb->insts[i]->op == ir::Opcode::ICmp &&
+            bb->insts[i + 1]->op == ir::Opcode::CondBr &&
+            bb->insts[i + 1]->args[0].isVReg() &&
+            bb->insts[i + 1]->args[0].vreg == bb->insts[i]->result &&
+            useCount[bb->insts[i]->result] == 1) {
+          emitFusedCmpBr(fn, *bb->insts[i], *bb->insts[i + 1], nextBB, os);
+          break;
+        }
+        emitInst(fn, *bb->insts[i], nextBB, os);
       }
     }
     os << "\n";
+  }
+
+  void emitFusedCmpBr(const ir::Function& fn, const ir::Inst& cmp, const ir::Inst& br,
+                      const ir::BasicBlock* nextBB, std::ostream& os) {
+    const char* r0 = resolveSrc(cmp.args[0], "t0", os);
+    const char* r1 = resolveSrc(cmp.args[1], "t1", os);
+    const char* bcc = "beq";
+    switch (cmp.pred) {
+      case ir::ICmpPred::LT: bcc = "blt"; break;
+      case ir::ICmpPred::LE: bcc = "ble"; break;
+      case ir::ICmpPred::GT: bcc = "bgt"; break;
+      case ir::ICmpPred::GE: bcc = "bge"; break;
+      case ir::ICmpPred::EQ: bcc = "beq"; break;
+      case ir::ICmpPred::NE: bcc = "bne"; break;
+    }
+    os << "  " << bcc << " " << r0 << ", " << r1 << ", " << labelOf(fn, br.targetTrue) << "\n";
+    if (br.targetFalse != nextBB) {
+      os << "  j " << labelOf(fn, br.targetFalse) << "\n";
+    }
   }
 
   std::string labelOf(const ir::Function& fn, const ir::BasicBlock* bb) const {
@@ -256,21 +298,24 @@ class RV64CodeGen {
     finishDst(inst.result, rd, os);
   }
 
-  void emitInst(const ir::Function& fn, const ir::Inst& inst, std::ostream& os) {
+  void emitInst(const ir::Function& fn, const ir::Inst& inst,
+                const ir::BasicBlock* nextBB, std::ostream& os) {
     switch (inst.op) {
       case ir::Opcode::Alloca:
         break;
       case ir::Opcode::Load: {
         const char* p = resolveSrc(inst.args[0], "t0", os);
         const char* rd = resolveDst(inst.result);
-        os << "  ld " << rd << ", 0(" << p << ")\n";
+        const char* mnem = inst.memWidth == 1 ? "lb" : (inst.memWidth == 4 ? "lw" : "ld");
+        os << "  " << mnem << " " << rd << ", 0(" << p << ")\n";
         finishDst(inst.result, rd, os);
         break;
       }
       case ir::Opcode::Store: {
         const char* v = resolveSrc(inst.args[0], "t0", os);
         const char* p = resolveSrc(inst.args[1], "t1", os);
-        os << "  sd " << v << ", 0(" << p << ")\n";
+        const char* mnem = inst.memWidth == 1 ? "sb" : (inst.memWidth == 4 ? "sw" : "sd");
+        os << "  " << mnem << " " << v << ", 0(" << p << ")\n";
         break;
       }
       case ir::Opcode::Gep: {
@@ -368,12 +413,16 @@ class RV64CodeGen {
         break;
       }
       case ir::Opcode::Br:
-        os << "  j " << labelOf(fn, inst.targetTrue) << "\n";
+        if (inst.targetTrue != nextBB) {
+          os << "  j " << labelOf(fn, inst.targetTrue) << "\n";
+        }
         break;
       case ir::Opcode::CondBr: {
         const char* c = resolveSrc(inst.args[0], "t0", os);
         os << "  bnez " << c << ", " << labelOf(fn, inst.targetTrue) << "\n";
-        os << "  j " << labelOf(fn, inst.targetFalse) << "\n";
+        if (inst.targetFalse != nextBB) {
+          os << "  j " << labelOf(fn, inst.targetFalse) << "\n";
+        }
         break;
       }
       case ir::Opcode::Ret:

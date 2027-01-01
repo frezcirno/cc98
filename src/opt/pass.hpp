@@ -14,7 +14,18 @@ class Pass {
  public:
   virtual ~Pass() = default;
   virtual const char* name() const = 0;
-  virtual bool run(ir::Function& fn) = 0;
+  virtual bool run(ir::Function& fn) { return false; }
+  virtual bool runModule(ir::Module& mod) {
+    bool changed = false;
+    for (auto& fn : mod.functions) {
+      if (fn->isDecl) continue;
+      if (run(*fn)) {
+        changed = true;
+        fn->rebuildCFG();
+      }
+    }
+    return changed;
+  }
 };
 
 struct PassRecord {
@@ -41,14 +52,7 @@ class PassManager {
 
     for (auto& pass : passes_) {
       size_t before = countInsts(mod);
-      bool changed = false;
-      for (auto& fn : mod.functions) {
-        if (fn->isDecl) continue;
-        if (pass->run(*fn)) {
-          changed = true;
-          fn->rebuildCFG();
-        }
-      }
+      bool changed = pass->runModule(mod);
       size_t after = countInsts(mod);
       std::string snap;
       if (captureSnapshots_) {

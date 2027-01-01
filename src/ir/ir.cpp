@@ -101,10 +101,14 @@ std::string formatInst(const Inst& inst) {
       os << "alloca i64, " << inst.allocSlots;
       break;
     case Opcode::Load:
-      os << "load " << formatOperand(inst.args[0]);
+      os << "load";
+      if (inst.memWidth != 8) os << ".i" << (inst.memWidth * 8);
+      os << " " << formatOperand(inst.args[0]);
       break;
     case Opcode::Store:
-      os << "store " << formatOperand(inst.args[0]) << ", " << formatOperand(inst.args[1]);
+      os << "store";
+      if (inst.memWidth != 8) os << ".i" << (inst.memWidth * 8);
+      os << " " << formatOperand(inst.args[0]) << ", " << formatOperand(inst.args[1]);
       break;
     case Opcode::Gep:
       os << "gep " << formatOperand(inst.args[0]) << ", " << formatOperand(inst.args[1])
