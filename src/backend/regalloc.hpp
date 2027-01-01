@@ -189,11 +189,11 @@ class LinearScanAllocator {
     };
 
     for (const auto& cur : res.intervals) {
-      // Expire old intervals
+      // Expire old intervals (e.end <= cur.start allows in-place reuse of dying operand regs)
       active.erase(
           std::remove_if(active.begin(), active.end(),
                          [&](const ActiveEntry& e) {
-                           if (e.end < cur.start) {
+                           if (e.end <= cur.start) {
                              if (e.reg < numCallerSaved)
                                freeCaller.push_back(e.reg);
                              else

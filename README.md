@@ -83,8 +83,8 @@ make test
 | :--- | :--- |
 | `src/frontend/` | Flex lexer (`lexer.l`), Bison C11 grammar (`parser.ypp` with `typedef` tracking), AST (`ast.hpp`, `ast_printer.hpp`), type system (`type.hpp`), and `Sema` (`sema.hpp`: struct layouts, typedefs, const eval) |
 | `src/ir/` | SSA-ready IR (`ir.hpp`/`ir.cpp`), `AST -> IR` lowering (`irgen.hpp`), CFG `.dot` & JSON trace exporter (`json_export.hpp`), and `IRVerifier` |
-| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SCCP` (`sccp.hpp`), `MemOpt` (`mem_opt.hpp`: store-to-load forwarding & DSE), `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp`), Function Inlining (`inline.hpp`), and `PhiElim` |
-| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp`), x86-64 backend (`x86_64/codegen.hpp`: frameless leaf, `leaq` GEP, branch fusion), and RISC-V 64 backend (`rv64/codegen.hpp`: 12-bit imm ops, frameless leaf, fused branches) |
+| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SCCP` (`sccp.hpp`), `MemOpt` (`mem_opt.hpp`: store-to-load forwarding & DSE), `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp` with pure-function call hoisting), `LoopRotate` (`loop_rotate.hpp`), Function Inlining (`inline.hpp`), and `PhiElim` |
+| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp` with in-place reuse & Copy coalescing), x86-64 backend (`x86_64/codegen.hpp`: 11-reg leaf pool, frameless leaf, `leaq` GEP, branch fusion/inversion, peephole), and RISC-V 64 backend (`rv64/codegen.hpp`: 12-bit imm ops, frameless leaf, fused/inverted branches) |
 | `tools/` | `scanner`, `parser`, and `translator` CLI drivers (supports `--preprocess` via `gcc -E`) |
 | `playground/` | Zero-dependency interactive Compiler Playground (`server.py` + `index.html`) |
 | `bench/` | Automated x86-64 benchmark suite comparing `cc98 -O0/-O2` vs `gcc -O0/-O1` (`make bench`) |
@@ -96,9 +96,9 @@ make test
 
 | Benchmark | cc98 -O0 | cc98 -O2 | gcc -O0 | gcc -O1 |
 | :--- | :--- | :--- | :--- | :--- |
-| `fib35` | 51 ins / 47.0ms | **41 ins / 26.5ms** | 41 ins / 31.4ms | 35 ins / 26.8ms |
-| `primes` | 103 ins / 3.3ms | **102 ins / 3.2ms** | 56 ins / 3.3ms | 49 ins / 2.7ms |
-| `loop_licm` | 130 ins / 14.3ms | **120 ins / 6.7ms** | 54 ins / 11.1ms | 37 ins / 0.4ms |
+| `fib35` | 49 ins / 46.0ms | **41 ins / 26.8ms** | 41 ins / 34.2ms | 35 ins / 26.6ms |
+| `primes` | 94 ins / 3.4ms | **82 ins / 3.5ms** | 56 ins / 2.9ms | 49 ins / 2.8ms |
+| `loop_licm` | 125 ins / 15.3ms | **121 ins / 0.4ms** | 54 ins / 10.4ms | 37 ins / 0.5ms |
 
 ## Feature Status
 

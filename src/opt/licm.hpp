@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <queue>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -10,26 +11,69 @@
 
 namespace cc98::opt {
 
-// Natural Loop Detection + Loop-Invariant Code Motion (LICM)
+// Natural Loop Detection + Pure Function Analysis + Loop-Invariant Code Motion (LICM)
 class LICMPass : public Pass {
  public:
   const char* name() const override { return "licm"; }
 
-  bool run(ir::Function& fn) override {
+  bool runModule(ir::Module& mod) override {
+    // 1. Identify pure functions (no Load/Store/Alloca and only call other pure functions)
+    std::unordered_set<std::string> pureFuncs;
+    for (const auto& fn : mod.functions) {
+      if (!fn->isDecl) pureFuncs.insert(fn->name);
+    }
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const auto& fn : mod.functions) {
+        if (!pureFuncs.count(fn->name)) continue;
+        bool isPure = true;
+        for (const auto& bb : fn->blocks) {
+          for (const auto& inst : bb->insts) {
+            if (inst->op == ir::Opcode::Load || inst->op == ir::Opcode::Store ||
+                inst->op == ir::Opcode::Alloca) {
+              isPure = false;
+              break;
+            }
+            if (inst->op == ir::Opcode::Call && !pureFuncs.count(inst->callee)) {
+              isPure = false;
+              break;
+            }
+          }
+          if (!isPure) break;
+        }
+        if (!isPure) {
+          pureFuncs.erase(fn->name);
+          changed = true;
+        }
+      }
+    }
+
+    bool anyHoisted = false;
+    for (auto& fn : mod.functions) {
+      if (fn->isDecl) continue;
+      if (runOnFunction(*fn, pureFuncs)) {
+        fn->rebuildCFG();
+        anyHoisted = true;
+      }
+    }
+    return anyHoisted;
+  }
+
+ private:
+  bool runOnFunction(ir::Function& fn, const std::unordered_set<std::string>& pureFuncs) {
     if (fn.blocks.empty()) return false;
     DomTree dom;
     dom.build(fn);
 
     bool anyChanged = false;
 
-    // 1. Discover natural loops via back-edges (tail -> header where header dominates tail)
     for (auto& tailPtr : fn.blocks) {
       ir::BasicBlock* tail = tailPtr.get();
       if (!dom.isReachable(tail)) continue;
       for (ir::BasicBlock* header : tail->succs) {
         if (!dom.dominates(header, tail)) continue;
 
-        // Collect natural loop body by reverse BFS from tail to header
         std::unordered_set<ir::BasicBlock*> loopBlocks;
         loopBlocks.insert(header);
         if (loopBlocks.insert(tail).second) {
@@ -44,7 +88,6 @@ class LICMPass : public Pass {
           }
         }
 
-        // Find unique outside preheader ending in unconditional Br header
         ir::BasicBlock* preheader = nullptr;
         int outsidePreds = 0;
         for (ir::BasicBlock* p : header->preds) {
@@ -59,7 +102,6 @@ class LICMPass : public Pass {
           continue;
         }
 
-        // Collect all vregs defined inside the loop
         std::unordered_set<int> loopDefs;
         for (ir::BasicBlock* bb : loopBlocks) {
           for (const auto& inst : bb->insts) {
@@ -67,7 +109,6 @@ class LICMPass : public Pass {
           }
         }
 
-        // Iteratively hoist loop-invariant pure instructions into preheader
         bool hoisted = true;
         while (hoisted) {
           hoisted = false;
@@ -75,8 +116,9 @@ class LICMPass : public Pass {
             if (!loopBlocks.count(bb)) continue;
             for (auto it = bb->insts.begin(); it != bb->insts.end();) {
               ir::Inst* inst = it->get();
-              if (isHoistable(inst->op) && inst->result >= 0 &&
-                  isLoopInvariant(*inst, loopDefs)) {
+              bool canHoist = isHoistable(inst->op) ||
+                              (inst->op == ir::Opcode::Call && pureFuncs.count(inst->callee) > 0);
+              if (canHoist && inst->result >= 0 && isLoopInvariant(*inst, loopDefs)) {
                 loopDefs.erase(inst->result);
                 auto owned = std::move(*it);
                 it = bb->insts.erase(it);
@@ -95,7 +137,6 @@ class LICMPass : public Pass {
     return anyChanged;
   }
 
- private:
   static bool isHoistable(ir::Opcode op) {
     switch (op) {
       case ir::Opcode::Add:

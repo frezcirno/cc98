@@ -17,6 +17,7 @@
 #include "irgen.hpp"
 #include "json_export.hpp"
 #include "licm.hpp"
+#include "loop_rotate.hpp"
 #include "mem2reg.hpp"
 #include "mem_opt.hpp"
 #include "parser.tab.hpp"
@@ -173,6 +174,7 @@ int main(int argc, char** argv) {
     pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
 
     if (optLevel >= 2) {
+      pm.addPass(std::make_unique<cc98::opt::LICMPass>());
       pm.addPass(std::make_unique<cc98::opt::InlinePass>());
       pm.addPass(std::make_unique<cc98::opt::Mem2RegPass>());
       pm.addPass(std::make_unique<cc98::opt::SCCPPass>());
@@ -181,6 +183,7 @@ int main(int argc, char** argv) {
       pm.addPass(std::make_unique<cc98::opt::MemOptPass>());
       pm.addPass(std::make_unique<cc98::opt::GVNPass>());
       pm.addPass(std::make_unique<cc98::opt::LICMPass>());
+      pm.addPass(std::make_unique<cc98::opt::LoopRotatePass>());
       pm.addPass(std::make_unique<cc98::opt::SCCPPass>());
       pm.addPass(std::make_unique<cc98::opt::ConstFoldDCEPass>());
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
@@ -278,21 +281,26 @@ int main(int argc, char** argv) {
       }
     }
 
-    std::vector<std::pair<std::string, cc98::backend::RegAllocResult>> regallocs;
-    const char* const* regNames = nullptr;
-    int numRegs = 0;
+    struct JsonRegAlloc {
+      std::string name;
+      cc98::backend::RegAllocResult ra;
+      const char* const* regNames;
+      int numRegs;
+    };
+    std::vector<JsonRegAlloc> regallocs;
     if (target == "x86_64") {
       cc98::backend::x86_64::X86CodeGen codegen;
       codegen.emitModule(*mod, asmBuf);
-      regallocs = codegen.allRegAlloc();
-      regNames = cc98::backend::x86_64::X86CodeGen::kAllocRegs;
-      numRegs = cc98::backend::x86_64::X86CodeGen::kNumAllocRegs;
+      for (const auto& entry : codegen.allRegAlloc()) {
+        regallocs.push_back({entry.name, entry.ra, entry.regNames, entry.numRegs});
+      }
     } else {
       cc98::backend::rv64::RV64CodeGen codegen;
       codegen.emitModule(*mod, asmBuf);
-      regallocs = codegen.allRegAlloc();
-      regNames = cc98::backend::rv64::RV64CodeGen::kAllocRegs;
-      numRegs = cc98::backend::rv64::RV64CodeGen::kNumAllocRegs;
+      for (const auto& [fname, ra] : codegen.allRegAlloc()) {
+        regallocs.push_back({fname, ra, cc98::backend::rv64::RV64CodeGen::kAllocRegs,
+                             cc98::backend::rv64::RV64CodeGen::kNumAllocRegs});
+      }
     }
 
     *out << "{\n"
@@ -311,19 +319,19 @@ int main(int argc, char** argv) {
          << "  \"cfg\": " << ssaCfgJson.str() << ",\n"
          << "  \"regalloc\": [\n";
     for (size_t fi = 0; fi < regallocs.size(); ++fi) {
-      const auto& [fname, ra] = regallocs[fi];
-      *out << "    {\"name\": \"" << cc98::ir::escapeJson(fname) << "\", \"numRegs\": " << numRegs
-           << ", \"inRegs\": " << ra.regOf.size() << ", \"spilled\": " << ra.spilled.size()
-           << ", \"intervals\": [\n";
-      for (size_t ii = 0; ii < ra.intervals.size(); ++ii) {
-        const auto& iv = ra.intervals[ii];
-        auto rit = ra.regOf.find(iv.vreg);
-        std::string regStr = (rit != ra.regOf.end()) ? regNames[rit->second] : "SPILL";
+      const auto& entry = regallocs[fi];
+      *out << "    {\"name\": \"" << cc98::ir::escapeJson(entry.name)
+           << "\", \"numRegs\": " << entry.numRegs << ", \"inRegs\": " << entry.ra.regOf.size()
+           << ", \"spilled\": " << entry.ra.spilled.size() << ", \"intervals\": [\n";
+      for (size_t ii = 0; ii < entry.ra.intervals.size(); ++ii) {
+        const auto& iv = entry.ra.intervals[ii];
+        auto rit = entry.ra.regOf.find(iv.vreg);
+        std::string regStr = (rit != entry.ra.regOf.end()) ? entry.regNames[rit->second] : "SPILL";
         *out << "      {\"vreg\": " << iv.vreg << ", \"start\": " << iv.start
              << ", \"end\": " << iv.end
              << ", \"crossesCall\": " << (iv.crossesCall ? "true" : "false") << ", \"reg\": \""
-             << cc98::ir::escapeJson(regStr) << "\"}" << (ii + 1 < ra.intervals.size() ? "," : "")
-             << "\n";
+             << cc98::ir::escapeJson(regStr) << "\"}"
+             << (ii + 1 < entry.ra.intervals.size() ? "," : "") << "\n";
       }
       *out << "    ]}" << (fi + 1 < regallocs.size() ? "," : "") << "\n";
     }

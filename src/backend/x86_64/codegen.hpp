@@ -25,10 +25,22 @@ class X86CodeGen {
       "%rbx", "%r12", "%r13", "%r14", "%r15", // callee-saved
   };
 
+  // Leaf functions have no calls, so %r8, %r9, %rsi, %rdi are also freely allocatable
+  static constexpr int kLeafNumCallerSaved = 6;
+  static constexpr int kLeafNumAllocRegs = kLeafNumCallerSaved + kNumCalleeSaved;
+  static constexpr const char* kLeafAllocRegs[kLeafNumAllocRegs] = {
+      "%r10", "%r11", "%r8", "%r9", "%rsi", "%rdi", // caller-saved
+      "%rbx", "%r12", "%r13", "%r14", "%r15",       // callee-saved
+  };
+
   void setDumpRegAlloc(bool v) { dumpRegAlloc_ = v; }
-  const std::vector<std::pair<std::string, RegAllocResult>>& allRegAlloc() const {
-    return allRegAlloc_;
-  }
+  struct FuncRegAlloc {
+    std::string name;
+    RegAllocResult ra;
+    const char* const* regNames;
+    int numRegs;
+  };
+  const std::vector<FuncRegAlloc>& allRegAlloc() const { return allRegAlloc_; }
 
   void emitModule(const ir::Module& mod, std::ostream& os) {
     allRegAlloc_.clear();
@@ -121,10 +133,30 @@ class X86CodeGen {
     return ir::ICmpPred::NE;
   }
   void emitFunction(const ir::Function& fn, std::ostream& os) {
-    ra_ = LinearScanAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
-    allRegAlloc_.push_back({fn.name, ra_});
+    bool hasCall = false;
+    for (const auto& bb : fn.blocks) {
+      for (const auto& inst : bb->insts) {
+        if (inst->op == ir::Opcode::Call) {
+          hasCall = true;
+          break;
+        }
+      }
+      if (hasCall) break;
+    }
+
+    int curNumRegs = 0;
+    if (!hasCall) {
+      activeRegNames_ = kLeafAllocRegs;
+      curNumRegs = kLeafNumAllocRegs;
+      ra_ = LinearScanAllocator::allocate(fn, kLeafNumCallerSaved, kNumCalleeSaved);
+    } else {
+      activeRegNames_ = kAllocRegs;
+      curNumRegs = kNumAllocRegs;
+      ra_ = LinearScanAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
+    }
+    allRegAlloc_.push_back({fn.name, ra_, activeRegNames_, curNumRegs});
     if (dumpRegAlloc_) {
-      LinearScanAllocator::dump(fn, ra_, kAllocRegs, std::cerr);
+      LinearScanAllocator::dump(fn, ra_, activeRegNames_, std::cerr);
     }
 
     savedRegs_.assign(ra_.usedCalleeRegs.begin(), ra_.usedCalleeRegs.end());
@@ -162,16 +194,6 @@ class X86CodeGen {
     int alignedTotal = ((localTop + 15) / 16) * 16;
     subBytes_ = alignedTotal - savedBytes_;
 
-    bool hasCall = false;
-    for (const auto& bb : fn.blocks) {
-      for (const auto& inst : bb->insts) {
-        if (inst->op == ir::Opcode::Call) {
-          hasCall = true;
-          break;
-        }
-      }
-      if (hasCall) break;
-    }
     frameless_ = !hasCall && savedRegs_.empty() && allocaOffset_.empty() && spillOffset_.empty() &&
                  fn.params.size() <= 6;
 
@@ -182,24 +204,57 @@ class X86CodeGen {
       os << "  pushq %rbp\n";
       os << "  movq %rsp, %rbp\n";
       for (int r : savedRegs_) {
-        os << "  pushq " << kAllocRegs[r] << "\n";
+        os << "  pushq " << activeRegNames_[r] << "\n";
       }
       if (subBytes_ > 0) {
         os << "  subq $" << subBytes_ << ", %rsp\n";
       }
     }
 
-    // Move incoming System V AMD64 ABI parameters to their allocated reg or spill slot
+    // Move incoming System V AMD64 ABI parameters safely (handling reg-to-reg cycles in leaf fns)
     static const char* argRegs[6] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
-    for (size_t i = 0; i < fn.params.size(); ++i) {
+    std::vector<std::pair<std::string, std::string>> regMoves;  // (dst, src)
+    for (size_t i = 0; i < fn.params.size() && i < 6; ++i) {
       int vreg = fn.params[i].vreg;
-      if (i < 6) {
-        storeVReg(vreg, argRegs[i], os);
+      auto rit = ra_.regOf.find(vreg);
+      if (rit != ra_.regOf.end()) {
+        std::string dst = activeRegNames_[rit->second];
+        if (dst != argRegs[i]) regMoves.push_back({dst, argRegs[i]});
       } else {
-        int callerOff = 16 + static_cast<int>(i - 6) * 8;
-        os << "  movq " << callerOff << "(%rbp), %rax\n";
-        storeVReg(vreg, "%rax", os);
+        storeVReg(vreg, argRegs[i], os);
       }
+    }
+    // Sequentialize parallel register moves using %rax to break cycles
+    while (!regMoves.empty()) {
+      int ready = -1;
+      for (size_t i = 0; i < regMoves.size(); ++i) {
+        bool needed = false;
+        for (size_t j = 0; j < regMoves.size(); ++j) {
+          if (i != j && regMoves[j].second == regMoves[i].first) {
+            needed = true;
+            break;
+          }
+        }
+        if (!needed) {
+          ready = static_cast<int>(i);
+          break;
+        }
+      }
+      if (ready >= 0) {
+        os << "  movq " << regMoves[ready].second << ", " << regMoves[ready].first << "\n";
+        regMoves.erase(regMoves.begin() + ready);
+      } else {
+        std::string cycleDst = regMoves[0].first;
+        os << "  movq " << cycleDst << ", %rax\n";
+        for (auto& mv : regMoves) {
+          if (mv.second == cycleDst) mv.second = "%rax";
+        }
+      }
+    }
+    for (size_t i = 6; i < fn.params.size(); ++i) {
+      int callerOff = 16 + static_cast<int>(i - 6) * 8;
+      os << "  movq " << callerOff << "(%rbp), %rax\n";
+      storeVReg(fn.params[i].vreg, "%rax", os);
     }
 
     // Count vreg uses to enable ICmp + CondBr fusion when ICmp result is single-use
@@ -287,8 +342,8 @@ class X86CodeGen {
       } else {
         auto rit = ra_.regOf.find(op.vreg);
         if (rit != ra_.regOf.end()) {
-          if (std::string(kAllocRegs[rit->second]) != reg)
-            os << "  movq " << kAllocRegs[rit->second] << ", " << reg << "\n";
+          if (std::string(activeRegNames_[rit->second]) != reg)
+            os << "  movq " << activeRegNames_[rit->second] << ", " << reg << "\n";
         } else {
           os << "  movq -" << spillOffset_.at(op.vreg) << "(%rbp), " << reg << "\n";
         }
@@ -300,8 +355,8 @@ class X86CodeGen {
     if (vreg < 0) return;
     auto rit = ra_.regOf.find(vreg);
     if (rit != ra_.regOf.end()) {
-      if (std::string(kAllocRegs[rit->second]) != reg)
-        os << "  movq " << reg << ", " << kAllocRegs[rit->second] << "\n";
+      if (std::string(activeRegNames_[rit->second]) != reg)
+        os << "  movq " << reg << ", " << activeRegNames_[rit->second] << "\n";
     } else {
       auto sit = spillOffset_.find(vreg);
       if (sit != spillOffset_.end()) {
@@ -313,13 +368,13 @@ class X86CodeGen {
   const char* physRegOf(const ir::Operand& op) const {
     if (!op.isVReg() || allocaOffset_.count(op.vreg)) return nullptr;
     auto it = ra_.regOf.find(op.vreg);
-    return it != ra_.regOf.end() ? kAllocRegs[it->second] : nullptr;
+    return it != ra_.regOf.end() ? activeRegNames_[it->second] : nullptr;
   }
 
   const char* physRegOfVReg(int vreg) const {
     if (vreg < 0) return nullptr;
     auto it = ra_.regOf.find(vreg);
-    return it != ra_.regOf.end() ? kAllocRegs[it->second] : nullptr;
+    return it != ra_.regOf.end() ? activeRegNames_[it->second] : nullptr;
   }
 
   static bool fitsImm32(int64_t v) { return v >= -2147483648LL && v <= 2147483647LL; }
@@ -483,11 +538,13 @@ class X86CodeGen {
       case ir::Opcode::Shl: {
         const char* dstPhys = physRegOfVReg(inst.result);
         const char* target = dstPhys ? dstPhys : "%rax";
-        loadOperand(inst.args[0], target, os);
         if (inst.args[1].isImm()) {
+          loadOperand(inst.args[0], target, os);
           os << "  salq $" << (inst.args[1].imm & 63) << ", " << target << "\n";
         } else {
+          // Load shift count to %rcx BEFORE writing target (in case target aliases args[1])
           loadOperand(inst.args[1], "%rcx", os);
+          loadOperand(inst.args[0], target, os);
           os << "  salq %cl, " << target << "\n";
         }
         if (!dstPhys) storeVReg(inst.result, target, os);
@@ -496,11 +553,12 @@ class X86CodeGen {
       case ir::Opcode::AShr: {
         const char* dstPhys = physRegOfVReg(inst.result);
         const char* target = dstPhys ? dstPhys : "%rax";
-        loadOperand(inst.args[0], target, os);
         if (inst.args[1].isImm()) {
+          loadOperand(inst.args[0], target, os);
           os << "  sarq $" << (inst.args[1].imm & 63) << ", " << target << "\n";
         } else {
           loadOperand(inst.args[1], "%rcx", os);
+          loadOperand(inst.args[0], target, os);
           os << "  sarq %cl, " << target << "\n";
         }
         if (!dstPhys) storeVReg(inst.result, target, os);
@@ -608,7 +666,7 @@ class X86CodeGen {
               os << "  leaq -" << savedBytes_ << "(%rbp), %rsp\n";
             }
             for (auto it = savedRegs_.rbegin(); it != savedRegs_.rend(); ++it) {
-              os << "  popq " << kAllocRegs[*it] << "\n";
+              os << "  popq " << activeRegNames_[*it] << "\n";
             }
             os << "  popq %rbp\n";
           } else {
@@ -654,8 +712,9 @@ class X86CodeGen {
 
   bool dumpRegAlloc_ = false;
   bool frameless_ = false;
+  const char* const* activeRegNames_ = kAllocRegs;
   RegAllocResult ra_;
-  std::vector<std::pair<std::string, RegAllocResult>> allRegAlloc_;
+  std::vector<FuncRegAlloc> allRegAlloc_;
   std::vector<int> savedRegs_;
   int savedBytes_ = 0;
   int subBytes_ = 0;
