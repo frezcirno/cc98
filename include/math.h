@@ -5,6 +5,11 @@
 #define HUGE_VALF ((float)HUGE_VAL)
 #define INFINITY (1e300 * 1e300)
 #define NAN (0.0 / 0.0)
+#define FP_NAN       0
+#define FP_INFINITE  1
+#define FP_ZERO      2
+#define FP_SUBNORMAL 3
+#define FP_NORMAL    4
 
 double fabs(double x);
 double floor(double x);

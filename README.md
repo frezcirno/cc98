@@ -80,7 +80,7 @@ make test
 make fuzz
 make fuzz N=100
 
-# Run external industrial regression gate (524 passing tests from GCC torture, LLVM C, c-testsuite)
+# Run external industrial regression gate (943 passing tests from GCC torture, LLVM C, c-testsuite)
 make test-external
 
 # Compile & differentially test 5 unmodified real-world open-source C99 projects
@@ -113,18 +113,23 @@ make test-lua
 
 | Benchmark | cc98 -O0 | cc98 -O2 | **cc98 -O3** | gcc -O0 | gcc -O1 | gcc -O2 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `fib35` | 58 ins / 58.2ms | 47 ins / 26.5ms | **90 ins / 13.9ms** | 41 ins / 31.5ms | 35 ins / 26.5ms | 320 ins / 10.1ms |
-| `primes` | 107 ins / 7.0ms | 78 ins / 3.7ms | **78 ins / 3.5ms** | 56 ins / 3.7ms | 49 ins / 3.6ms | 64 ins / 3.4ms |
-| `loop_licm` | 118 ins / 33.0ms | 59 ins / 0.3ms | **59 ins / 0.3ms** | 54 ins / 10.2ms | 37 ins / 0.3ms | 63 ins / 1.7ms |
-| `matmul` | 188 ins / 2.4ms | 103 ins / 0.8ms | **103 ins / 0.9ms** | 105 ins / 1.3ms | 64 ins / 0.5ms | 91 ins / 0.4ms |
-| `quicksort` | 228 ins / 2.1ms | 158 ins / 1.5ms | **246 ins / 1.4ms** | 134 ins / 1.4ms | 106 ins / 1.2ms | 108 ins / 1.2ms |
-| `sieve` | 142 ins / 11.8ms | 77 ins / 1.5ms | **77 ins / 1.5ms** | 72 ins / 4.0ms | 49 ins / 1.5ms | 53 ins / 1.2ms |
-| `struct_list` | 109 ins / 6.8ms | 45 ins / 4.0ms | **45 ins / 3.9ms** | 64 ins / 4.3ms | 35 ins / 3.8ms | 26 ins / 3.7ms |
-| `vm_switch` | 104 ins / 0.9ms | 54 ins / 0.6ms | **54 ins / 0.7ms** | 61 ins / 0.6ms | 44 ins / 0.3ms | 43 ins / 0.3ms |
+| `fib35` | 59 ins / 56.8ms | 48 ins / 32.0ms | **93 ins / 14.0ms** | 41 ins / 31.4ms | 35 ins / 26.2ms | 320 ins / 10.3ms |
+| `primes` | 108 ins / 7.1ms | 79 ins / 3.6ms | **79 ins / 3.6ms** | 56 ins / 3.6ms | 49 ins / 3.7ms | 64 ins / 3.4ms |
+| `loop_licm` | 121 ins / 32.5ms | 62 ins / 0.3ms | **62 ins / 0.2ms** | 54 ins / 10.4ms | 37 ins / 0.3ms | 63 ins / 1.7ms |
+| `matmul` | 188 ins / 2.3ms | 100 ins / 0.7ms | **100 ins / 0.7ms** | 105 ins / 1.2ms | 64 ins / 0.6ms | 91 ins / 0.5ms |
+| `quicksort` | 230 ins / 2.1ms | 160 ins / 1.5ms | **252 ins / 1.4ms** | 134 ins / 1.5ms | 106 ins / 1.2ms | 108 ins / 1.2ms |
+| `sieve` | 142 ins / 11.4ms | 77 ins / 1.5ms | **77 ins / 1.5ms** | 72 ins / 3.9ms | 49 ins / 1.5ms | 53 ins / 1.2ms |
+| `struct_list` | 109 ins / 6.7ms | 45 ins / 4.0ms | **45 ins / 4.0ms** | 64 ins / 4.3ms | 35 ins / 3.9ms | 26 ins / 3.7ms |
+| `vm_switch` | 104 ins / 0.8ms | 54 ins / 0.6ms | **54 ins / 0.6ms** | 61 ins / 0.6ms | 44 ins / 0.3ms | 43 ins / 0.4ms |
 
-**Geometric-mean speedup of `cc98 -O3`**: **4.03x** vs `cc98 -O0`, **2.05x** vs `gcc -O0`, **0.90x** of `gcc -O1`, **0.95x** of `gcc -O2`.
+**Geometric-mean speedup of `cc98 -O3`**: **4.21x** vs `cc98 -O0`, **1.14x** vs `cc98 -O2`, **2.19x** vs `gcc -O0`, **0.99x** of `gcc -O1`, **1.04x** of `gcc -O2`.
 
-On unmodified **Lua 5.4.7** (all 33 `.c` files, official `all.lua -e "_U=true"` test suite): **`-O0` 0.70s / `-O2` 0.38s / `-O3` 0.40s** — all pass with `final OK !!!` (`-O2` is **1.84x** faster than `-O0`).
+**Verified Real-World C Projects**:
+- **Lua 5.4.7** (33/33 `.c` files, official `all.lua -e "_U=true"`): **`-O0` 0.70s / `-O2` 0.38s / `-O3` 0.40s** — all `final OK !!!` (`-O2` is **1.84x** faster than `-O0`).
+- **SQLite 3.47.0** (260k LOC amalgamation): compiles, assembles, links, and passes in-memory SQL queries at `-O0 / -O2 / -O3`.
+- **zlib 1.4** (11/11 core `.c` files): `deflate`/`inflate` round-trip passes without `-D__attribute__` or `bswap` stubs.
+- **cJSON**, **inih**, **tiny-regex-c**, **kilo**, **stb** (12/12 headers including `stb_truetype.h`), **jsmn**, **match.c**, **base64**, **arcfour**, **sha256**: all verified.
+- **FFmpeg `libavutil`**: 77/116 `.c` files compile + assemble cleanly.
 
 ## Feature Status
 

@@ -8,6 +8,7 @@ int *__errno_location(void);
 #define ENOENT 2
 #define EINTR 4
 #define EIO 5
+#define E2BIG 7
 #define EBADF 9
 #define EAGAIN 11
 #define EWOULDBLOCK EAGAIN
@@ -20,5 +21,6 @@ int *__errno_location(void);
 #define ENOSPC 28
 #define EPIPE 32
 #define ENOSYS 38
+#define EILSEQ 84
 
 #endif
