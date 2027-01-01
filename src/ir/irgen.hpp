@@ -2152,6 +2152,15 @@ class IRGen {
         if (name == "__builtin_nanf") {
           return {fimm(static_cast<double>(std::numeric_limits<float>::quiet_NaN())), &ty_float};
         }
+        if ((name == "__builtin_signbit" || name == "__builtin_signbitf" ||
+             name == "__builtin_signbitl") &&
+            argExprs.size() == 1) {
+          Operand x = convert(genExpr(argExprs[0]), &ty_double);
+          Operand tmp = builder_.emitAlloca(1);
+          builder_.emitStore(tmp, x, 8);
+          Operand bits = builder_.emitLoad(tmp, 8, true);
+          return {builder_.emitBinary(Opcode::LShr, bits, imm(63)), &ty_int};
+        }
         if (const char* alias = builtinAlias(name)) name = alias;
         auto fit = funcTypes_.find(name);
         if (fit != funcTypes_.end()) fty = fit->second;

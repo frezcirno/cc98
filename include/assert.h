@@ -7,5 +7,6 @@ void abort(void);
 #else
 #define assert(expr) ((expr) ? (void)0 : abort())
 #endif
+#define static_assert _Static_assert
 
 #endif
