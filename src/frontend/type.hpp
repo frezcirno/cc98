@@ -121,11 +121,34 @@ public:
 public:
   Type(TypeKind kind, int size = 0, int align = 0, bool is_signed = false, bool is_atomic = false)
     : kind(kind)
+    , name(nullptr)
     , size(size)
     , align(align)
+    , is_const(false)
+    , is_volatile(false)
+    , is_restrict(false)
     , is_signed(is_signed)
     , is_atomic(is_atomic)
+    , is_inline(false)
+    , is_noreturn(false)
+    , is_static(false)
+    , is_extern(false)
+    , is_register(false)
+    , is_typedef(false)
+    , is_auto(false)
+    , is_thread_local(false)
+    , origin(nullptr)
+    , base(nullptr)
+    , array_len(0)
+    , is_packed(false)
+    , return_ty(nullptr)
+    , hasEllipsis(false)
   {}
+
+  int getArrayLen() const
+  {
+    return array_len;
+  }
 
   Type(const Type& t)
   {

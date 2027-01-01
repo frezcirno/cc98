@@ -24,6 +24,7 @@ class InlinePass : public Pass {
       if (caller.isDecl) continue;
 
       if (allowSelfInline_) {
+        if (caller.isVariadic || caller.ret2 != 0) continue;
         for (int round = 0; round < maxSelfUnrolls_; ++round) {
           // Snapshot current function size and call sites before cloning into itself
           size_t curInsts = 0;
@@ -100,7 +101,7 @@ class InlinePass : public Pass {
   }
   bool isInlineCandidate(const ir::Function& caller, const ir::Function* callee,
                          size_t argCount) const {
-    if (!callee || callee->isDecl) return false;
+    if (!callee || callee->isDecl || callee->isVariadic || callee->ret2 != 0) return false;
     if (callee->name == caller.name || callee->name == "main") return false;
     if (callee->blocks.empty() || callee->params.size() != argCount) return false;
 
@@ -193,6 +194,14 @@ class InlinePass : public Pass {
         cloned->allocSlots = inst->allocSlots;
         cloned->gepStride = inst->gepStride;
         cloned->memWidth = inst->memWidth;
+        cloned->memUnsigned = inst->memUnsigned;
+        cloned->memFloat32 = inst->memFloat32;
+        cloned->argFloat = inst->argFloat;
+        cloned->retFloat = inst->retFloat;
+        cloned->retExt = inst->retExt;
+        cloned->indirect = inst->indirect;
+        cloned->argStack = inst->argStack;
+        cloned->ret2 = inst->ret2;
         if (inst->result >= 0) cloned->result = valMap[inst->result].vreg;
         for (const auto& arg : inst->args) cloned->args.push_back(remapOp(arg));
         if (inst->targetTrue) cloned->targetTrue = blockMap[inst->targetTrue];

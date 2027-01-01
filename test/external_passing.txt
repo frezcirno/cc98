@@ -310,7 +310,6 @@ gcc-torture/20170419-1.c
 gcc-torture/20181120-1.c
 gcc-torture/20190228-1.c
 gcc-torture/921110-1.c
-gcc-torture/930529-1.c
 gcc-torture/980424-1.c
 gcc-torture/980505-2.c
 gcc-torture/980526-2.c

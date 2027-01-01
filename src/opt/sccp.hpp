@@ -208,12 +208,20 @@ class SCCPPass : public Pass {
           case ir::Opcode::Sub: r = x - y; break;
           case ir::Opcode::Mul: r = x * y; break;
           case ir::Opcode::SDiv:
-            if (y == 0) { updateLat(inst->result, {State::Bottom, 0}); return; }
+            if (y == 0 || (y == -1 && x == INT64_MIN)) { updateLat(inst->result, {State::Bottom, 0}); return; }
             r = x / y;
             break;
           case ir::Opcode::SRem:
-            if (y == 0) { updateLat(inst->result, {State::Bottom, 0}); return; }
+            if (y == 0 || (y == -1 && x == INT64_MIN)) { updateLat(inst->result, {State::Bottom, 0}); return; }
             r = x % y;
+            break;
+          case ir::Opcode::UDiv:
+            if (y == 0) { updateLat(inst->result, {State::Bottom, 0}); return; }
+            r = static_cast<int64_t>(static_cast<uint64_t>(x) / static_cast<uint64_t>(y));
+            break;
+          case ir::Opcode::URem:
+            if (y == 0) { updateLat(inst->result, {State::Bottom, 0}); return; }
+            r = static_cast<int64_t>(static_cast<uint64_t>(x) % static_cast<uint64_t>(y));
             break;
           case ir::Opcode::And: r = x & y; break;
           case ir::Opcode::Or: r = x | y; break;
@@ -232,6 +240,10 @@ class SCCPPass : public Pass {
               case ir::ICmpPred::GE: cmp = x >= y; break;
               case ir::ICmpPred::EQ: cmp = x == y; break;
               case ir::ICmpPred::NE: cmp = x != y; break;
+              case ir::ICmpPred::ULT: cmp = static_cast<uint64_t>(x) < static_cast<uint64_t>(y); break;
+              case ir::ICmpPred::ULE: cmp = static_cast<uint64_t>(x) <= static_cast<uint64_t>(y); break;
+              case ir::ICmpPred::UGT: cmp = static_cast<uint64_t>(x) > static_cast<uint64_t>(y); break;
+              case ir::ICmpPred::UGE: cmp = static_cast<uint64_t>(x) >= static_cast<uint64_t>(y); break;
             }
             r = cmp ? 1 : 0;
             break;

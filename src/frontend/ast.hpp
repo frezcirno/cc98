@@ -328,6 +328,16 @@ public:
   const char* name;
 };
 
+// Integer literal token payload produced by the lexer (value + C99 suffix/base info)
+struct IntLit
+{
+  long long v;
+  bool isUnsigned;
+  int longness;  // 0 = none, 1 = l, 2 = ll
+  bool isHexOct;
+  bool isChar;
+};
+
 class ConstantI : public PrimaryExpression
 {
 public:
@@ -336,36 +346,13 @@ public:
     , val(iVal)
   {}
 
-  void accept(Visitor* visitor) override
-  {
-    visitor->visit(this);
-  }
-
-  bool isConst() const override
-  {
-    return true;
-  }
-
-  Imm* evalConst(const ScopeManager& scopes) const override
-  {
-    return new Imm(val);
-  }
-
-  std::shared_ptr<Value> acceptExpr(Visitor* visitor) override
-  {
-    return visitor->visitExpr(this);
-  }
-
-public:
-  int val;
-};
-
-class ConstantF : public PrimaryExpression
-{
-public:
-  ConstantF(float fVal)
+  ConstantI(const IntLit& lit)
     : PrimaryExpression()
-    , val(fVal)
+    , val(lit.v)
+    , isUnsigned(lit.isUnsigned)
+    , longness(lit.longness)
+    , isHexOct(lit.isHexOct)
+    , isChar(lit.isChar)
   {}
 
   void accept(Visitor* visitor) override
@@ -380,7 +367,7 @@ public:
 
   Imm* evalConst(const ScopeManager& scopes) const override
   {
-    return new Imm(val);
+    return new Imm(static_cast<int>(val));
   }
 
   std::shared_ptr<Value> acceptExpr(Visitor* visitor) override
@@ -389,7 +376,45 @@ public:
   }
 
 public:
-  float val;
+  int64_t val;
+  bool isUnsigned = false;
+  int longness = 0;
+  bool isHexOct = false;
+  bool isChar = false;
+};
+
+class ConstantF : public PrimaryExpression
+{
+public:
+  ConstantF(double fVal, bool isFloat = false)
+    : PrimaryExpression()
+    , val(fVal)
+    , isFloat(isFloat)
+  {}
+
+  void accept(Visitor* visitor) override
+  {
+    visitor->visit(this);
+  }
+
+  bool isConst() const override
+  {
+    return true;
+  }
+
+  Imm* evalConst(const ScopeManager& scopes) const override
+  {
+    return new Imm(static_cast<float>(val));
+  }
+
+  std::shared_ptr<Value> acceptExpr(Visitor* visitor) override
+  {
+    return visitor->visitExpr(this);
+  }
+
+public:
+  double val;
+  bool isFloat;
 };
 
 class EnumerationConstantUse : public PrimaryExpression

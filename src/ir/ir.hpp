@@ -49,6 +49,22 @@ enum class Opcode {
   Call,
   Phi,
   Copy,
+  // Unsigned integer division
+  UDiv,
+  URem,
+  // IEEE-754 double arithmetic (values carried as raw 64-bit bit patterns in GPRs)
+  FAdd,
+  FSub,
+  FMul,
+  FDiv,
+  FNeg,
+  FCmp,
+  SIToFP,
+  FPToSI,
+  // Variadic function support: args[0] = pointer to va_list
+  VaStart,
+  // Second eightbyte of a small struct returned in registers (must directly follow its Call)
+  CallRet2,
 };
 
 enum class ICmpPred {
@@ -58,6 +74,10 @@ enum class ICmpPred {
   GE,
   EQ,
   NE,
+  ULT,
+  ULE,
+  UGT,
+  UGE,
 };
 
 struct Operand {
@@ -113,10 +133,18 @@ struct Inst {
   int gepStride = 8;       // for Gep (bytes per index step)
   int memWidth = 8;        // for Load / Store (1 = i8, 4 = i32, 8 = i64)
   bool memUnsigned = false;  // for Load: zero-extend (movzbq/lbu) instead of sign-extend
+  bool memFloat32 = false;   // for Load/Store: memory holds an IEEE single (converted to/from double)
 
   BasicBlock* targetTrue = nullptr;   // for Br / CondBr
   BasicBlock* targetFalse = nullptr;  // for CondBr
   BasicBlock* switchDefault = nullptr;  // for Switch
+  // Call ABI metadata
+  std::vector<bool> argFloat;  // per real argument: passed in XMM register
+  bool retFloat = false;       // result returned in %xmm0
+  int retExt = 0;              // 0 none, 1 sext8, 2 zext8, 3 sext16, 4 zext16, 5 sext32, 6 zext32
+  bool indirect = false;       // indirect call: args[0] is the function pointer
+  std::vector<bool> argStack;  // per real argument: forced onto the stack (memory-class struct chunk)
+  int ret2 = 0;                // Call: second return eightbyte kind (0 none, 1 INTEGER, 2 SSE)
   std::vector<std::pair<int64_t, BasicBlock*>> switchCases;  // for Switch
 
   // For Phi: (incoming value, predecessor block)
@@ -144,12 +172,18 @@ struct Param {
   std::string name;
   int vreg = -1;
   IRType type = IRType::I64;
+  bool isFloat = false;
+  bool onStack = false;  // memory-class struct chunk passed on the stack
 };
 
 struct Function {
   std::string name;
   IRType retType = IRType::I64;
   bool isDecl = false;
+  bool isVariadic = false;
+  bool retFloat = false;
+  bool isStatic = false;
+  int ret2 = 0;  // second return eightbyte kind for small struct returns (0 none, 1 INTEGER, 2 SSE)
   std::vector<Param> params;
   std::vector<std::unique_ptr<BasicBlock>> blocks;
   int nextVReg = 0;
@@ -173,14 +207,22 @@ struct Function {
   void rebuildCFG();
 };
 
+// One piece of a global variable's static initializer image
+struct DataItem {
+  enum class Kind { Int, Sym, Zero };
+  Kind kind = Kind::Int;
+  int size = 8;        // bytes (Int: 1/2/4/8; Sym: 8; Zero: number of zero bytes)
+  int64_t val = 0;     // Int value, or Sym addend
+  std::string sym;     // Sym name
+};
+
 struct GlobalVar {
   std::string name;
-  int slots = 1;  // number of 8-byte slots
-  int64_t initVal = 0;
+  int size = 8;        // total size in bytes
+  int align = 8;
+  bool isStatic = false;
   bool hasInit = false;
-  std::string initSym;
-  std::string initStr;
-  std::vector<int64_t> initList;
+  std::vector<DataItem> data;  // initializer image (must sum to `size` bytes when hasInit)
 };
 
 struct StringConst {
@@ -299,6 +341,8 @@ class IRBuilder {
     bb_->insts.push_back(std::move(inst));
     return Operand::makeVReg(id);
   }
+
+  Inst* lastInst() const { return bb_->insts.empty() ? nullptr : bb_->insts.back().get(); }
 
   Operand emitCall(const std::string& callee, std::vector<Operand> args,
                    IRType retType = IRType::I64) {

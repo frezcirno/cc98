@@ -41,26 +41,34 @@ class RV64CodeGen {
     }
     if (!mod.globals.empty()) {
       os << ".section .data\n";
-      os << ".align 3\n";
       for (const auto& g : mod.globals) {
-        os << ".globl " << g.name << "\n";
+        if (!g.isStatic) os << ".globl " << g.name << "\n";
+        os << ".p2align " << __builtin_ctz(static_cast<unsigned>(g.align > 0 ? g.align : 1)) << "\n";
         os << g.name << ":\n";
-        if (!g.initStr.empty()) {
-          os << "  .asciz " << g.initStr << "\n";
-        } else if (!g.initList.empty()) {
-          for (int64_t v : g.initList) {
-            os << "  .dword " << v << "\n";
-          }
-          if (static_cast<int>(g.initList.size()) < g.slots) {
-            os << "  .zero " << ((g.slots - static_cast<int>(g.initList.size())) * 8) << "\n";
-          }
-        } else if (!g.initSym.empty()) {
-          os << "  .dword " << g.initSym << "\n";
-        } else if (g.slots == 1) {
-          os << "  .dword " << (g.hasInit ? g.initVal : 0) << "\n";
-        } else {
-          os << "  .zero " << (g.slots * 8) << "\n";
+        if (!g.hasInit) {
+          os << "  .zero " << g.size << "\n";
+          continue;
         }
+        int emitted = 0;
+        for (const auto& d : g.data) {
+          switch (d.kind) {
+            case ir::DataItem::Kind::Int:
+              os << (d.size == 1 ? "  .byte " : d.size == 2 ? "  .half " : d.size == 4 ? "  .word " : "  .dword ")
+                 << d.val << "\n";
+              break;
+            case ir::DataItem::Kind::Sym:
+              os << "  .dword " << d.sym;
+              if (d.val > 0) os << "+" << d.val;
+              else if (d.val < 0) os << d.val;
+              os << "\n";
+              break;
+            case ir::DataItem::Kind::Zero:
+              os << "  .zero " << d.size << "\n";
+              break;
+          }
+          emitted += d.size;
+        }
+        if (emitted < g.size) os << "  .zero " << (g.size - emitted) << "\n";
       }
       os << "\n";
     }
@@ -244,6 +252,10 @@ class RV64CodeGen {
       case ir::ICmpPred::GE: return ir::ICmpPred::LT;
       case ir::ICmpPred::EQ: return ir::ICmpPred::NE;
       case ir::ICmpPred::NE: return ir::ICmpPred::EQ;
+      case ir::ICmpPred::ULT: return ir::ICmpPred::UGE;
+      case ir::ICmpPred::ULE: return ir::ICmpPred::UGT;
+      case ir::ICmpPred::UGT: return ir::ICmpPred::ULE;
+      case ir::ICmpPred::UGE: return ir::ICmpPred::ULT;
     }
     return ir::ICmpPred::NE;
   }
@@ -260,6 +272,10 @@ class RV64CodeGen {
         case ir::ICmpPred::GE: return "bge";
         case ir::ICmpPred::EQ: return "beq";
         case ir::ICmpPred::NE: return "bne";
+        case ir::ICmpPred::ULT: return "bltu";
+        case ir::ICmpPred::ULE: return "bleu";
+        case ir::ICmpPred::UGT: return "bgtu";
+        case ir::ICmpPred::UGE: return "bgeu";
       }
       return "beq";
     };
@@ -361,9 +377,10 @@ class RV64CodeGen {
       case ir::Opcode::Load: {
         const char* p = resolveSrc(inst.args[0], "t0", os);
         const char* rd = resolveDst(inst.result);
-        const char* mnem = inst.memWidth == 1
-                               ? (inst.memUnsigned ? "lbu" : "lb")
-                               : (inst.memWidth == 4 ? (inst.memUnsigned ? "lwu" : "lw") : "ld");
+        const char* mnem = inst.memWidth == 1   ? (inst.memUnsigned ? "lbu" : "lb")
+                           : inst.memWidth == 2 ? (inst.memUnsigned ? "lhu" : "lh")
+                           : inst.memWidth == 4 ? (inst.memUnsigned ? "lwu" : "lw")
+                                                : "ld";
         os << "  " << mnem << " " << rd << ", 0(" << p << ")\n";
         finishDst(inst.result, rd, os);
         break;
@@ -371,7 +388,7 @@ class RV64CodeGen {
       case ir::Opcode::Store: {
         const char* v = resolveSrc(inst.args[0], "t0", os);
         const char* p = resolveSrc(inst.args[1], "t1", os);
-        const char* mnem = inst.memWidth == 1 ? "sb" : (inst.memWidth == 4 ? "sw" : "sd");
+        const char* mnem = inst.memWidth == 1 ? "sb" : inst.memWidth == 2 ? "sh" : (inst.memWidth == 4 ? "sw" : "sd");
         os << "  " << mnem << " " << v << ", 0(" << p << ")\n";
         break;
       }
@@ -480,6 +497,20 @@ class RV64CodeGen {
             os << "  sub " << rd << ", " << r0 << ", " << r1 << "\n";
             os << "  snez " << rd << ", " << rd << "\n";
             break;
+          case ir::ICmpPred::ULT:
+            os << "  sltu " << rd << ", " << r0 << ", " << r1 << "\n";
+            break;
+          case ir::ICmpPred::UGT:
+            os << "  sltu " << rd << ", " << r1 << ", " << r0 << "\n";
+            break;
+          case ir::ICmpPred::ULE:
+            os << "  sltu " << rd << ", " << r1 << ", " << r0 << "\n";
+            os << "  xori " << rd << ", " << rd << ", 1\n";
+            break;
+          case ir::ICmpPred::UGE:
+            os << "  sltu " << rd << ", " << r0 << ", " << r1 << "\n";
+            os << "  xori " << rd << ", " << rd << ", 1\n";
+            break;
         }
         finishDst(inst.result, rd, os);
         break;
@@ -558,11 +589,38 @@ class RV64CodeGen {
         for (size_t i = 0; i < regArgCount; ++i) {
           loadOperand(inst.args[i], argRegs[i], os);
         }
+        if (inst.indirect) {
+          throw std::runtime_error("rv64 backend: indirect calls are not supported yet");
+        }
         os << "  call " << inst.callee << "\n";
         if (stackArgBytes > 0) emitAdjustSp(stackArgBytes, os);
-        if (inst.result >= 0) storeVReg(inst.result, "a0", os);
+        if (inst.result >= 0) {
+          switch (inst.retExt) {
+            case 1: os << "  slli a0, a0, 56\n  srai a0, a0, 56\n"; break;
+            case 2: os << "  andi a0, a0, 255\n"; break;
+            case 3: os << "  slli a0, a0, 48\n  srai a0, a0, 48\n"; break;
+            case 4: os << "  slli a0, a0, 48\n  srli a0, a0, 48\n"; break;
+            case 5: os << "  sext.w a0, a0\n"; break;
+            case 6: os << "  slli a0, a0, 32\n  srli a0, a0, 32\n"; break;
+            default: break;
+          }
+          storeVReg(inst.result, "a0", os);
+        }
         break;
       }
+      case ir::Opcode::UDiv: emitBinOpRV("divu", inst, os, nullptr); break;
+      case ir::Opcode::URem: emitBinOpRV("remu", inst, os, nullptr); break;
+      case ir::Opcode::FAdd:
+      case ir::Opcode::FSub:
+      case ir::Opcode::FMul:
+      case ir::Opcode::FDiv:
+      case ir::Opcode::FNeg:
+      case ir::Opcode::FCmp:
+      case ir::Opcode::SIToFP:
+      case ir::Opcode::FPToSI:
+      case ir::Opcode::VaStart:
+      case ir::Opcode::CallRet2:
+        throw std::runtime_error("rv64 backend: floating-point / varargs not supported yet");
       case ir::Opcode::Phi:
         assert(false && "phi must be lowered before rv64 codegen");
         break;

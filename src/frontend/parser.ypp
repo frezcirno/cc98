@@ -57,7 +57,7 @@
     Expression *expression;
     ExpressionStatement *expressionStatement;
     FileUnit *unitType;
-    float fVal;
+    double fVal;
     FunctionDefinition *functionDefinition;
     FunctionSpecifier *functionSpecifier;
     FuncUnit *node;
@@ -65,7 +65,7 @@
     Identifier *identifier;
     InitDeclarator *initDeclarator;
     Initializer *initializer;
-    int iVal;
+    IntLit iVal;
     ParameterDeclaration *parameterDeclarationBase;
     ParameterList *parameterList;
     Pointer *pointer;

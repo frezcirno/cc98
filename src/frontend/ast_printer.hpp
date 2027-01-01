@@ -46,7 +46,7 @@ public:
   }
   void visit(ConstantI* n) override
   {
-    printIndent("ConstantI %d\n", n->val);
+    printIndent("ConstantI %lld\n", (long long)n->val);
   }
   void visit(ConstantF* n) override
   {

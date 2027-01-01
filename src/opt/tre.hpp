@@ -17,7 +17,7 @@ class TREPass : public Pass {
   const char* name() const override { return "tre"; }
 
   bool run(ir::Function& fn) override {
-    if (fn.blocks.empty() || fn.isDecl) return false;
+    if (fn.blocks.empty() || fn.isDecl || fn.isVariadic || fn.ret2 != 0) return false;
     // Skip functions with allocas (looping back to entry would re-use stack slots unsafely)
     for (const auto& bb : fn.blocks) {
       for (const auto& inst : bb->insts) {

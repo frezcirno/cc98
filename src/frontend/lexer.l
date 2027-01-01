@@ -4,6 +4,9 @@
 
 %{
     #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <ctype.h>
     #include "ast.hpp"
     #include "parser.tab.hpp"
 
@@ -17,25 +20,62 @@
     extern int sym_type(const char *);
 
     #define LOAD_STR yylval->stringValue = strdup(yytext)
-    #define LOAD_INT yylval->iVal = strtol(yytext, NULL, 0)
+    static IntLit parse_int_lit(const char* text) {
+        IntLit lit{};
+        lit.isHexOct = (text[0] == '0' && text[1] != '\0');
+        lit.v = (long long)strtoull(text, NULL, 0);
+        const char* p = text + strlen(text);
+        while (p > text && (p[-1] == 'u' || p[-1] == 'U' || p[-1] == 'l' || p[-1] == 'L')) {
+            --p;
+            if (*p == 'u' || *p == 'U') lit.isUnsigned = true;
+            else lit.longness++;
+        }
+        return lit;
+    }
+    static int parse_escape(const char** pp) {
+        const char* p = *pp;  /* points after the backslash */
+        int v;
+        switch (*p) {
+            case 'n': v = '\n'; ++p; break;
+            case 't': v = '\t'; ++p; break;
+            case 'r': v = '\r'; ++p; break;
+            case 'a': v = '\a'; ++p; break;
+            case 'b': v = '\b'; ++p; break;
+            case 'f': v = '\f'; ++p; break;
+            case 'v': v = '\v'; ++p; break;
+            case '\\': v = '\\'; ++p; break;
+            case '\'': v = '\''; ++p; break;
+            case '"': v = '"'; ++p; break;
+            case '?': v = '?'; ++p; break;
+            case 'x': {
+                ++p; v = 0;
+                while (isxdigit((unsigned char)*p)) {
+                    v = v * 16 + (isdigit((unsigned char)*p) ? *p - '0' : (tolower((unsigned char)*p) - 'a' + 10));
+                    ++p;
+                }
+                break;
+            }
+            default:
+                if (*p >= '0' && *p <= '7') {
+                    v = 0;
+                    for (int k = 0; k < 3 && *p >= '0' && *p <= '7'; ++k, ++p) v = v * 8 + (*p - '0');
+                } else {
+                    v = (unsigned char)*p; ++p;
+                }
+                break;
+        }
+        *pp = p;
+        return v;
+    }
+    #define LOAD_INT yylval->iVal = parse_int_lit(yytext)
     #define LOAD_CHAR do { \
         const char* p = yytext; \
         while (*p && *p != '\'') ++p; \
         if (*p == '\'') ++p; \
-        if (*p == '\\') { \
-            ++p; \
-            switch (*p) { \
-                case 'n': yylval->iVal = '\n'; break; \
-                case 't': yylval->iVal = '\t'; break; \
-                case 'r': yylval->iVal = '\r'; break; \
-                case '0': yylval->iVal = '\0'; break; \
-                case '\\': yylval->iVal = '\\'; break; \
-                case '\'': yylval->iVal = '\''; break; \
-                default: yylval->iVal = (unsigned char)*p; break; \
-            } \
-        } else { \
-            yylval->iVal = (unsigned char)*p; \
-        } \
+        IntLit lit{}; lit.isChar = true; \
+        if (*p == '\\') { ++p; lit.v = (signed char)parse_escape(&p); } \
+        else { lit.v = (signed char)*p; } \
+        yylval->iVal = lit; \
     } while (0)
     #define LOAD_FLOAT yylval->fVal = strtod(yytext, NULL)
 %}

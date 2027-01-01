@@ -64,6 +64,18 @@ const char* opcodeName(Opcode op) {
     case Opcode::Call: return "call";
     case Opcode::Phi: return "phi";
     case Opcode::Copy: return "copy";
+    case Opcode::UDiv: return "udiv";
+    case Opcode::URem: return "urem";
+    case Opcode::FAdd: return "fadd";
+    case Opcode::FSub: return "fsub";
+    case Opcode::FMul: return "fmul";
+    case Opcode::FDiv: return "fdiv";
+    case Opcode::FNeg: return "fneg";
+    case Opcode::FCmp: return "fcmp";
+    case Opcode::SIToFP: return "sitofp";
+    case Opcode::FPToSI: return "fptosi";
+    case Opcode::VaStart: return "va_start";
+    case Opcode::CallRet2: return "callret2";
   }
   return "unknown";
 }
@@ -76,6 +88,10 @@ const char* icmpPredName(ICmpPred pred) {
     case ICmpPred::GE: return "ge";
     case ICmpPred::EQ: return "eq";
     case ICmpPred::NE: return "ne";
+    case ICmpPred::ULT: return "ult";
+    case ICmpPred::ULE: return "ule";
+    case ICmpPred::UGT: return "ugt";
+    case ICmpPred::UGE: return "uge";
   }
   return "?";
 }
@@ -149,8 +165,15 @@ std::string formatInst(const Inst& inst) {
       else
         os << "ret " << formatOperand(inst.args[0]);
       break;
+    case Opcode::FCmp:
+      os << "fcmp " << icmpPredName(inst.pred) << " " << formatOperand(inst.args[0]) << ", "
+         << formatOperand(inst.args[1]);
+      break;
     case Opcode::Call:
-      os << "call @" << inst.callee << "(";
+      if (inst.indirect)
+        os << "call *(";
+      else
+        os << "call @" << inst.callee << "(";
       for (size_t i = 0; i < inst.args.size(); ++i) {
         if (i > 0) os << ", ";
         os << formatOperand(inst.args[i]);
@@ -181,8 +204,19 @@ void printModule(const Module& mod, std::ostream& os) {
     os << "@" << s.label << " = const str " << s.raw << "\n";
   }
   for (const auto& g : mod.globals) {
-    os << "@" << g.name << " = global i64[" << g.slots << "]";
-    if (g.hasInit) os << " = " << g.initVal;
+    os << "@" << g.name << " = " << (g.isStatic ? "internal " : "") << "global [" << g.size
+       << " x i8], align " << g.align;
+    if (g.hasInit) {
+      os << " = {";
+      for (size_t i = 0; i < g.data.size(); ++i) {
+        const auto& d = g.data[i];
+        if (i > 0) os << ", ";
+        if (d.kind == DataItem::Kind::Int) os << "i" << d.size * 8 << " " << d.val;
+        else if (d.kind == DataItem::Kind::Sym) os << "ptr @" << d.sym << (d.val ? "+" + std::to_string(d.val) : "");
+        else os << "zero " << d.size;
+      }
+      os << "}";
+    }
     os << "\n";
   }
   if (!mod.globals.empty() || !mod.strings.empty()) os << "\n";

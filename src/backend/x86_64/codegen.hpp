@@ -58,26 +58,36 @@ class X86CodeGen {
     }
     if (!mod.globals.empty()) {
       os << ".section .data\n";
-      os << ".align 8\n";
       for (const auto& g : mod.globals) {
-        os << ".globl " << g.name << "\n";
+        if (!g.isStatic) os << ".globl " << g.name << "\n";
+        os << ".p2align " << __builtin_ctz(static_cast<unsigned>(g.align > 0 ? g.align : 1)) << "\n";
+        os << ".type " << g.name << ", @object\n";
+        os << ".size " << g.name << ", " << g.size << "\n";
         os << g.name << ":\n";
-        if (!g.initStr.empty()) {
-          os << "  .asciz " << g.initStr << "\n";
-        } else if (!g.initList.empty()) {
-          for (int64_t v : g.initList) {
-            os << "  .quad " << v << "\n";
-          }
-          if (static_cast<int>(g.initList.size()) < g.slots) {
-            os << "  .zero " << ((g.slots - static_cast<int>(g.initList.size())) * 8) << "\n";
-          }
-        } else if (!g.initSym.empty()) {
-          os << "  .quad " << g.initSym << "\n";
-        } else if (g.slots == 1) {
-          os << "  .quad " << (g.hasInit ? g.initVal : 0) << "\n";
-        } else {
-          os << "  .zero " << (g.slots * 8) << "\n";
+        if (!g.hasInit) {
+          os << "  .zero " << g.size << "\n";
+          continue;
         }
+        int emitted = 0;
+        for (const auto& d : g.data) {
+          switch (d.kind) {
+            case ir::DataItem::Kind::Int:
+              os << (d.size == 1 ? "  .byte " : d.size == 2 ? "  .short " : d.size == 4 ? "  .long " : "  .quad ")
+                 << d.val << "\n";
+              break;
+            case ir::DataItem::Kind::Sym:
+              os << "  .quad " << d.sym;
+              if (d.val > 0) os << "+" << d.val;
+              else if (d.val < 0) os << d.val;
+              os << "\n";
+              break;
+            case ir::DataItem::Kind::Zero:
+              os << "  .zero " << d.size << "\n";
+              break;
+          }
+          emitted += d.size;
+        }
+        if (emitted < g.size) os << "  .zero " << (g.size - emitted) << "\n";
       }
       os << "\n";
     }
@@ -147,8 +157,28 @@ class X86CodeGen {
       case ir::ICmpPred::GE: return ir::ICmpPred::LT;
       case ir::ICmpPred::EQ: return ir::ICmpPred::NE;
       case ir::ICmpPred::NE: return ir::ICmpPred::EQ;
+      case ir::ICmpPred::ULT: return ir::ICmpPred::UGE;
+      case ir::ICmpPred::ULE: return ir::ICmpPred::UGT;
+      case ir::ICmpPred::UGT: return ir::ICmpPred::ULE;
+      case ir::ICmpPred::UGE: return ir::ICmpPred::ULT;
     }
     return ir::ICmpPred::NE;
+  }
+
+  static const char* ccSuffix(ir::ICmpPred p) {
+    switch (p) {
+      case ir::ICmpPred::LT: return "l";
+      case ir::ICmpPred::LE: return "le";
+      case ir::ICmpPred::GT: return "g";
+      case ir::ICmpPred::GE: return "ge";
+      case ir::ICmpPred::EQ: return "e";
+      case ir::ICmpPred::NE: return "ne";
+      case ir::ICmpPred::ULT: return "b";
+      case ir::ICmpPred::ULE: return "be";
+      case ir::ICmpPred::UGT: return "a";
+      case ir::ICmpPred::UGE: return "ae";
+    }
+    return "e";
   }
   void emitFunction(const ir::Function& fn, std::ostream& os) {
     bool hasCall = false;
@@ -162,6 +192,7 @@ class X86CodeGen {
       if (hasCall) break;
     }
 
+    if (fn.isVariadic) hasCall = true;  // keep arg registers out of the allocation pool
     int curNumRegs = 0;
     if (!hasCall) {
       activeRegNames_ = kLeafAllocRegs;
@@ -190,6 +221,10 @@ class X86CodeGen {
       return localTop;
     };
 
+    // Variadic functions: register save area (6 GPRs + 8 XMMs) for va_arg
+    vaSaveOff_ = 0;
+    if (fn.isVariadic) vaSaveOff_ = allocBytes(176);
+
     // Reserve stack slots for Allocas and spilled vregs only
     for (const auto& p : fn.params) {
       if (!ra_.regOf.count(p.vreg) && !spillOffset_.count(p.vreg)) {
@@ -212,10 +247,26 @@ class X86CodeGen {
     int alignedTotal = ((localTop + 15) / 16) * 16;
     subBytes_ = alignedTotal - savedBytes_;
 
-    frameless_ = !hasCall && savedRegs_.empty() && allocaOffset_.empty() && spillOffset_.empty() &&
-                 fn.params.size() <= 6;
+    // Classify parameters (System V): GPR, XMM or stack
+    numGpParams_ = 0;
+    numFpParams_ = 0;
+    numStackParams_ = 0;
+    for (const auto& p : fn.params) {
+      if (p.onStack) {
+        ++numStackParams_;
+      } else if (p.isFloat) {
+        if (numFpParams_ < 8) ++numFpParams_;
+        else ++numStackParams_;
+      } else {
+        if (numGpParams_ < 6) ++numGpParams_;
+        else ++numStackParams_;
+      }
+    }
 
-    os << ".globl " << fn.name << "\n";
+    frameless_ = !hasCall && savedRegs_.empty() && allocaOffset_.empty() && spillOffset_.empty() &&
+                 numStackParams_ == 0 && !fn.isVariadic;
+
+    if (!fn.isStatic) os << ".globl " << fn.name << "\n";
     os << ".type " << fn.name << ", @function\n";
     os << fn.name << ":\n";
     if (!frameless_) {
@@ -229,17 +280,30 @@ class X86CodeGen {
       }
     }
 
-    // Move incoming System V AMD64 ABI parameters safely (handling reg-to-reg cycles in leaf fns)
     static const char* argRegs[6] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
+    if (fn.isVariadic) {
+      for (int k = 0; k < 6; ++k) {
+        os << "  movq " << argRegs[k] << ", " << (-vaSaveOff_ + 8 * k) << "(%rbp)\n";
+      }
+      for (int k = 0; k < 8; ++k) {
+        os << "  movsd %xmm" << k << ", " << (-vaSaveOff_ + 48 + 16 * k) << "(%rbp)\n";
+      }
+    }
+    // Move incoming System V AMD64 ABI parameters safely (handling reg-to-reg cycles in leaf fns)
     std::vector<std::pair<std::string, std::string>> regMoves;  // (dst, src)
-    for (size_t i = 0; i < fn.params.size() && i < 6; ++i) {
-      int vreg = fn.params[i].vreg;
-      auto rit = ra_.regOf.find(vreg);
-      if (rit != ra_.regOf.end()) {
-        std::string dst = activeRegNames_[rit->second];
-        if (dst != argRegs[i]) regMoves.push_back({dst, argRegs[i]});
-      } else {
-        storeVReg(vreg, argRegs[i], os);
+    {
+      int gpIdx = 0;
+      for (const auto& p : fn.params) {
+        if (p.isFloat || p.onStack) continue;
+        if (gpIdx >= 6) break;
+        const char* src = argRegs[gpIdx++];
+        auto rit = ra_.regOf.find(p.vreg);
+        if (rit != ra_.regOf.end()) {
+          std::string dst = activeRegNames_[rit->second];
+          if (dst != src) regMoves.push_back({dst, src});
+        } else {
+          storeVReg(p.vreg, src, os);
+        }
       }
     }
     // Sequentialize parallel register moves using %rax to break cycles
@@ -269,10 +333,32 @@ class X86CodeGen {
         }
       }
     }
-    for (size_t i = 6; i < fn.params.size(); ++i) {
-      int callerOff = 16 + static_cast<int>(i - 6) * 8;
-      os << "  movq " << callerOff << "(%rbp), %rax\n";
-      storeVReg(fn.params[i].vreg, "%rax", os);
+    // Float parameters arrive in %xmm0-7: move them after the GPR parallel moves
+    // (leaf functions may allocate %rdi/%rsi/... which still hold incoming GPR args before)
+    {
+      int fpIdx = 0;
+      for (const auto& p : fn.params) {
+        if (!p.isFloat || p.onStack) continue;
+        if (fpIdx >= 8) break;
+        std::string xr = "%xmm" + std::to_string(fpIdx++);
+        const char* dst = physRegOfVReg(p.vreg);
+        if (dst) {
+          os << "  movq " << xr << ", " << dst << "\n";
+        } else {
+          os << "  movq " << xr << ", %rax\n";
+          storeVReg(p.vreg, "%rax", os);
+        }
+      }
+    }
+    {
+      int gpIdx = 0, fpIdx = 0, stackIdx = 0;
+      for (const auto& p : fn.params) {
+        bool inReg = !p.onStack && (p.isFloat ? (fpIdx++ < 8) : (gpIdx++ < 6));
+        if (inReg) continue;
+        int callerOff = 16 + stackIdx++ * 8;
+        os << "  movq " << callerOff << "(%rbp), %rax\n";
+        storeVReg(p.vreg, "%rax", os);
+      }
     }
 
     // Count vreg uses to enable ICmp + CondBr fusion when ICmp result is single-use
@@ -376,42 +462,73 @@ class X86CodeGen {
 
   void emitFusedGepLoad(const ir::Inst& gep, const ir::Inst& ld, std::ostream& os) {
     std::string addr = formatMemExpr(gep, "%rax", "%rcx", os);
+    emitLoadFrom(addr, ld, os);
+  }
+
+  // Width/sign/float-aware load from a memory operand string into ld.result
+  void emitLoadFrom(const std::string& addr, const ir::Inst& ld, std::ostream& os) {
     const char* dstPhys = physRegOfVReg(ld.result);
     const char* dst = dstPhys ? dstPhys : "%rax";
-    if (ld.memWidth == 1)
+    if (ld.memFloat32) {
+      os << "  movss " << addr << ", %xmm0\n";
+      os << "  cvtss2sd %xmm0, %xmm0\n";
+      os << "  movq %xmm0, " << dst << "\n";
+    } else if (ld.memWidth == 1) {
       os << (ld.memUnsigned ? "  movzbq " : "  movsbq ") << addr << ", " << dst << "\n";
-    else if (ld.memWidth == 4)
-      os << "  movslq " << addr << ", " << dst << "\n";
-    else
+    } else if (ld.memWidth == 2) {
+      os << (ld.memUnsigned ? "  movzwq " : "  movswq ") << addr << ", " << dst << "\n";
+    } else if (ld.memWidth == 4) {
+      if (ld.memUnsigned) {
+        os << "  movl " << addr << ", %eax\n";
+        if (std::string(dst) != "%rax") os << "  movq %rax, " << dst << "\n";
+      } else {
+        os << "  movslq " << addr << ", " << dst << "\n";
+      }
+    } else {
       os << "  movq " << addr << ", " << dst << "\n";
+    }
     if (!dstPhys) storeVReg(ld.result, dst, os);
   }
 
-  void emitFusedGepStore(const ir::Inst& gep, const ir::Inst& st, std::ostream& os) {
-    std::string addr = formatMemExpr(gep, "%rcx", "%rdx", os);
-    if (st.args[0].isImm() && fitsImm32(st.args[0].imm)) {
-      if (st.memWidth == 1)
-        os << "  movb $" << (st.args[0].imm & 0xff) << ", " << addr << "\n";
-      else if (st.memWidth == 4)
-        os << "  movl $" << st.args[0].imm << ", " << addr << "\n";
-      else
-        os << "  movq $" << st.args[0].imm << ", " << addr << "\n";
+  // Width/float-aware store of st.args[0] to a memory operand string (clobbers %rax/%xmm0)
+  void emitStoreTo(const std::string& addr, const ir::Inst& st, std::ostream& os) {
+    if (st.memFloat32) {
+      loadOperand(st.args[0], "%rax", os);
+      os << "  movq %rax, %xmm0\n";
+      os << "  cvtsd2ss %xmm0, %xmm0\n";
+      os << "  movss %xmm0, " << addr << "\n";
       return;
     }
-    if (st.memWidth == 1) {
-      loadOperand(st.args[0], "%rax", os);
-      os << "  movb %al, " << addr << "\n";
-    } else if (st.memWidth == 4) {
-      loadOperand(st.args[0], "%rax", os);
-      os << "  movl %eax, " << addr << "\n";
-    } else {
+    if (st.args[0].isImm() && fitsImm32(st.args[0].imm)) {
+      int64_t v = st.args[0].imm;
+      if (st.memWidth == 1)
+        os << "  movb $" << (v & 0xff) << ", " << addr << "\n";
+      else if (st.memWidth == 2)
+        os << "  movw $" << (v & 0xffff) << ", " << addr << "\n";
+      else if (st.memWidth == 4)
+        os << "  movl $" << static_cast<int32_t>(v) << ", " << addr << "\n";
+      else
+        os << "  movq $" << v << ", " << addr << "\n";
+      return;
+    }
+    if (st.memWidth == 8) {
       const char* valReg = physRegOf(st.args[0]);
       if (!valReg) {
         loadOperand(st.args[0], "%rax", os);
         valReg = "%rax";
       }
       os << "  movq " << valReg << ", " << addr << "\n";
+      return;
     }
+    loadOperand(st.args[0], "%rax", os);
+    if (st.memWidth == 1) os << "  movb %al, " << addr << "\n";
+    else if (st.memWidth == 2) os << "  movw %ax, " << addr << "\n";
+    else os << "  movl %eax, " << addr << "\n";
+  }
+
+  void emitFusedGepStore(const ir::Inst& gep, const ir::Inst& st, std::ostream& os) {
+    std::string addr = formatMemExpr(gep, "%rcx", "%rdx", os);
+    emitStoreTo(addr, st, os);
   }
 
   void emitFusedCmpBr(const ir::Function& fn, const ir::Inst& cmp, const ir::Inst& br,
@@ -429,17 +546,7 @@ class X86CodeGen {
       loadOperand(cmp.args[1], "%rcx", os);
       os << "  cmpq %rcx, " << lhsReg << "\n";
     }
-    auto jccName = [](ir::ICmpPred p) -> const char* {
-      switch (p) {
-        case ir::ICmpPred::LT: return "jl";
-        case ir::ICmpPred::LE: return "jle";
-        case ir::ICmpPred::GT: return "jg";
-        case ir::ICmpPred::GE: return "jge";
-        case ir::ICmpPred::EQ: return "je";
-        case ir::ICmpPred::NE: return "jne";
-      }
-      return "je";
-    };
+    auto jccName = [](ir::ICmpPred p) -> std::string { return std::string("j") + ccSuffix(p); };
 
     // Branch inversion: if true target is fallthrough nextBB, invert condition to jump to false target
     if (br.targetTrue == nextBB && br.targetFalse != nextBB) {
@@ -458,7 +565,10 @@ class X86CodeGen {
 
   void loadOperand(const ir::Operand& op, const char* reg, std::ostream& os) {
     if (op.isImm()) {
-      os << "  movq $" << op.imm << ", " << reg << "\n";
+      if (fitsImm32(op.imm))
+        os << "  movq $" << op.imm << ", " << reg << "\n";
+      else
+        os << "  movabsq $" << op.imm << ", " << reg << "\n";
     } else if (op.isGlobal()) {
       os << "  leaq " << op.globalName << "(%rip), " << reg << "\n";
     } else if (op.isVReg()) {
@@ -562,16 +672,7 @@ class X86CodeGen {
           loadOperand(inst.args[0], "%rax", os);
           ptrReg = "%rax";
         }
-        const char* dstPhys = physRegOfVReg(inst.result);
-        const char* dst = dstPhys ? dstPhys : "%rax";
-        if (inst.memWidth == 1) {
-          os << (inst.memUnsigned ? "  movzbq (" : "  movsbq (") << ptrReg << "), " << dst << "\n";
-        } else if (inst.memWidth == 4) {
-          os << "  movslq (" << ptrReg << "), " << dst << "\n";
-        } else {
-          os << "  movq (" << ptrReg << "), " << dst << "\n";
-        }
-        if (!dstPhys) storeVReg(inst.result, dst, os);
+        emitLoadFrom(std::string("(") + ptrReg + ")", inst, os);
         break;
       }
       case ir::Opcode::Store: {
@@ -580,27 +681,7 @@ class X86CodeGen {
           loadOperand(inst.args[1], "%rcx", os);
           ptrReg = "%rcx";
         }
-        if (inst.args[0].isImm() && fitsImm32(inst.args[0].imm)) {
-          if (inst.memWidth == 1)
-            os << "  movb $" << (inst.args[0].imm & 0xff) << ", (" << ptrReg << ")\n";
-          else if (inst.memWidth == 4)
-            os << "  movl $" << inst.args[0].imm << ", (" << ptrReg << ")\n";
-          else
-            os << "  movq $" << inst.args[0].imm << ", (" << ptrReg << ")\n";
-        } else if (inst.memWidth == 1) {
-          loadOperand(inst.args[0], "%rax", os);
-          os << "  movb %al, (" << ptrReg << ")\n";
-        } else if (inst.memWidth == 4) {
-          loadOperand(inst.args[0], "%rax", os);
-          os << "  movl %eax, (" << ptrReg << ")\n";
-        } else {
-          const char* valReg = physRegOf(inst.args[0]);
-          if (!valReg) {
-            loadOperand(inst.args[0], "%rax", os);
-            valReg = "%rax";
-          }
-          os << "  movq " << valReg << ", (" << ptrReg << ")\n";
-        }
+        emitStoreTo(std::string("(") + ptrReg + ")", inst, os);
         break;
       }
       case ir::Opcode::Gep: {
@@ -691,6 +772,115 @@ class X86CodeGen {
         storeVReg(inst.result, inst.op == ir::Opcode::SDiv ? "%rax" : "%rdx", os);
         break;
       }
+      case ir::Opcode::UDiv:
+      case ir::Opcode::URem: {
+        loadOperand(inst.args[0], "%rax", os);
+        loadOperand(inst.args[1], "%rcx", os);
+        os << "  xorl %edx, %edx\n";
+        os << "  divq %rcx\n";
+        storeVReg(inst.result, inst.op == ir::Opcode::UDiv ? "%rax" : "%rdx", os);
+        break;
+      }
+      case ir::Opcode::FAdd:
+      case ir::Opcode::FSub:
+      case ir::Opcode::FMul:
+      case ir::Opcode::FDiv: {
+        const char* mn = inst.op == ir::Opcode::FAdd   ? "addsd"
+                         : inst.op == ir::Opcode::FSub ? "subsd"
+                         : inst.op == ir::Opcode::FMul ? "mulsd"
+                                                       : "divsd";
+        loadOperand(inst.args[0], "%rax", os);
+        os << "  movq %rax, %xmm0\n";
+        loadOperand(inst.args[1], "%rcx", os);
+        os << "  movq %rcx, %xmm1\n";
+        os << "  " << mn << " %xmm1, %xmm0\n";
+        const char* dstPhys = physRegOfVReg(inst.result);
+        if (dstPhys) {
+          os << "  movq %xmm0, " << dstPhys << "\n";
+        } else {
+          os << "  movq %xmm0, %rax\n";
+          storeVReg(inst.result, "%rax", os);
+        }
+        break;
+      }
+      case ir::Opcode::FNeg: {
+        loadOperand(inst.args[0], "%rax", os);
+        os << "  btcq $63, %rax\n";
+        storeVReg(inst.result, "%rax", os);
+        break;
+      }
+      case ir::Opcode::FCmp: {
+        // ucomisd: CF/ZF/PF; unordered (NaN) compares are false except `!=`
+        loadOperand(inst.args[0], "%rax", os);
+        os << "  movq %rax, %xmm0\n";
+        loadOperand(inst.args[1], "%rcx", os);
+        os << "  movq %rcx, %xmm1\n";
+        switch (inst.pred) {
+          case ir::ICmpPred::GT:
+          case ir::ICmpPred::UGT:
+            os << "  ucomisd %xmm1, %xmm0\n  seta %al\n";
+            break;
+          case ir::ICmpPred::GE:
+          case ir::ICmpPred::UGE:
+            os << "  ucomisd %xmm1, %xmm0\n  setae %al\n";
+            break;
+          case ir::ICmpPred::LT:
+          case ir::ICmpPred::ULT:
+            os << "  ucomisd %xmm0, %xmm1\n  seta %al\n";
+            break;
+          case ir::ICmpPred::LE:
+          case ir::ICmpPred::ULE:
+            os << "  ucomisd %xmm0, %xmm1\n  setae %al\n";
+            break;
+          case ir::ICmpPred::EQ:
+            os << "  ucomisd %xmm1, %xmm0\n  sete %al\n  setnp %cl\n  andb %cl, %al\n";
+            break;
+          case ir::ICmpPred::NE:
+            os << "  ucomisd %xmm1, %xmm0\n  setne %al\n  setp %cl\n  orb %cl, %al\n";
+            break;
+        }
+        const char* dstPhys = physRegOfVReg(inst.result);
+        const char* dst = dstPhys ? dstPhys : "%rax";
+        os << "  movzbq %al, " << dst << "\n";
+        if (!dstPhys) storeVReg(inst.result, dst, os);
+        break;
+      }
+      case ir::Opcode::SIToFP: {
+        loadOperand(inst.args[0], "%rax", os);
+        os << "  cvtsi2sdq %rax, %xmm0\n";
+        os << "  movq %xmm0, %rax\n";
+        storeVReg(inst.result, "%rax", os);
+        break;
+      }
+      case ir::Opcode::FPToSI: {
+        loadOperand(inst.args[0], "%rax", os);
+        os << "  movq %rax, %xmm0\n";
+        os << "  cvttsd2siq %xmm0, %rax\n";
+        storeVReg(inst.result, "%rax", os);
+        break;
+      }
+      case ir::Opcode::CallRet2: {
+        bool firstF = !inst.argFloat.empty() && inst.argFloat[0];
+        const char* src = inst.retFloat ? (firstF ? "%xmm1" : "%xmm0") : "%rdx";
+        const char* dstPhys = physRegOfVReg(inst.result);
+        if (dstPhys) {
+          os << "  movq " << src << ", " << dstPhys << "\n";
+        } else {
+          os << "  movq " << src << ", %rax\n";
+          storeVReg(inst.result, "%rax", os);
+        }
+        break;
+      }
+      case ir::Opcode::VaStart: {
+        loadOperand(inst.args[0], "%rdx", os);
+        os << "  movl $" << 8 * numGpParams_ << ", (%rdx)\n";
+        os << "  movl $" << 48 + 16 * numFpParams_ << ", 4(%rdx)\n";
+        os << "  leaq " << 16 + 8 * numStackParams_ << "(%rbp), %rcx\n";
+        os << "  movq %rcx, 8(%rdx)\n";
+        os << "  leaq " << -vaSaveOff_ << "(%rbp), %rcx\n";
+        os << "  movq %rcx, 16(%rdx)\n";
+        break;
+      }
       case ir::Opcode::And:
         emitBinOpX86("andq", inst, os, /*commutative=*/true);
         break;
@@ -775,16 +965,7 @@ class X86CodeGen {
           loadOperand(inst.args[1], "%rcx", os);
           os << "  cmpq %rcx, " << lhsReg << "\n";
         }
-        const char* setcc = "sete";
-        switch (inst.pred) {
-          case ir::ICmpPred::LT: setcc = "setl"; break;
-          case ir::ICmpPred::LE: setcc = "setle"; break;
-          case ir::ICmpPred::GT: setcc = "setg"; break;
-          case ir::ICmpPred::GE: setcc = "setge"; break;
-          case ir::ICmpPred::EQ: setcc = "sete"; break;
-          case ir::ICmpPred::NE: setcc = "setne"; break;
-        }
-        os << "  " << setcc << " %al\n";
+        os << "  set" << ccSuffix(inst.pred) << " %al\n";
         const char* dstPhys = physRegOfVReg(inst.result);
         const char* dst = dstPhys ? dstPhys : "%rax";
         os << "  movzbq %al, " << dst << "\n";
@@ -892,8 +1073,28 @@ class X86CodeGen {
         break;
       }
       case ir::Opcode::Ret:
-        if (!inst.args.empty()) {
+        if (fn.ret2 != 0 && inst.args.size() >= 2) {
+          bool f0 = fn.retFloat, f1 = fn.ret2 == 2;
+          if (!f0 && !f1) {
+            loadOperand(inst.args[0], "%rax", os);
+            loadOperand(inst.args[1], "%rdx", os);
+          } else if (f0 && f1) {
+            loadOperand(inst.args[0], "%rax", os);
+            os << "  movq %rax, %xmm0\n";
+            loadOperand(inst.args[1], "%rax", os);
+            os << "  movq %rax, %xmm1\n";
+          } else if (!f0 && f1) {
+            loadOperand(inst.args[1], "%rcx", os);
+            os << "  movq %rcx, %xmm0\n";
+            loadOperand(inst.args[0], "%rax", os);
+          } else {
+            loadOperand(inst.args[0], "%rcx", os);
+            os << "  movq %rcx, %xmm0\n";
+            loadOperand(inst.args[1], "%rax", os);
+          }
+        } else if (!inst.args.empty()) {
           loadOperand(inst.args[0], "%rax", os);
+          if (fn.retFloat) os << "  movq %rax, %xmm0\n";
         }
         if (!frameless_) {
           if (savedBytes_ > 0) {
@@ -911,32 +1112,69 @@ class X86CodeGen {
         os << "  ret\n";
         break;
       case ir::Opcode::Call: {
-        size_t stackArgCount = inst.args.size() > 6 ? inst.args.size() - 6 : 0;
-        bool pad = (stackArgCount % 2) != 0;
+        size_t first = inst.indirect ? 1 : 0;
+        std::vector<size_t> gpArgs, fpArgs, stackArgs;
+        for (size_t i = first; i < inst.args.size(); ++i) {
+          size_t ai = i - first;
+          bool isF = ai < inst.argFloat.size() && inst.argFloat[ai];
+          bool forceStack = ai < inst.argStack.size() && inst.argStack[ai];
+          if (forceStack) {
+            stackArgs.push_back(i);
+          } else if (isF) {
+            if (fpArgs.size() < 8) fpArgs.push_back(i);
+            else stackArgs.push_back(i);
+          } else {
+            if (gpArgs.size() < 6) gpArgs.push_back(i);
+            else stackArgs.push_back(i);
+          }
+        }
+        bool pad = (stackArgs.size() % 2) != 0;
         if (pad) os << "  subq $8, %rsp\n";
-
-        // Push stack arguments (7th+) in reverse order
-        for (int i = static_cast<int>(inst.args.size()) - 1; i >= 6; --i) {
-          loadOperand(inst.args[i], "%rax", os);
+        for (auto it = stackArgs.rbegin(); it != stackArgs.rend(); ++it) {
+          loadOperand(inst.args[*it], "%rax", os);
           os << "  pushq %rax\n";
         }
-
-        // Load first 6 arguments directly into SysV ABI registers (disjoint from kAllocRegs!)
+        for (size_t k = 0; k < fpArgs.size(); ++k) {
+          loadOperand(inst.args[fpArgs[k]], "%rax", os);
+          os << "  movq %rax, %xmm" << k << "\n";
+        }
+        // Load GPR arguments directly into SysV ABI registers (disjoint from kAllocRegs!)
         static const char* argRegs[6] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
-        size_t regArgCount = std::min<size_t>(inst.args.size(), 6);
-        for (size_t i = 0; i < regArgCount; ++i) {
-          loadOperand(inst.args[i], argRegs[i], os);
+        for (size_t k = 0; k < gpArgs.size(); ++k) {
+          loadOperand(inst.args[gpArgs[k]], argRegs[k], os);
         }
-
-        // Only external (possibly variadic, e.g. printf) calls need %al = 0
-        if (!definedFuncs_.count(inst.callee)) {
-          os << "  xorl %eax, %eax\n";
+        if (inst.indirect) loadOperand(inst.args[0], "%r11", os);
+        // External / indirect (possibly variadic, e.g. printf) calls need %al = #vector regs
+        if (inst.indirect || !definedFuncs_.count(inst.callee)) {
+          if (fpArgs.empty())
+            os << "  xorl %eax, %eax\n";
+          else
+            os << "  movl $" << fpArgs.size() << ", %eax\n";
         }
-        os << "  call " << inst.callee << "\n";
+        if (inst.indirect)
+          os << "  call *%r11\n";
+        else
+          os << "  call " << inst.callee << "\n";
 
-        size_t cleanup = (stackArgCount + (pad ? 1 : 0)) * 8;
+        size_t cleanup = (stackArgs.size() + (pad ? 1 : 0)) * 8;
         if (cleanup > 0) os << "  addq $" << cleanup << ", %rsp\n";
-        if (inst.result >= 0) storeVReg(inst.result, "%rax", os);
+        if (inst.result >= 0) {
+          if (inst.retFloat) {
+            if (inst.ret2 == 1) os << "  movq %rax, %rdx\n";  // second INTEGER eightbyte came back in %rax
+            os << "  movq %xmm0, %rax\n";
+          } else {
+            switch (inst.retExt) {
+              case 1: os << "  movsbq %al, %rax\n"; break;
+              case 2: os << "  movzbl %al, %eax\n"; break;
+              case 3: os << "  movswq %ax, %rax\n"; break;
+              case 4: os << "  movzwl %ax, %eax\n"; break;
+              case 5: os << "  movslq %eax, %rax\n"; break;
+              case 6: os << "  movl %eax, %eax\n"; break;
+              default: break;
+            }
+          }
+          storeVReg(inst.result, "%rax", os);
+        }
         break;
       }
       case ir::Opcode::Phi:
@@ -954,6 +1192,10 @@ class X86CodeGen {
   int savedBytes_ = 0;
   int subBytes_ = 0;
   int divLabelCounter_ = 0;
+  int vaSaveOff_ = 0;
+  int numGpParams_ = 0;
+  int numFpParams_ = 0;
+  int numStackParams_ = 0;
   int jtCounter_ = 0;
   std::ostringstream jumpTables_;
   std::unordered_set<std::string> definedFuncs_;

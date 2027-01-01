@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
   if (preprocess) {
     preprocessedPath = "/tmp/cc98_pp_" + std::to_string(getpid()) + ".c";
     std::string cmd = "gcc -E -P -x c";
-    if (nostdinc) cmd += " -nostdinc";
+    if (nostdinc) cmd += " -nostdinc -U__GNUC__ -U__GNUC_MINOR__ -U__GNUC_PATCHLEVEL__ -D__cc98__=1";
     for (const auto& dir : includeDirs) {
       cmd += " -I \"" + dir + "\"";
     }

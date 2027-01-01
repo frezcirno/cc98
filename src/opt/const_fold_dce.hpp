@@ -156,8 +156,18 @@ class ConstFoldDCEPass : public Pass {
           case ir::Opcode::Add: return ir::Operand::makeImm(x + y);
           case ir::Opcode::Sub: return ir::Operand::makeImm(x - y);
           case ir::Opcode::Mul: return ir::Operand::makeImm(x * y);
-          case ir::Opcode::SDiv: return y != 0 ? ir::Operand::makeImm(x / y) : ir::Operand::makeNone();
-          case ir::Opcode::SRem: return y != 0 ? ir::Operand::makeImm(x % y) : ir::Operand::makeNone();
+          case ir::Opcode::SDiv:
+            if (y == 0 || (y == -1 && x == INT64_MIN)) return ir::Operand::makeNone();
+            return ir::Operand::makeImm(x / y);
+          case ir::Opcode::SRem:
+            if (y == 0 || (y == -1 && x == INT64_MIN)) return ir::Operand::makeNone();
+            return ir::Operand::makeImm(x % y);
+          case ir::Opcode::UDiv:
+            if (y == 0) return ir::Operand::makeNone();
+            return ir::Operand::makeImm(static_cast<int64_t>(static_cast<uint64_t>(x) / static_cast<uint64_t>(y)));
+          case ir::Opcode::URem:
+            if (y == 0) return ir::Operand::makeNone();
+            return ir::Operand::makeImm(static_cast<int64_t>(static_cast<uint64_t>(x) % static_cast<uint64_t>(y)));
           case ir::Opcode::And: return ir::Operand::makeImm(x & y);
           case ir::Opcode::Or: return ir::Operand::makeImm(x | y);
           case ir::Opcode::Xor: return ir::Operand::makeImm(x ^ y);
@@ -175,6 +185,10 @@ class ConstFoldDCEPass : public Pass {
               case ir::ICmpPred::GE: r = x >= y; break;
               case ir::ICmpPred::EQ: r = x == y; break;
               case ir::ICmpPred::NE: r = x != y; break;
+              case ir::ICmpPred::ULT: r = static_cast<uint64_t>(x) < static_cast<uint64_t>(y); break;
+              case ir::ICmpPred::ULE: r = static_cast<uint64_t>(x) <= static_cast<uint64_t>(y); break;
+              case ir::ICmpPred::UGT: r = static_cast<uint64_t>(x) > static_cast<uint64_t>(y); break;
+              case ir::ICmpPred::UGE: r = static_cast<uint64_t>(x) >= static_cast<uint64_t>(y); break;
             }
             return ir::Operand::makeImm(r ? 1 : 0);
           }

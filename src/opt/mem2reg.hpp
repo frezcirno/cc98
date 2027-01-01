@@ -52,6 +52,28 @@ class Mem2RegPass : public Pass {
     }
     if (promotable.empty()) return false;
 
+    // Only promote allocas accessed with a single uniform width (no type punning through memory)
+    {
+      std::unordered_map<int, int> width;
+      std::unordered_map<int, bool> f32;
+      for (const auto& bb : fn.blocks) {
+        for (const auto& inst : bb->insts) {
+          int a = -1;
+          if (inst->op == ir::Opcode::Load && inst->args[0].isVReg()) a = inst->args[0].vreg;
+          if (inst->op == ir::Opcode::Store && inst->args[1].isVReg()) a = inst->args[1].vreg;
+          if (a < 0 || !promotable.count(a)) continue;
+          auto it = width.find(a);
+          if (it == width.end()) {
+            width[a] = inst->memWidth;
+            f32[a] = inst->memFloat32;
+          } else if (it->second != inst->memWidth || f32[a] != inst->memFloat32) {
+            promotable.erase(a);
+          }
+        }
+      }
+    }
+    if (promotable.empty()) return false;
+
     DomTree dom;
     dom.build(fn);
 
