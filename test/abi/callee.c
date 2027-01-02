@@ -40,6 +40,18 @@ struct Pair pair(struct Pair p) {
     p.b += 2;
     return p;
 }
+struct FPair { float a; float b; };
+struct FPair fpair(struct FPair p) {
+    p.a += 1.0f;
+    p.b *= 2.0f;
+    return p;
+}
+struct FIPair { float a; int b; };
+struct FIPair fipair(struct FIPair p) {
+    p.a += 0.5f;
+    p.b += 3;
+    return p;
+}
 struct Aligned { char c; _Alignas(16) int i; };
 int layout(void) {
     struct Aligned s;

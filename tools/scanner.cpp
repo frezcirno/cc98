@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
   lexer_begin(&driver);
 
   while (1) {
-    token = yylex_orig(&yylval, &yylloc, &driver);
+    token = yylex_orig(&yylval, &yylloc, driver.scanner);
     if (token == 0) {
       break;
     }

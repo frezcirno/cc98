@@ -274,7 +274,8 @@ class IRGen {
     for (auto* initDecl : *n->initDecls) {
       frontend::ParsedDecl pd = sema_.parseDeclarator(initDecl->decl, base);
       if (isTypedef) {
-        sema_.registerTypedef(pd.name, pd.type);
+        int reqAl = std::max(sema_.requestedAlignment(n->declSpecs), initDecl->explicitAlign);
+        sema_.registerTypedef(pd.name, sema_.withAlign(pd.type, reqAl));
         continue;
       }
       if (pd.type->is_function()) {
@@ -282,9 +283,11 @@ class IRGen {
         continue;
       }
       Type* ty = completeArrayType(pd.type, initDecl->initializer);
+      int reqAl = std::max(sema_.requestedAlignment(n->declSpecs), initDecl->explicitAlign);
+      ty = sema_.withAlign(ty, reqAl);
       bindVar(pd.name, {Operand::makeGlobal(pd.name), ty});
       if (isExtern && !initDecl->initializer) continue;
-      defineGlobal(pd.name, ty, initDecl->initializer, isStatic, sema_.requestedAlignment(n->declSpecs));
+      defineGlobal(pd.name, ty, initDecl->initializer, isStatic, reqAl);
     }
   }
 
@@ -955,7 +958,8 @@ class IRGen {
     }
     for (const auto& [pname, ptype] : params) {
       if (Sema::isStructLike(ptype)) {
-        if (rv64_ && sema_.sizeOf(ptype) > 16) {
+        int64_t stSz = sema_.sizeOf(ptype);
+        if (rv64_ && stSz > 16) {
           // The caller supplies a private copy of large aggregate arguments.
           Param p{pname, fn->allocVReg(), IRType::Ptr};
           fn->params.push_back(p);
@@ -967,27 +971,31 @@ class IRGen {
         int needG = 0, needF = 0;
         for (int k = 0; k < c.n; ++k) (c.sse[k] ? needF : needG)++;
         bool inRegs = !c.memory && gpUsed + needG <= (rv64_ ? 8 : 6) && fpUsed + needF <= 8;
-        int64_t sz = sema_.sizeOf(ptype);
-        std::vector<int> chunks;
-        for (int64_t k = 0; k * 8 < sz; ++k) {
-          Param p;
-          p.name = pname + "." + std::to_string(k);
-          p.vreg = fn->allocVReg();
-          p.isFloat = inRegs && c.sse[k];
-          p.onStack = !rv64_ && !inRegs;
-          fn->params.push_back(p);
-          chunks.push_back(p.vreg);
-        }
+        Operand slot = objectSlot(ptype);
         if (inRegs) {
+          for (int k = 0; k < c.n; ++k) {
+            Param p;
+            p.name = pname + "." + std::to_string(k);
+            p.vreg = fn->allocVReg();
+            p.isFloat = c.sse[k];
+            p.onStack = false;
+            fn->params.push_back(p);
+            storeChunk(slot, c.off[k], Operand::makeVReg(p.vreg), c.sz[k]);
+          }
           gpUsed += needG;
           fpUsed += needF;
-        } else if (rv64_) {
-          gpUsed += c.n;
-        }
-        Operand slot = objectSlot(ptype);
-        for (size_t k = 0; k < chunks.size(); ++k) {
-          storeChunk(slot, static_cast<int64_t>(k) * 8, Operand::makeVReg(chunks[k]),
-                     std::min<int64_t>(8, sz - static_cast<int64_t>(k) * 8));
+        } else {
+          int nChunks = static_cast<int>((stSz + 7) / 8);
+          for (int k = 0; k < nChunks; ++k) {
+            Param p;
+            p.name = pname + "." + std::to_string(k);
+            p.vreg = fn->allocVReg();
+            p.isFloat = false;
+            p.onStack = !rv64_;
+            fn->params.push_back(p);
+            storeChunk(slot, k * 8, Operand::makeVReg(p.vreg), std::min<int64_t>(8, stSz - k * 8));
+          }
+          if (rv64_) gpUsed += nChunks;
         }
         if (!pname.empty()) bindVar(pname, {slot, ptype});
         continue;
@@ -1275,9 +1283,9 @@ class IRGen {
               builder_.emitRet(curSret_);
             } else {
               StructClass c = classify(curRetTy_);
-              Operand v0 = loadChunk(v.op, 0, std::min<int64_t>(8, sz));
+              Operand v0 = packStructChunk(v.op, c, 0, true);
               if (c.n == 2) {
-                Operand v1 = loadChunk(v.op, 8, sz - 8);
+                Operand v1 = packStructChunk(v.op, c, 1, true);
                 builder_.emitRet(v0);
                 builder_.lastInst()->args.push_back(v1);
               } else {
@@ -1333,7 +1341,8 @@ class IRGen {
     for (auto* initDecl : *n->initDecls) {
       frontend::ParsedDecl pd = sema_.parseDeclarator(initDecl->decl, base);
       if (isTypedef) {
-        sema_.registerTypedef(pd.name, pd.type);
+        int reqAl = std::max(sema_.requestedAlignment(n->declSpecs), initDecl->explicitAlign);
+        sema_.registerTypedef(pd.name, sema_.withAlign(pd.type, reqAl));
         continue;
       }
       if (pd.type->is_function()) {
@@ -1341,6 +1350,8 @@ class IRGen {
         continue;
       }
       Type* ty = completeArrayType(pd.type, initDecl->initializer);
+      int reqAl = std::max(sema_.requestedAlignment(n->declSpecs), initDecl->explicitAlign);
+      ty = sema_.withAlign(ty, reqAl);
       if (isExtern) {
         bindVar(pd.name, {Operand::makeGlobal(pd.name), ty});
         continue;
@@ -1348,10 +1359,10 @@ class IRGen {
       if (isStatic) {
         std::string gname = curFnName_ + "." + pd.name + "." + std::to_string(staticCounter_++);
         bindVar(pd.name, {Operand::makeGlobal(gname), ty});
-        defineGlobal(gname, ty, initDecl->initializer, true, sema_.requestedAlignment(n->declSpecs));
+        defineGlobal(gname, ty, initDecl->initializer, true, reqAl);
         continue;
       }
-      Operand addr = objectSlot(ty, sema_.requestedAlignment(n->declSpecs));
+      Operand addr = objectSlot(ty, reqAl);
       bindVar(pd.name, {addr, ty});
       if (initDecl->initializer) {
         Initializer* init = initDecl->initializer;
@@ -1491,14 +1502,17 @@ class IRGen {
     if (Sema::isStructLike(t)) return {lv.addr, t};
     int w = sema_.memWidthBytes(t);
     if (lv.bitWidth > 0) {
+      int needBytes = (lv.bitOffset + lv.bitWidth + 7) / 8;
+      if (needBytes > w) w = needBytes <= 2 ? 2 : (needBytes <= 4 ? 4 : 8);
       Operand unit = builder_.emitLoad(lv.addr, w, true, t->is_volatile);
       Operand sh = lv.bitOffset ? builder_.emitBinary(Opcode::LShr, unit, imm(lv.bitOffset)) : unit;
+      Type* promTy = sema_.promoteBitfield(t, lv.bitWidth);
       if (Sema::isUnsigned(t)) {
         uint64_t mask = lv.bitWidth >= 64 ? ~0ULL : ((1ULL << lv.bitWidth) - 1);
-        return {builder_.emitBinary(Opcode::And, sh, imm(static_cast<int64_t>(mask))), sema_.promote(t)};
+        return {builder_.emitBinary(Opcode::And, sh, imm(static_cast<int64_t>(mask))), promTy};
       }
       Operand l = builder_.emitBinary(Opcode::Shl, sh, imm(64 - lv.bitWidth));
-      return {builder_.emitBinary(Opcode::AShr, l, imm(64 - lv.bitWidth)), sema_.promote(t)};
+      return {builder_.emitBinary(Opcode::AShr, l, imm(64 - lv.bitWidth)), promTy};
     }
     Operand v = builder_.emitLoad(lv.addr, w, Sema::isUnsigned(t), t->is_volatile);
     if (Sema::isFloat32(t)) {
@@ -1516,6 +1530,8 @@ class IRGen {
     Operand val = convert(v, t);
     int w = sema_.memWidthBytes(t);
     if (lv.bitWidth > 0) {
+      int needBytes = (lv.bitOffset + lv.bitWidth + 7) / 8;
+      if (needBytes > w) w = needBytes <= 2 ? 2 : (needBytes <= 4 ? 4 : 8);
       uint64_t mask = lv.bitWidth >= 64 ? ~0ULL : ((1ULL << lv.bitWidth) - 1);
       Operand unit = builder_.emitLoad(lv.addr, w, true, t->is_volatile);
       Operand cleared = builder_.emitBinary(Opcode::And, unit, imm(static_cast<int64_t>(~(mask << lv.bitOffset))));
@@ -1544,7 +1560,7 @@ class IRGen {
         Operand l = builder_.emitBinary(Opcode::Shl, t.op, imm(64 - lv.bitWidth));
         m = builder_.emitBinary(Opcode::AShr, l, imm(64 - lv.bitWidth));
       }
-      return {m, sema_.promote(lv.ty)};
+      return {m, sema_.promoteBitfield(lv.ty, lv.bitWidth)};
     }
     return {convert(v, lv.ty), lv.ty};
   }
@@ -1966,49 +1982,123 @@ class IRGen {
   }
 
   // ---------------------------------------------------------------------------------------
-  // System V struct-by-value classification
+  // Target-aware struct-by-value classification (System V AMD64 & RISC-V LP64D)
   // ---------------------------------------------------------------------------------------
   struct StructClass {
     bool memory = true;
-    int n = 0;  // number of eightbytes
-    bool sse[2] = {false, false};
+    int n = 0;                       // 1 or 2 register/stack chunks
+    bool sse[2] = {false, false};    // whether chunk k uses FP register
+    bool fp32[2] = {false, false};   // RV64 LP64D: chunk k is 32-bit float in fa reg (NaN-box)
+    bool sext32[2] = {false, false}; // RV64 LP64D: chunk k is signed <=32-bit int leaf
+    int64_t off[2] = {0, 8};
+    int64_t sz[2] = {8, 8};
   };
 
-  void flattenLeaves(Type* t, int64_t off, std::vector<std::pair<int64_t, bool>>& leaves) {
+  struct FlatLeaf {
+    int64_t off = 0;
+    int64_t sz = 0;
+    bool isF = false;
+    bool isF32 = false;
+    bool isSignedInt = false;
+  };
+
+  void flattenLeaves(Type* t, int64_t off, std::vector<FlatLeaf>& leaves, bool& hasUnionOrBitfield) {
     if (Sema::isStructLike(t)) {
+      if (t->getKind() == Type::TY_UNION) hasUnionOrBitfield = true;
       const frontend::StructLayout* sl = sema_.findStruct(t);
       if (!sl) return;
       for (const auto& f : sl->fields) {
-        if (f.bitWidth > 0) leaves.push_back({off + f.offsetBytes, false});
-        else flattenLeaves(f.type, off + f.offsetBytes, leaves);
+        if (f.bitWidth > 0) {
+          hasUnionOrBitfield = true;
+          leaves.push_back({off + f.offsetBytes, sema_.sizeOf(f.type), false, false, false});
+        } else {
+          flattenLeaves(f.type, off + f.offsetBytes, leaves, hasUnionOrBitfield);
+        }
       }
       return;
     }
     if (t->is_array()) {
       int64_t esz = sema_.sizeOf(t->getBaseTy());
-      for (int64_t i = 0; i < t->getArrayLen() && i * esz < 16; ++i) flattenLeaves(t->getBaseTy(), off + i * esz, leaves);
+      for (int64_t i = 0; i < t->getArrayLen() && i * esz < 16; ++i)
+        flattenLeaves(t->getBaseTy(), off + i * esz, leaves, hasUnionOrBitfield);
       return;
     }
-    leaves.push_back({off, Sema::isFloat(t)});
+    leaves.push_back({off, sema_.sizeOf(t), Sema::isFloat(t), Sema::isFloat32(t),
+                      Sema::isInteger(t) && !Sema::isUnsigned(t)});
+  }
+
+  StructClass classifyIntChunks(Type* t) {
+    StructClass c;
+    int64_t sz = sema_.sizeOf(t);
+    if (sz <= 0 || sz > 16) return c;
+    c.memory = false;
+    c.n = static_cast<int>((sz + 7) / 8);
+    c.off[0] = 0;
+    c.sz[0] = std::min<int64_t>(8, sz);
+    c.off[1] = 8;
+    c.sz[1] = sz > 8 ? sz - 8 : 0;
+    return c;
   }
 
   StructClass classify(Type* t) {
     StructClass c;
     int64_t sz = sema_.sizeOf(t);
     if (sz <= 0 || sz > 16) return c;
-    std::vector<std::pair<int64_t, bool>> leaves;
-    flattenLeaves(t, 0, leaves);
-    c.memory = false;
-    c.n = static_cast<int>((sz + 7) / 8);
+    std::vector<FlatLeaf> leaves;
+    bool hasUnionOrBf = false;
+    flattenLeaves(t, 0, leaves, hasUnionOrBf);
+    if (rv64_) {
+      // RISC-V LP64D Hardware Floating-Point Calling Convention:
+      // 1) Single float/double leaf -> fa0
+      // 2) Two float/double leaves -> fa0, fa1 (even for 8-byte {float, float})
+      // 3) One float/double leaf + one integer/pointer leaf -> fa0 + a0 (even for 8-byte {float, int})
+      if (!hasUnionOrBf && leaves.size() == 1 && leaves[0].isF) {
+        c.memory = false;
+        c.n = 1;
+        c.sse[0] = true;
+        c.fp32[0] = leaves[0].isF32;
+        c.off[0] = leaves[0].off;
+        c.sz[0] = leaves[0].sz;
+        return c;
+      }
+      if (!hasUnionOrBf && leaves.size() == 2 && (leaves[0].isF || leaves[1].isF)) {
+        c.memory = false;
+        c.n = 2;
+        for (int k = 0; k < 2; ++k) {
+          c.sse[k] = leaves[k].isF;
+          c.fp32[k] = leaves[k].isF32;
+          c.sext32[k] = !leaves[k].isF && leaves[k].isSignedInt && leaves[k].sz < 8;
+          c.off[k] = leaves[k].off;
+          c.sz[k] = leaves[k].sz;
+        }
+        return c;
+      }
+      return classifyIntChunks(t);
+    }
+    c = classifyIntChunks(t);
     bool hasInt[2] = {false, false}, any[2] = {false, false};
-    for (const auto& [off, isF] : leaves) {
-      int idx = static_cast<int>(off / 8);
+    for (const auto& lf : leaves) {
+      int idx = static_cast<int>(lf.off / 8);
       if (idx > 1) return StructClass{};
       any[idx] = true;
-      if (!isF) hasInt[idx] = true;
+      if (!lf.isF) hasInt[idx] = true;
     }
     for (int i = 0; i < c.n; ++i) c.sse[i] = any[i] && !hasInt[i];
     return c;
+  }
+
+  Operand packStructChunk(Operand base, const StructClass& c, int k, bool inRegs) {
+    Operand v = loadChunk(base, c.off[k], c.sz[k]);
+    if (rv64_ && inRegs) {
+      if (c.fp32[k]) {
+        v = builder_.emitBinary(Opcode::Or, v, imm(static_cast<int64_t>(0xffffffff00000000ULL)));
+      } else if (c.sext32[k]) {
+        int bits = static_cast<int>(c.sz[k] * 8);
+        v = builder_.emitBinary(Opcode::AShr, builder_.emitBinary(Opcode::Shl, v, imm(64 - bits)),
+                                imm(64 - bits));
+      }
+    }
+    return v;
   }
 
   // Load `n` (1..8) bytes at base+off as a zero-extended 64-bit value without over-reading
@@ -2212,6 +2302,105 @@ class IRGen {
           Operand bits = x;
           return {builder_.emitBinary(Opcode::LShr, bits, imm(63)), &ty_int};
         }
+        if ((name == "__builtin_copysign" || name == "__builtin_copysignf" ||
+             name == "__builtin_copysignl") &&
+            argExprs.size() == 2) {
+          bool isF32 = (name == "__builtin_copysignf");
+          Type* rty = isF32 ? &ty_float : &ty_double;
+          Operand x = convert(genExpr(argExprs[0]), &ty_double);
+          Operand y = convert(genExpr(argExprs[1]), &ty_double);
+          Operand mag = builder_.emitBinary(Opcode::And, x, imm(0x7fffffffffffffffLL));
+          Operand sgn = builder_.emitBinary(Opcode::And, y, imm(static_cast<int64_t>(0x8000000000000000ULL)));
+          Operand res = builder_.emitBinary(Opcode::Or, mag, sgn);
+          if (isF32) res = builder_.emitUnary(Opcode::F32Round, res);
+          return {res, rty};
+        }
+        if ((name == "__builtin_isinf" || name == "__builtin_isinf_sign") && argExprs.size() == 1) {
+          Operand x = convert(genExpr(argExprs[0]), &ty_double);
+          Operand mag = builder_.emitBinary(Opcode::And, x, imm(0x7fffffffffffffffLL));
+          Operand infBits = fimm(std::numeric_limits<double>::infinity());
+          Operand isInf = builder_.emitICmp(ICmpPred::EQ, mag, infBits);
+          if (name == "__builtin_isinf") return {isInf, &ty_int};
+          Operand neg = builder_.emitBinary(Opcode::LShr, x, imm(63));
+          Operand dir = builder_.emitSelect(neg, imm(-1), imm(1));
+          return {builder_.emitSelect(isInf, dir, imm(0)), &ty_int};
+        }
+        if (name == "__builtin_isfinite" && argExprs.size() == 1) {
+          Operand x = convert(genExpr(argExprs[0]), &ty_double);
+          Operand mag = builder_.emitBinary(Opcode::And, x, imm(0x7fffffffffffffffLL));
+          Operand infBits = fimm(std::numeric_limits<double>::infinity());
+          return {builder_.emitICmp(ICmpPred::ULT, mag, infBits), &ty_int};
+        }
+        if ((name == "alloca" || name == "__builtin_alloca") && argExprs.size() == 1) {
+          Operand bytes = convert(genExpr(argExprs[0]), &ty_ulong);
+          auto inst = std::make_unique<Inst>();
+          inst->op = Opcode::DynAlloca;
+          inst->type = IRType::Ptr;
+          inst->result = curFn_->allocVReg();
+          inst->args = {bytes};
+          int r = inst->result;
+          builder_.currentBlock()->insts.push_back(std::move(inst));
+          return {Operand::makeVReg(r), ty_void.pointer_to()};
+        }
+        if ((name == "__builtin_ctz" || name == "__builtin_ctzl" || name == "__builtin_ctzll" ||
+             name == "__builtin_ffs" || name == "__builtin_ffsl" || name == "__builtin_ffsll") &&
+            argExprs.size() == 1) {
+          bool is32 = (name == "__builtin_ctz" || name == "__builtin_ffs");
+          bool isFfs = (name.find("ffs") != std::string::npos);
+          Operand x = convert(genExpr(argExprs[0]), is32 ? &ty_uint : &ty_ulong);
+          Operand orig = x;
+          Operand n = imm(0);
+          const int steps[6] = {32, 16, 8, 4, 2, 1};
+          const uint64_t masks[6] = {0xffffffffULL, 0xffffULL, 0xffULL, 0xfULL, 0x3ULL, 0x1ULL};
+          for (int s = is32 ? 1 : 0; s < 6; ++s) {
+            Operand low = builder_.emitBinary(Opcode::And, x, imm(static_cast<int64_t>(masks[s])));
+            Operand zero = builder_.emitICmp(ICmpPred::EQ, low, imm(0));
+            n = builder_.emitSelect(zero, builder_.emitBinary(Opcode::Add, n, imm(steps[s])), n);
+            x = builder_.emitSelect(zero, builder_.emitBinary(Opcode::LShr, x, imm(steps[s])), x);
+          }
+          if (isFfs) {
+            Operand nz = builder_.emitICmp(ICmpPred::NE, orig, imm(0));
+            n = builder_.emitSelect(nz, builder_.emitBinary(Opcode::Add, n, imm(1)), imm(0));
+          }
+          return {n, &ty_int};
+        }
+        if ((name == "__builtin_clz" || name == "__builtin_clzl" || name == "__builtin_clzll") &&
+            argExprs.size() == 1) {
+          bool is32 = (name == "__builtin_clz");
+          Operand x = convert(genExpr(argExprs[0]), is32 ? &ty_uint : &ty_ulong);
+          Operand n = imm(0);
+          int width = is32 ? 32 : 64;
+          for (int step = width / 2; step >= 1; step /= 2) {
+            Operand hi = builder_.emitBinary(Opcode::LShr, x, imm(step));
+            Operand zero = builder_.emitICmp(ICmpPred::EQ, hi, imm(0));
+            n = builder_.emitSelect(zero, builder_.emitBinary(Opcode::Add, n, imm(step)), n);
+            x = builder_.emitSelect(zero, x, hi);
+          }
+          return {n, &ty_int};
+        }
+        if ((name == "__builtin_popcount" || name == "__builtin_popcountl" ||
+             name == "__builtin_popcountll" || name == "__builtin_parity" ||
+             name == "__builtin_parityl" || name == "__builtin_parityll") &&
+            argExprs.size() == 1) {
+          bool is32 = (name == "__builtin_popcount" || name == "__builtin_parity");
+          bool isPar = (name.find("parity") != std::string::npos);
+          Operand x = convert(genExpr(argExprs[0]), is32 ? &ty_uint : &ty_ulong);
+          Operand m1 = imm(0x5555555555555555LL);
+          Operand m2 = imm(0x3333333333333333LL);
+          Operand m4 = imm(0x0f0f0f0f0f0f0f0fLL);
+          Operand h01 = imm(0x0101010101010101LL);
+          x = builder_.emitBinary(Opcode::Sub, x,
+                                  builder_.emitBinary(Opcode::And, builder_.emitBinary(Opcode::LShr, x, imm(1)), m1));
+          x = builder_.emitBinary(
+              Opcode::Add, builder_.emitBinary(Opcode::And, x, m2),
+              builder_.emitBinary(Opcode::And, builder_.emitBinary(Opcode::LShr, x, imm(2)), m2));
+          x = builder_.emitBinary(Opcode::And,
+                                  builder_.emitBinary(Opcode::Add, x, builder_.emitBinary(Opcode::LShr, x, imm(4))),
+                                  m4);
+          Operand cnt = builder_.emitBinary(Opcode::LShr, builder_.emitBinary(Opcode::Mul, x, h01), imm(56));
+          if (isPar) cnt = builder_.emitBinary(Opcode::And, cnt, imm(1));
+          return {cnt, &ty_int};
+        }
         if (const char* alias = builtinAlias(name)) name = alias;
         auto fit = funcTypes_.find(name);
         if (fit != funcTypes_.end()) fty = fit->second;
@@ -2251,9 +2440,10 @@ class IRGen {
       }
       if (Sema::isStructLike(pt) || Sema::isStructLike(a.ty)) {
         Type* st = Sema::isStructLike(pt) ? pt : a.ty;
-        if (rv64_ && sema_.sizeOf(st) > 16) {
+        int64_t stSz = sema_.sizeOf(st);
+        if (rv64_ && stSz > 16) {
           Operand copy = objectSlot(st);
-          emitMemcpy(copy, a.op, sema_.sizeOf(st));
+          emitMemcpy(copy, a.op, stSz);
           args.push_back(copy);
           argFloat.push_back(false);
           argStack.push_back(false);
@@ -2261,20 +2451,27 @@ class IRGen {
           continue;
         }
         StructClass c = classify(st);
+        bool unnamedAggregate = sig && sig->variadic && i >= sig->params.size();
         int needG = 0, needF = 0;
         for (int k = 0; k < c.n; ++k) (c.sse[k] ? needF : needG)++;
-        bool inRegs = !c.memory && gpUsed + needG <= (rv64_ ? 8 : 6) && fpUsed + needF <= 8;
-        int64_t sz = sema_.sizeOf(st);
-        for (int64_t k = 0; k * 8 < sz; ++k) {
-          args.push_back(loadChunk(a.op, k * 8, std::min<int64_t>(8, sz - k * 8)));
-          argFloat.push_back(inRegs && c.sse[k]);
-          argStack.push_back(!rv64_ && !inRegs);
-        }
+        bool inRegs = !c.memory && !(rv64_ && unnamedAggregate) &&
+                      gpUsed + needG <= (rv64_ ? 8 : 6) && fpUsed + needF <= 8;
         if (inRegs) {
+          for (int k = 0; k < c.n; ++k) {
+            args.push_back(packStructChunk(a.op, c, k, true));
+            argFloat.push_back(c.sse[k]);
+            argStack.push_back(false);
+          }
           gpUsed += needG;
           fpUsed += needF;
-        } else if (rv64_) {
-          gpUsed += c.n;
+        } else {
+          int nChunks = static_cast<int>((stSz + 7) / 8);
+          for (int k = 0; k < nChunks; ++k) {
+            args.push_back(loadChunk(a.op, k * 8, std::min<int64_t>(8, stSz - k * 8)));
+            argFloat.push_back(false);
+            argStack.push_back(!rv64_);
+          }
+          if (rv64_) gpUsed += nChunks;
         }
         continue;
       }
@@ -2306,9 +2503,8 @@ class IRGen {
       Operand r2;
       if (rc.n == 2) r2 = emitCallRet2(rc.sse[0], rc.sse[1]);
       Operand tmp = objectSlot(retTy);
-      int64_t sz = sema_.sizeOf(retTy);
-      storeChunk(tmp, 0, res, std::min<int64_t>(8, sz));
-      if (rc.n == 2) storeChunk(tmp, 8, r2, sz - 8);
+      storeChunk(tmp, rc.off[0], res, rc.sz[0]);
+      if (rc.n == 2) storeChunk(tmp, rc.off[1], r2, rc.sz[1]);
       return {tmp, retTy};
     }
     in->retFloat = Sema::isFloat(retTy);

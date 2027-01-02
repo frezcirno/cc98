@@ -38,6 +38,7 @@ void Function::rebuildCFG() {
 const char* opcodeName(Opcode op) {
   switch (op) {
     case Opcode::Alloca: return "alloca";
+    case Opcode::DynAlloca: return "dynalloca";
     case Opcode::Load: return "load";
     case Opcode::Store: return "store";
     case Opcode::Gep: return "gep";
@@ -128,6 +129,9 @@ std::string formatInst(const Inst& inst) {
   switch (inst.op) {
     case Opcode::Alloca:
       os << "alloca i64, " << inst.allocSlots;
+      break;
+    case Opcode::DynAlloca:
+      os << "dynalloca " << formatOperand(inst.args[0]);
       break;
     case Opcode::Load:
       os << "load";

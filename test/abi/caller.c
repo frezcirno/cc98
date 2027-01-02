@@ -12,6 +12,10 @@ struct Large { long a, b, c; };
 struct Large large(struct Large);
 struct Pair { double a; long b; };
 struct Pair pair(struct Pair);
+struct FPair { float a; float b; };
+struct FPair fpair(struct FPair);
+struct FIPair { float a; int b; };
+struct FIPair fipair(struct FIPair);
 int layout(void);
 int main(void) {
     if (guarded(0,0) || guarded(3,2)!=63) return 1;
@@ -28,5 +32,11 @@ int main(void) {
     struct Large q = {2, 3, 4};
     struct Large r = large(q);
     if (r.a != 2 || r.b != 7 || r.c != 4 || q.b != 3) return 10;
+    struct FPair fp = {1.25f, 2.5f};
+    fp = fpair(fp);
+    if (fp.a != 2.25f || fp.b != 5.0f) return 11;
+    struct FIPair fip = {3.5f, -7};
+    fip = fipair(fip);
+    if (fip.a != 4.0f || fip.b != -4) return 12;
     return 0;
 }

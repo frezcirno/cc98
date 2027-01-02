@@ -81,6 +81,52 @@
         bool single = yytext[yyleng - 1] == 'f' || yytext[yyleng - 1] == 'F'; \
         yylval->fVal = new ConstantF(single ? strtof(yytext, nullptr) : strtod(yytext, nullptr), single); \
     } while (0)
+
+    static bool is_ident_ch(int c) { return isalnum((unsigned char)c) || c == '_'; }
+    static const char* find_attr_word(const std::string& s, const char* w) {
+        std::string b1 = w;
+        std::string b2 = std::string("__") + w + "__";
+        for (const auto& pat : {b2, b1}) {
+            size_t pos = 0;
+            while ((pos = s.find(pat, pos)) != std::string::npos) {
+                bool okL = (pos == 0 || !is_ident_ch(s[pos - 1]));
+                bool okR = (pos + pat.size() >= s.size() || !is_ident_ch(s[pos + pat.size()]));
+                if (okL && okR) return s.c_str() + pos + pat.size();
+                pos += pat.size();
+            }
+        }
+        return nullptr;
+    }
+    static long long eval_simple_int(const char** pp) {
+        auto skip = [&]() { while (**pp && isspace((unsigned char)**pp)) ++(*pp); };
+        auto atom = [&](auto& self) -> long long {
+            skip();
+            if (**pp == '(') { ++(*pp); long long v = self(self); skip(); if (**pp == ')') ++(*pp); return v; }
+            if (**pp == '+') { ++(*pp); return self(self); }
+            if (**pp == '-') { ++(*pp); return -self(self); }
+            char* end = nullptr;
+            long long v = strtoll(*pp, &end, 0);
+            if (end && end != *pp) {
+                *pp = end;
+                while (**pp == 'u' || **pp == 'U' || **pp == 'l' || **pp == 'L') ++(*pp);
+            }
+            return v;
+        };
+        auto expr = [&](auto& self) -> long long {
+            long long lhs = atom(self);
+            for (;;) {
+                skip();
+                if ((*pp)[0] == '<' && (*pp)[1] == '<') { *pp += 2; lhs <<= atom(self); }
+                else if ((*pp)[0] == '>' && (*pp)[1] == '>') { *pp += 2; lhs >>= atom(self); }
+                else if (**pp == '*') { ++(*pp); lhs *= atom(self); }
+                else if (**pp == '+') { ++(*pp); lhs += atom(self); }
+                else if (**pp == '-') { ++(*pp); lhs -= atom(self); }
+                else break;
+            }
+            return lhs;
+        };
+        return expr(expr);
+    }
 %}
 
 nonzero     [1-9]
@@ -181,14 +227,57 @@ done:
 "_Static_assert"                        { return STATIC_ASSERT; }
 "_Thread_local"                         { return THREAD_LOCAL; }
 "__func__"                              { return FUNC_NAME; }
-"__attribute__"                         {
+"__alignof__"                           { return ALIGNOF; }
+"__alignof"                             { return ALIGNOF; }
+"__inline__"                            { return INLINE; }
+"__inline"                              { return INLINE; }
+"__restrict__"                          { return RESTRICT; }
+"__restrict"                            { return RESTRICT; }
+"__volatile__"                          { return VOLATILE; }
+"__volatile"                            { return VOLATILE; }
+"__const__"                             { return CONST; }
+"__const"                               { return CONST; }
+"__signed__"                            { return SIGNED; }
+"__signed"                              { return SIGNED; }
+"__extension__"                         { /* ignore GNU extension marker */ }
+("asm"|"__asm__"|"__asm")               { yyerror(yylloc, yyextra, "inline asm is not supported"); return YYerror; }
+("__attribute__"|"__attribute")         {
     int c;
-    while ((c = yyinput(yyscanner)) != 0 && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {}
+    while ((c = yyinput(yyscanner)) != 0 && c != EOF && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {}
+    std::string buf;
     if (c == '(') {
         int depth = 1;
-        while (depth > 0 && (c = yyinput(yyscanner)) != 0) {
+        while (depth > 0 && (c = yyinput(yyscanner)) != 0 && c != EOF) {
             if (c == '(') ++depth;
             else if (c == ')') --depth;
+            if (depth > 0) buf.push_back((char)c);
+        }
+    }
+    static const char* const kUnsupported[] = {
+        "vector_size", "mode", "alias", "regparm", "fastcall",
+        "ms_abi", "naked", "weakref", "transparent_union"
+    };
+    for (const char* bad : kUnsupported) {
+        if (find_attr_word(buf, bad)) {
+            yyerror(yylloc, yyextra, "unsupported __attribute__");
+            return YYerror;
+        }
+    }
+    if (find_attr_word(buf, "packed")) {
+        return ATTR_PACKED;
+    }
+    if (const char* after = find_attr_word(buf, "aligned")) {
+        while (*after && isspace((unsigned char)*after)) ++after;
+        long long al = 16;
+        if (*after == '(') {
+            ++after;
+            al = eval_simple_int(&after);
+        }
+        if (al > 0 && (al & (al - 1)) == 0) {
+            IntLit lit{};
+            lit.v = al;
+            yylval->iVal = lit;
+            return ATTR_ALIGNED;
         }
     }
 }

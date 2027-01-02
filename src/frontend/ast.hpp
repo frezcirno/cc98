@@ -1315,9 +1315,12 @@ public:
 class StructDeclarator : public Node
 {
 public:
-  StructDeclarator(Declarator* declarator, Expression* constantExpression = nullptr)
+  StructDeclarator(Declarator* declarator, Expression* constantExpression = nullptr,
+                   int align = 0, bool packed = false)
     : decl(declarator)
     , bitWidth(constantExpression)
+    , explicitAlign(align)
+    , isPacked(packed)
   {
     assert(declarator || bitWidth);
   }
@@ -1330,6 +1333,8 @@ public:
 public:
   Declarator* decl;
   Expression* bitWidth;
+  int explicitAlign = 0;
+  bool isPacked = false;
 };
 
 class StructDeclaration : public Node
@@ -1365,11 +1370,14 @@ public:
 
 public:
   StructUnionTypeSpecifier(StructOrUnionKind kind, const char* name,
-                           std::vector<StructDeclaration*>* decls = nullptr)
+                           std::vector<StructDeclaration*>* decls = nullptr,
+                           bool packed = false, int align = 0)
     : TypeSpecifier()
     , kind(kind)
     , name(name)
     , declarations(decls)
+    , isPacked(packed)
+    , explicitAlign(align)
   {}
 
   bool isAnonymous() const
@@ -1391,6 +1399,8 @@ public:
   StructOrUnionKind kind;
   const char* name;
   std::vector<StructDeclaration*>* declarations;
+  bool isPacked = false;
+  int explicitAlign = 0;
 };
 
 class AlignmentSpecifier : public SpecifierQualifier
@@ -1475,6 +1485,7 @@ public:
     RESTRICT,
     VOLATILE,
     ATOMIC,
+    PACKED,
   };
 
 public:
@@ -1882,6 +1893,7 @@ protected:
 
 public:
   virtual const char* name() const = 0;
+  int explicitAlign = 0;
 };
 
 class ParameterList : public Node
@@ -2176,9 +2188,10 @@ public:
 class InitDeclarator : public Node
 {
 public:
-  InitDeclarator(Declarator* declarator, Initializer* initializer = nullptr)
+  InitDeclarator(Declarator* declarator, Initializer* initializer = nullptr, int align = 0)
     : decl(declarator)
     , initializer(initializer)
+    , explicitAlign(align)
   {
     // if (!declarator->is_variable()) {
     //   assert(initializer == nullptr && "function  cannot be initialized");
@@ -2198,6 +2211,7 @@ public:
 public:
   Declarator* decl;
   Initializer* initializer;
+  int explicitAlign = 0;
 };
 
 class Declaration : public FuncUnit, public FileUnit

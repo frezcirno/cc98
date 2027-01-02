@@ -18,6 +18,7 @@ enum class IRType {
 enum class Opcode {
   // Memory
   Alloca,
+  DynAlloca,
   Load,
   Store,
   Gep,
@@ -338,6 +339,17 @@ class IRBuilder {
     inst->type = IRType::I64;
     inst->result = fn_->allocVReg();
     inst->args = {std::move(val)};
+    int id = inst->result;
+    bb_->insts.push_back(std::move(inst));
+    return Operand::makeVReg(id);
+  }
+
+  Operand emitSelect(Operand cond, Operand tVal, Operand fVal) {
+    auto inst = std::make_unique<Inst>();
+    inst->op = Opcode::Select;
+    inst->type = IRType::I64;
+    inst->result = fn_->allocVReg();
+    inst->args = {std::move(cond), std::move(tVal), std::move(fVal)};
     int id = inst->result;
     bb_->insts.push_back(std::move(inst));
     return Operand::makeVReg(id);

@@ -21,7 +21,7 @@ class TREPass : public Pass {
     // Skip functions with allocas (looping back to entry would re-use stack slots unsafely)
     for (const auto& bb : fn.blocks) {
       for (const auto& inst : bb->insts) {
-        if (inst->op == ir::Opcode::Alloca) return false;
+        if (inst->op == ir::Opcode::Alloca || inst->op == ir::Opcode::DynAlloca) return false;
       }
     }
 

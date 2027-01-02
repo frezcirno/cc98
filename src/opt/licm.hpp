@@ -160,7 +160,7 @@ class LICMPass : public Pass {
             for (auto it = bb->insts.begin(); it != bb->insts.end();) {
               ir::Inst* inst = it->get();
               bool canHoist = isHoistable(inst->op);
-              if (inst->op == ir::Opcode::Call && !inst->indirect) {
+              if (inst->op == ir::Opcode::Call && !inst->indirect && inst->ret2 == 0) {
                 canHoist = safeCalls.count(inst->callee) ||
                            (inst == guaranteed && pureLoops.count(inst->callee));
               }

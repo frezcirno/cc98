@@ -213,14 +213,17 @@ class X86CodeGen {
 
   void emitFunction(const ir::Function& fn, std::ostream& os) {
     bool hasCall = false;
+    bool hasRet2Call = false;
+    hasDynAlloca_ = false;
     for (const auto& bb : fn.blocks) {
       for (const auto& inst : bb->insts) {
         if (inst->op == ir::Opcode::Call) {
           hasCall = true;
-          break;
+          if (inst->ret2 != 0) hasRet2Call = true;
         }
+        if (inst->op == ir::Opcode::CallRet2) hasRet2Call = true;
+        if (inst->op == ir::Opcode::DynAlloca) hasDynAlloca_ = true;
       }
-      if (hasCall) break;
     }
 
     int curNumRegs = kNumAllocRegs;
@@ -246,6 +249,7 @@ class X86CodeGen {
     // Variadic functions: register save area (6 GPRs + 8 XMMs) for va_arg
     vaSaveOff_ = 0;
     if (fn.isVariadic) vaSaveOff_ = allocBytes(176);
+    ret2SaveOff_ = hasRet2Call ? allocBytes(8) : 0;
 
     // Reserve stack slots for Allocas and spilled vregs only
     for (int i = 0; i < kNumCallerSaved; ++i) {
@@ -288,8 +292,8 @@ class X86CodeGen {
       }
     }
 
-    frameless_ = !hasCall && savedRegs_.empty() && allocaOffset_.empty() && spillOffset_.empty() &&
-                 numStackParams_ == 0 && !fn.isVariadic;
+    frameless_ = !hasCall && !hasDynAlloca_ && savedRegs_.empty() && allocaOffset_.empty() &&
+                 spillOffset_.empty() && numStackParams_ == 0 && !fn.isVariadic;
 
     if (!fn.isStatic) os << ".globl " << fn.name << "\n";
     os << ".type " << fn.name << ", @function\n";
@@ -737,6 +741,19 @@ class X86CodeGen {
     switch (inst.op) {
       case ir::Opcode::Alloca:
         break;
+      case ir::Opcode::DynAlloca: {
+        loadOperand(inst.args[0], "%rax", os);
+        os << "  addq $15, %rax\n";
+        os << "  andq $-16, %rax\n";
+        os << "  subq %rax, %rsp\n";
+        const char* dst = physRegOfVReg(inst.result);
+        if (dst) {
+          os << "  movq %rsp, " << dst << "\n";
+        } else {
+          storeVReg(inst.result, "%rsp", os);
+        }
+        break;
+      }
       case ir::Opcode::Load: {
         const char* ptrReg = physRegOf(inst.args[0]);
         if (!ptrReg) {
@@ -877,39 +894,53 @@ class X86CodeGen {
         break;
       }
       case ir::Opcode::FNeg: {
-        loadOperand(inst.args[0], "%rax", os);
-        os << "  btcq $63, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        const char* dst = fpReg(inst.result);
+        const char* src = inst.args[0].isVReg() ? fpReg(inst.args[0].vreg) : nullptr;
+        if (dst || src) {
+          const char* tmp = dst ? dst : "%xmm0";
+          const char* in = floatOperand(inst.args[0], false, tmp, os);
+          if (in != tmp) os << "  movaps " << in << ", " << tmp << "\n";
+          os << "  movabsq $-9223372036854775808, %rax\n";
+          os << "  movq %rax, %xmm1\n";
+          os << "  xorpd %xmm1, " << tmp << "\n";
+          if (!dst) {
+            const char* gp = physRegOfVReg(inst.result);
+            os << "  movq " << tmp << ", " << (gp ? gp : "%rax") << "\n";
+            if (!gp) storeVReg(inst.result, "%rax", os);
+          }
+        } else {
+          loadOperand(inst.args[0], "%rax", os);
+          os << "  btcq $63, %rax\n";
+          storeVReg(inst.result, "%rax", os);
+        }
         break;
       }
       case ir::Opcode::FCmp: {
         // ucomisd: CF/ZF/PF; unordered (NaN) compares are false except `!=`
-        loadOperand(inst.args[0], "%rax", os);
-        os << "  movq %rax, %xmm0\n";
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  movq %rcx, %xmm1\n";
+        const char* lhs = floatOperand(inst.args[0], false, "%xmm0", os);
+        const char* rhs = floatOperand(inst.args[1], false, "%xmm1", os);
         switch (inst.pred) {
           case ir::ICmpPred::GT:
           case ir::ICmpPred::UGT:
-            os << "  ucomisd %xmm1, %xmm0\n  seta %al\n";
+            os << "  ucomisd " << rhs << ", " << lhs << "\n  seta %al\n";
             break;
           case ir::ICmpPred::GE:
           case ir::ICmpPred::UGE:
-            os << "  ucomisd %xmm1, %xmm0\n  setae %al\n";
+            os << "  ucomisd " << rhs << ", " << lhs << "\n  setae %al\n";
             break;
           case ir::ICmpPred::LT:
           case ir::ICmpPred::ULT:
-            os << "  ucomisd %xmm0, %xmm1\n  seta %al\n";
+            os << "  ucomisd " << lhs << ", " << rhs << "\n  seta %al\n";
             break;
           case ir::ICmpPred::LE:
           case ir::ICmpPred::ULE:
-            os << "  ucomisd %xmm0, %xmm1\n  setae %al\n";
+            os << "  ucomisd " << lhs << ", " << rhs << "\n  setae %al\n";
             break;
           case ir::ICmpPred::EQ:
-            os << "  ucomisd %xmm1, %xmm0\n  sete %al\n  setnp %cl\n  andb %cl, %al\n";
+            os << "  ucomisd " << rhs << ", " << lhs << "\n  sete %al\n  setnp %cl\n  andb %cl, %al\n";
             break;
           case ir::ICmpPred::NE:
-            os << "  ucomisd %xmm1, %xmm0\n  setne %al\n  setp %cl\n  orb %cl, %al\n";
+            os << "  ucomisd " << rhs << ", " << lhs << "\n  setne %al\n  setp %cl\n  orb %cl, %al\n";
             break;
         }
         const char* dstPhys = physRegOfVReg(inst.result);
@@ -932,42 +963,46 @@ class X86CodeGen {
       case ir::Opcode::UIToFP:
       case ir::Opcode::SIToFP: {
         loadOperand(inst.args[0], "%rax", os);
-        const char* cvt = inst.fp32 ? "  cvtsi2ssq %rax, %xmm0\n" : "  cvtsi2sdq %rax, %xmm0\n";
+        const char* dst = fpReg(inst.result);
+        const char* target = dst ? dst : "%xmm0";
+        std::string cvt = std::string(inst.fp32 ? "  cvtsi2ssq %rax, " : "  cvtsi2sdq %rax, ") + target + "\n";
         if (inst.op == ir::Opcode::UIToFP) {
           // For the upper half, shift with a sticky low bit before conversion.
           os << "  testq %rax, %rax\n  jns 1f\n  movq %rax, %rcx\n"
                 "  shrq $1, %rax\n  andl $1, %ecx\n  orq %rcx, %rax\n" << cvt;
-          os << (inst.fp32 ? "  addss" : "  addsd") << " %xmm0, %xmm0\n  jmp 2f\n1:\n";
+          os << (inst.fp32 ? "  addss " : "  addsd ") << target << ", " << target << "\n  jmp 2f\n1:\n";
         }
         os << cvt;
         if (inst.op == ir::Opcode::UIToFP) os << "2:\n";
-        if (inst.fp32) os << "  cvtss2sd %xmm0, %xmm0\n";
-        os << "  movq %xmm0, %rax\n";
-        storeVReg(inst.result, "%rax", os);
+        if (!dst) {
+          if (inst.fp32) os << "  cvtss2sd %xmm0, %xmm0\n";
+          os << "  movq %xmm0, %rax\n";
+          storeVReg(inst.result, "%rax", os);
+        }
         break;
       }
       case ir::Opcode::FPToUI:
       case ir::Opcode::FPToSI: {
-        loadOperand(inst.args[0], "%rax", os);
-        os << "  movq %rax, %xmm0\n";
+        const char* src = floatOperand(inst.args[0], false, "%xmm0", os);
         if (inst.op == ir::Opcode::FPToUI) {
+          if (std::string(src) != "%xmm0") os << "  movaps " << src << ", %xmm0\n";
           os << "  movabsq $0x43e0000000000000, %rcx\n  movq %rcx, %xmm1\n"
                 "  ucomisd %xmm1, %xmm0\n  jb 1f\n  subsd %xmm1, %xmm0\n"
                 "  cvttsd2siq %xmm0, %rax\n  btsq $63, %rax\n  jmp 2f\n1:\n";
+          os << "  cvttsd2siq %xmm0, %rax\n2:\n";
+        } else {
+          os << "  cvttsd2siq " << src << ", %rax\n";
         }
-        os << "  cvttsd2siq %xmm0, %rax\n";
-        if (inst.op == ir::Opcode::FPToUI) os << "2:\n";
         storeVReg(inst.result, "%rax", os);
         break;
       }
       case ir::Opcode::CallRet2: {
-        bool firstF = !inst.argFloat.empty() && inst.argFloat[0];
-        const char* src = inst.retFloat ? (firstF ? "%xmm1" : "%xmm0") : "%rdx";
-        const char* dstPhys = physRegOfVReg(inst.result);
-        if (dstPhys) {
-          os << "  movq " << src << ", " << dstPhys << "\n";
+        if (const char* fp = fpReg(inst.result)) {
+          os << "  movsd -" << ret2SaveOff_ << "(%rbp), " << fp << "\n";
+        } else if (const char* dstPhys = physRegOfVReg(inst.result)) {
+          os << "  movq -" << ret2SaveOff_ << "(%rbp), " << dstPhys << "\n";
         } else {
-          os << "  movq " << src << ", %rax\n";
+          os << "  movq -" << ret2SaveOff_ << "(%rbp), %rax\n";
           storeVReg(inst.result, "%rax", os);
         }
         break;
@@ -1199,7 +1234,7 @@ class X86CodeGen {
         }
         if (!frameless_) {
           if (savedBytes_ > 0) {
-            if (subBytes_ > 0) {
+            if (subBytes_ > 0 || hasDynAlloca_) {
               os << "  leaq -" << savedBytes_ << "(%rbp), %rsp\n";
             }
             for (auto it = savedRegs_.rbegin(); it != savedRegs_.rend(); ++it) {
@@ -1275,9 +1310,13 @@ class X86CodeGen {
 
         size_t cleanup = (stackArgs.size() + (pad ? 1 : 0)) * 8;
         if (cleanup > 0) os << "  addq $" << cleanup << ", %rsp\n";
+        if (inst.ret2 == 1) {
+          os << "  movq " << (inst.retFloat ? "%rax" : "%rdx") << ", -" << ret2SaveOff_ << "(%rbp)\n";
+        } else if (inst.ret2 == 2) {
+          os << "  movsd " << (inst.retFloat ? "%xmm1" : "%xmm0") << ", -" << ret2SaveOff_ << "(%rbp)\n";
+        }
         if (inst.result >= 0) {
           if (inst.retFloat) {
-            if (inst.ret2 == 1) os << "  movq %rax, %rdx\n";  // second INTEGER eightbyte came back in %rax
             os << "  movq %xmm0, %rax\n";
           } else {
             switch (inst.retExt) {
@@ -1306,6 +1345,7 @@ class X86CodeGen {
 
   bool dumpRegAlloc_ = false;
   bool frameless_ = false;
+  bool hasDynAlloca_ = false;
   const char* const* activeRegNames_ = kAllocRegs;
   RegAllocResult ra_;
   int callSaveOff_[kNumCallerSaved] = {};
@@ -1315,6 +1355,7 @@ class X86CodeGen {
   int subBytes_ = 0;
   int divLabelCounter_ = 0;
   int vaSaveOff_ = 0;
+  int ret2SaveOff_ = 0;
   int numGpParams_ = 0;
   int numFpParams_ = 0;
   int numStackParams_ = 0;

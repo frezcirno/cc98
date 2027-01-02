@@ -138,7 +138,9 @@ class Sema {
       case Type::TY_STRUCT:
       case Type::TY_UNION: {
         const StructLayout* sl = findStruct(ty);
-        return sl ? sl->size : 0;
+        int64_t sz = sl ? sl->size : 0;
+        int al = alignOf(ty);
+        return (al > 1 && sz > 0) ? (sz + al - 1) / al * al : sz;
       }
       default: return 8;
     }
@@ -146,17 +148,39 @@ class Sema {
 
   int alignOf(Type* ty) const {
     if (!ty) return 8;
+    int nat = 8;
     switch (ty->getKind()) {
-      case Type::TY_ARRAY: return alignOf(ty->getBaseTy());
+      case Type::TY_ARRAY: nat = alignOf(ty->getBaseTy()); break;
       case Type::TY_STRUCT:
       case Type::TY_UNION: {
         const StructLayout* sl = findStruct(ty);
-        return sl ? sl->align : 1;
+        nat = sl ? sl->align : 1;
+        break;
       }
       case Type::TY_VOID:
-      case Type::TY_FUNC: return 1;
-      default: return static_cast<int>(sizeOf(ty));
+      case Type::TY_FUNC: nat = 1; break;
+      default: nat = static_cast<int>(sizeOf(ty)); break;
     }
+    return std::max(nat, ty->explicit_align);
+  }
+
+  Type* withAlign(Type* t, int align) const {
+    if (!t || align <= 0 || align <= alignOf(t)) return t;
+    if (t->is_array()) return withAlign(t->getBaseTy(), align)->array_of(t->getArrayLen());
+    Type* copy = new Type(*t);
+    copy->explicit_align = align;
+    return copy;
+  }
+
+  template <class List>
+  static bool hasPackedSpec(const List* list) {
+    if (!list) return false;
+    for (auto* s : list->specs) {
+      if (auto* q = dyn_cast<TypeQualifier>(s)) {
+        if (q->typeQualifier == TypeQualifier::PACKED) return true;
+      }
+    }
+    return false;
   }
 
   // Number of 8-byte stack slots needed to hold an object of this type
@@ -205,6 +229,14 @@ class Sema {
     if (intRank(t) < 3) return &ty_int;
     if (t->getKind() == Type::TY_ENUM) return &ty_int;
     return t;
+  }
+
+  // C99 6.3.1.1p2: any bit-field narrower than 32 bits (even unsigned) fits in signed `int`.
+  Type* promoteBitfield(Type* t, int bitWidth) const {
+    if (bitWidth <= 0) return promote(t);
+    if (bitWidth < 32) return &ty_int;
+    if (bitWidth == 32) return isUnsigned(t) ? &ty_uint : &ty_int;
+    return isUnsigned(t) ? &ty_ulong : &ty_long;
   }
 
   Type* commonArithType(Type* a, Type* b) const {
@@ -291,6 +323,18 @@ class Sema {
   }
 
   Type* parseFullSpecs(const std::vector<DeclarationSpecifier*>& specs) {
+    bool packed = false;
+    for (auto* s : specs) {
+      auto* q = dyn_cast<TypeQualifier>(s);
+      if (q && q->typeQualifier == TypeQualifier::PACKED) packed = true;
+    }
+    if (packed) {
+      for (auto* s : specs) {
+        if (auto* su = dyn_cast<StructUnionTypeSpecifier>(s)) {
+          if (su->declarations) su->isPacked = true;
+        }
+      }
+    }
     Type* base = parseUnqualifiedSpecs(specs);
     for (auto* s : specs) {
       auto* q = dyn_cast<TypeQualifier>(s);
@@ -616,22 +660,29 @@ class Sema {
       layout.isUnion = isUnion;
       // Register an incomplete entry first so self-referential pointers resolve
       if (!structs_.count(sname)) structs_[sname] = layout;
+      bool structPacked = n->isPacked;
       int64_t offset = 0;
-      int maxAlign = 1;
+      int maxAlign = std::max(1, n->explicitAlign);
       int64_t maxSize = 0;
       int bitUnitOff = -1;   // byte offset of current bit-field storage unit
       int bitUsed = 0;       // bits used in current unit
       int bitUnitSize = 0;   // bytes of current unit
+      int packedBitCursor = -1;
       for (auto* decl : *n->declarations) {
         auto* nsd = dyn_cast<NormalStructDeclaration>(decl);
         if (!nsd) continue;
         Type* fieldBase = parseSpecs(nsd->declSpecs);
         int requested = requestedAlignment(nsd->declSpecs);
+        bool declPacked = structPacked || hasPackedSpec(nsd->declSpecs);
         if (!nsd->declarators || nsd->declarators->empty()) {
           // Anonymous struct/union member (C11): flatten its fields
           if (isStructLike(fieldBase)) {
+            if (packedBitCursor >= 0) {
+              offset = (packedBitCursor + 7) / 8;
+              packedBitCursor = -1;
+            }
             const StructLayout* inner = findStruct(fieldBase);
-            int al = std::max(requested, alignOf(fieldBase));
+            int al = declPacked ? std::max(1, requested) : std::max(requested, alignOf(fieldBase));
             int64_t sz = sizeOf(fieldBase);
             int64_t off = isUnion ? 0 : (offset + al - 1) / al * al;
             if (inner) {
@@ -657,14 +708,21 @@ class Sema {
             fty = pd.type;
             fname = pd.name;
           }
-          int al = std::max(requested, alignOf(fty));
+          bool fPacked = declPacked || sd->isPacked;
+          int reqAl = std::max(requested, sd->explicitAlign);
+          int al = fPacked ? std::max(1, reqAl) : std::max(reqAl, alignOf(fty));
           int64_t sz = sizeOf(fty);
           if (sd->bitWidth) {
             int width = static_cast<int>(evalConstExpr(sd->bitWidth));
             int unitBytes = static_cast<int>(sz);
             if (width == 0) {
+              if (packedBitCursor >= 0) {
+                offset = (packedBitCursor + 7) / 8;
+                packedBitCursor = -1;
+              }
               bitUnitOff = -1;
-              offset = (offset + al - 1) / al * al;
+              int zAl = std::max(1, alignOf(fty));
+              offset = (offset + zAl - 1) / zAl * zAl;
               continue;
             }
             if (isUnion) {
@@ -673,6 +731,19 @@ class Sema {
               if (al > maxAlign) maxAlign = al;
               maxSize = std::max(maxSize, sz);
               continue;
+            }
+            if (fPacked) {
+              if (packedBitCursor < 0) packedBitCursor = static_cast<int>(offset) * 8;
+              FieldLayout fl{fname, fty, packedBitCursor / 8, width, packedBitCursor % 8};
+              packedBitCursor += width;
+              offset = (packedBitCursor + 7) / 8;
+              if (!fname.empty()) layout.fields.push_back(fl);
+              if (al > maxAlign) maxAlign = al;
+              continue;
+            }
+            if (packedBitCursor >= 0) {
+              offset = (packedBitCursor + 7) / 8;
+              packedBitCursor = -1;
             }
             if (bitUnitOff < 0 || bitUnitSize != unitBytes || bitUsed + width > unitBytes * 8) {
               // start a new storage unit (simplified: each unit aligned to its own size)
@@ -688,6 +759,10 @@ class Sema {
             if (al > maxAlign) maxAlign = al;
             continue;
           }
+          if (packedBitCursor >= 0) {
+            offset = (packedBitCursor + 7) / 8;
+            packedBitCursor = -1;
+          }
           bitUnitOff = -1;
           if (al > maxAlign) maxAlign = al;
           if (isUnion) {
@@ -700,6 +775,7 @@ class Sema {
           }
         }
       }
+      if (packedBitCursor >= 0) offset = (packedBitCursor + 7) / 8;
       int64_t total = isUnion ? maxSize : offset;
       total = (total + maxAlign - 1) / maxAlign * maxAlign;
       layout.size = static_cast<int>(total);

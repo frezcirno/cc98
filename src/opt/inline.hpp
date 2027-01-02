@@ -109,7 +109,8 @@ class InlinePass : public Pass {
     for (const auto& bb : callee->blocks) {
       total += bb->insts.size();
       for (const auto& inst : bb->insts) {
-        // Avoid inlining recursive callees
+        // Avoid inlining recursive callees or dynamic stack allocators
+        if (inst->op == ir::Opcode::DynAlloca) return false;
         if (inst->op == ir::Opcode::Call && inst->callee == callee->name) return false;
       }
     }

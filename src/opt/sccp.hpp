@@ -163,8 +163,9 @@ class SCCPPass : public Pass {
         return;
       }
 
-      if (inst->op == ir::Opcode::Alloca || inst->op == ir::Opcode::Load ||
-          inst->op == ir::Opcode::Call || inst->op == ir::Opcode::Gep) {
+      if (inst->op == ir::Opcode::Alloca || inst->op == ir::Opcode::DynAlloca ||
+          inst->op == ir::Opcode::Load || inst->op == ir::Opcode::Call ||
+          inst->op == ir::Opcode::CallRet2 || inst->op == ir::Opcode::Gep) {
         updateLat(inst->result, {State::Bottom, 0});
         return;
       }
@@ -253,7 +254,9 @@ class SCCPPass : public Pass {
             return;
         }
         updateLat(inst->result, {State::Const, r});
+        return;
       }
+      updateLat(inst->result, {State::Bottom, 0});
     };
 
     // Seed entry block

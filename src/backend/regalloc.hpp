@@ -156,16 +156,27 @@ class RegisterAllocator {
         const auto& inst = **it;
         bool arithmetic = inst.op == ir::Opcode::FAdd || inst.op == ir::Opcode::FSub ||
                           inst.op == ir::Opcode::FMul || inst.op == ir::Opcode::FDiv;
-        unsigned fpKind = arithmetic ? (inst.fp32 ? 1 : 2) : 0;
+        bool isFNeg = inst.op == ir::Opcode::FNeg;
+        bool isFCmp = inst.op == ir::Opcode::FCmp;
+        bool isIToFP = inst.op == ir::Opcode::SIToFP || inst.op == ir::Opcode::UIToFP;
+        bool isFPToI = inst.op == ir::Opcode::FPToSI || inst.op == ir::Opcode::FPToUI;
+        unsigned defFpKind = arithmetic ? (inst.fp32 ? 1 : 2)
+                             : isFNeg   ? 2
+                             : isIToFP  ? (inst.fp32 ? 1 : 2)
+                                        : 0;
+        unsigned useFpKind = arithmetic ? (inst.fp32 ? 1 : 2)
+                             : (isFNeg || isFCmp || isFPToI) ? 2
+                                                             : 0;
         unsigned memKind = inst.memFloat32 ? 1 : (inst.memWidth == 8 ? 2 : 0);
+        bool fpCompute = arithmetic || isFNeg || isFCmp || isIToFP || isFPToI;
         int d = inst.result;
         if (d >= 0 && !allocaVRegs.count(d)) {
           auto live = last.find(d);
           int write = 2 * pos + 2;
           ranges[d].add(write, live == last.end() ? write : live->second);
           ranges[d].references += weight;
-          ranges[d].fpKinds &= inst.op == ir::Opcode::Load ? memKind : fpKind;
-          ranges[d].hasFPOp |= arithmetic;
+          ranges[d].fpKinds &= inst.op == ir::Opcode::Load ? memKind : defFpKind;
+          ranges[d].hasFPOp |= (arithmetic || isFNeg || isIToFP);
           if (live != last.end()) last.erase(live);
         }
         // At this point last excludes the call result and arguments dying
@@ -183,8 +194,8 @@ class RegisterAllocator {
           auto& src = ranges[arg.vreg];
           src.references += weight;
           bool stored = inst.op == ir::Opcode::Store && &arg == &inst.args.front();
-          src.fpKinds &= stored ? memKind : fpKind;
-          src.hasFPOp |= arithmetic;
+          src.fpKinds &= stored ? memKind : useFpKind;
+          src.hasFPOp |= fpCompute;
           if (inst.op == ir::Opcode::Copy && d >= 0) {
             src.hint = d;
             ranges[d].hint = arg.vreg;

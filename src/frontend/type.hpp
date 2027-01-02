@@ -137,6 +137,7 @@ public:
     , is_typedef(false)
     , is_auto(false)
     , is_thread_local(false)
+    , explicit_align(0)
     , origin(nullptr)
     , base(nullptr)
     , array_len(0)
@@ -254,6 +255,16 @@ public:
     return size;
   }
 
+  int getAlign() const
+  {
+    return align;
+  }
+
+  void setAlign(int a)
+  {
+    align = a;
+  }
+
   Type* getBaseTy() const
   {
     return base;
@@ -296,6 +307,7 @@ public:
   bool is_typedef;
   bool is_auto;
   bool is_thread_local;
+  int explicit_align;
 
 private:
   Type* origin;

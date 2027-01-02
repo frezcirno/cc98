@@ -154,6 +154,21 @@ class RV64CodeGen {
       return localTop;
     };
 
+    bool hasCall = false;
+    bool hasRet2Call = false;
+    hasDynAlloca_ = false;
+    for (const auto& bb : fn.blocks) {
+      for (const auto& inst : bb->insts) {
+        if (inst->op == ir::Opcode::Call) {
+          hasCall = true;
+          if (inst->ret2 != 0) hasRet2Call = true;
+        }
+        if (inst->op == ir::Opcode::CallRet2) hasRet2Call = true;
+        if (inst->op == ir::Opcode::DynAlloca) hasDynAlloca_ = true;
+      }
+    }
+    ret2SaveOff_ = hasRet2Call ? allocBytes(8) : 0;
+
     for (int i = 0; i < kNumCallerSaved; ++i) {
       if (ra_.callSaveMask & (1u << i)) callSaveOff_[i] = allocBytes(8);
     }
@@ -176,18 +191,8 @@ class RV64CodeGen {
 
     frameSize_ = ((localTop + 15) / 16) * 16;
 
-    bool hasCall = false;
-    for (const auto& bb : fn.blocks) {
-      for (const auto& inst : bb->insts) {
-        if (inst->op == ir::Opcode::Call) {
-          hasCall = true;
-          break;
-        }
-      }
-      if (hasCall) break;
-    }
-    frameless_ = !hasCall && !fn.isVariadic && savedRegs_.empty() && allocaOffset_.empty() &&
-                 spillOffset_.empty() && fn.params.size() <= 8;
+    frameless_ = !hasCall && !hasDynAlloca_ && !fn.isVariadic && savedRegs_.empty() &&
+                 allocaOffset_.empty() && spillOffset_.empty() && fn.params.size() <= 8;
 
     os << ".globl " << fn.name << "\n";
     os << ".type " << fn.name << ", @function\n";
@@ -393,6 +398,16 @@ class RV64CodeGen {
     switch (inst.op) {
       case ir::Opcode::Alloca:
         break;
+      case ir::Opcode::DynAlloca: {
+        loadOperand(inst.args[0], "t0", os);
+        os << "  addi t0, t0, 15\n";
+        os << "  andi t0, t0, -16\n";
+        os << "  sub sp, sp, t0\n";
+        const char* rd = resolveDst(inst.result);
+        os << "  mv " << rd << ", sp\n";
+        finishDst(inst.result, rd, os);
+        break;
+      }
       case ir::Opcode::Load: {
         const char* p = resolveSrc(inst.args[0], "t0", os);
         const char* rd = resolveDst(inst.result);
@@ -616,8 +631,14 @@ class RV64CodeGen {
             emitLoadFp(kAllocRegs[savedRegs_[i]], savedBaseOff + static_cast<int>(i) * 8, os);
           }
           emitLoadFp("ra", raOff, os);
-          emitLoadFp("s0", s0Off, os);
-          emitAdjustSp(frameSize_, os);
+          if (hasDynAlloca_) {
+            os << "  mv t0, s0\n";
+            emitLoadFp("s0", s0Off, os);
+            os << "  mv sp, t0\n";
+          } else {
+            emitLoadFp("s0", s0Off, os);
+            emitAdjustSp(frameSize_, os);
+          }
         }
         os << "  ret\n";
         break;
@@ -668,9 +689,14 @@ class RV64CodeGen {
           os << "  call " << inst.callee << "\n";
         }
         if (stackArgBytes > 0) emitAdjustSp(stackArgBytes, os);
+        if (inst.ret2 == 1) {
+          emitStoreFp(inst.retFloat ? "a0" : "a1", ret2SaveOff_, os);
+        } else if (inst.ret2 == 2) {
+          os << "  fmv.x.d t0, " << (inst.retFloat ? "fa1" : "fa0") << "\n";
+          emitStoreFp("t0", ret2SaveOff_, os);
+        }
         if (inst.result >= 0) {
           if (inst.retFloat) {
-            if (inst.ret2 == 1) os << "  mv a1, a0\n";
             os << "  fmv.x.d a0, fa0\n";
           } else {
             switch (inst.retExt) {
@@ -789,13 +815,8 @@ class RV64CodeGen {
         break;
       }
       case ir::Opcode::CallRet2: {
-        bool firstF = !inst.argFloat.empty() && inst.argFloat[0];
-        if (inst.retFloat) {
-          os << "  fmv.x.d t0, " << (firstF ? "fa1" : "fa0") << "\n";
-          storeVReg(inst.result, "t0", os);
-        } else {
-          storeVReg(inst.result, "a1", os);
-        }
+        emitLoadFp("t0", ret2SaveOff_, os);
+        storeVReg(inst.result, "t0", os);
         break;
       }
       case ir::Opcode::Phi:
@@ -806,6 +827,8 @@ class RV64CodeGen {
 
   bool dumpRegAlloc_ = false;
   bool frameless_ = false;
+  bool hasDynAlloca_ = false;
+  int ret2SaveOff_ = 0;
   RegAllocResult ra_;
   int callSaveOff_[kNumCallerSaved] = {};
   std::vector<std::pair<std::string, RegAllocResult>> allRegAlloc_;
