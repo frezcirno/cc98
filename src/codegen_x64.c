@@ -19,6 +19,7 @@ struct X64Ctx {
   int *alloca_off;
   int *spill_off;
   const IrInst **remat;
+  bool *not_i64_min;
   int call_save_off[X64_NUM_CALLER];
   int saved_regs[X64_NUM_CALLEE];
   int nsaved_regs;
@@ -44,6 +45,101 @@ static bool is_pow2_pos(int64_t v, int *out_sh) {
   while ((v >> s) > 1) s++;
   *out_sh = s;
   return true;
+}
+
+static bool is_pow2_u64(uint64_t v, int *out_sh) {
+  if (v == 0 || (v & (v - 1ULL)) != 0) return false;
+  int s = 0;
+  while ((v >> s) > 1ULL) s++;
+  *out_sh = s;
+  return true;
+}
+
+typedef struct SdivMagic64 SdivMagic64;
+struct SdivMagic64 {
+  int64_t M;
+  int s;
+};
+
+typedef struct UdivMagic64 UdivMagic64;
+struct UdivMagic64 {
+  uint64_t M;
+  int a;
+  int s;
+};
+
+/* Hacker's Delight Fig. 10-1 (64-bit signed constant division magic multiplier, pure C99) */
+static SdivMagic64 compute_sdiv64_magic(int64_t d) {
+  const uint64_t two63 = 0x8000000000000000ULL;
+  uint64_t ad = (d < 0) ? (0ULL - (uint64_t)d) : (uint64_t)d;
+  uint64_t t = two63 + ((uint64_t)d >> 63);
+  uint64_t anc = t - 1ULL - (t % ad);
+  int p = 63;
+  uint64_t q1 = two63 / anc;
+  uint64_t r1 = two63 - q1 * anc;
+  uint64_t q2 = two63 / ad;
+  uint64_t r2 = two63 - q2 * ad;
+  uint64_t delta;
+  do {
+    p++;
+    q1 *= 2ULL;
+    r1 *= 2ULL;
+    if (r1 >= anc) {
+      q1 += 1ULL;
+      r1 -= anc;
+    }
+    q2 *= 2ULL;
+    r2 *= 2ULL;
+    if (r2 >= ad) {
+      q2 += 1ULL;
+      r2 -= ad;
+    }
+    delta = ad - r2;
+  } while (q1 < delta || (q1 == delta && r1 == 0ULL));
+  SdivMagic64 mag;
+  uint64_t m_u = q2 + 1ULL;
+  if (d < 0) m_u = 0ULL - m_u;
+  mag.M = (int64_t)m_u;
+  mag.s = p - 64;
+  return mag;
+}
+
+/* Hacker's Delight Fig. 10-2 (64-bit unsigned constant division magic multiplier, pure C99) */
+static UdivMagic64 compute_udiv64_magic(uint64_t d) {
+  const uint64_t two63 = 0x8000000000000000ULL;
+  const uint64_t max64 = 0xffffffffffffffffULL;
+  UdivMagic64 mag;
+  mag.a = 0;
+  uint64_t nc = max64 - ((0ULL - d) % d);
+  int p = 63;
+  uint64_t q1 = two63 / nc;
+  uint64_t r1 = two63 - q1 * nc;
+  uint64_t q2 = (two63 - 1ULL) / d;
+  uint64_t r2 = (two63 - 1ULL) - q2 * d;
+  uint64_t delta;
+  do {
+    p++;
+    if (r1 >= nc - r1) {
+      q1 = q1 * 2ULL + 1ULL;
+      r1 = r1 * 2ULL - nc;
+    } else {
+      q1 = q1 * 2ULL;
+      r1 = r1 * 2ULL;
+    }
+    if (r2 + 1ULL >= d - r2) {
+      if (q2 >= two63 - 1ULL) mag.a = 1;
+      q2 = q2 * 2ULL + 1ULL;
+      r2 = r2 * 2ULL + 1ULL - d;
+    } else {
+      if (q2 >= two63) mag.a = 1;
+      q2 = q2 * 2ULL;
+      r2 = r2 * 2ULL + 1ULL;
+    }
+    delta = d - 1ULL - r2;
+  } while (p < 128 && (q1 < delta || (q1 == delta && r1 == 0ULL)));
+  mag.M = q2 + 1ULL;
+  mag.s = p - 64;
+  return mag;
 }
 
 static const char *cc_suffix(IrCmpPred p) {
@@ -175,8 +271,25 @@ typedef struct RegMove RegMove;
 struct RegMove {
   const char *dst;
   const char *src;
+  int ext_w;
+  bool ext_u;
   bool done;
 };
+
+static void emit_reg_ext_move(const char *src, const char *dst, int ext_w, bool ext_u, StrBuf *os) {
+  if (ext_w == 4) {
+    if (ext_u) sb_printf(os, "  movl %s, %s\n", sub_reg_name(src, 4), sub_reg_name(dst, 4));
+    else sb_printf(os, "  movslq %s, %s\n", sub_reg_name(src, 4), dst);
+  } else if (ext_w == 2) {
+    if (ext_u) sb_printf(os, "  movzwl %s, %s\n", sub_reg_name(src, 2), sub_reg_name(dst, 4));
+    else sb_printf(os, "  movswq %s, %s\n", sub_reg_name(src, 2), dst);
+  } else if (ext_w == 1) {
+    if (ext_u) sb_printf(os, "  movzbl %s, %s\n", sub_reg_name(src, 1), sub_reg_name(dst, 4));
+    else sb_printf(os, "  movsbq %s, %s\n", sub_reg_name(src, 1), dst);
+  } else if (strcmp(src, dst) != 0) {
+    sb_printf(os, "  movq %s, %s\n", src, dst);
+  }
+}
 
 static void emit_parallel_moves(RegMove *mvs, int nmvs, StrBuf *os) {
   int rem = nmvs;
@@ -197,9 +310,7 @@ static void emit_parallel_moves(RegMove *mvs, int nmvs, StrBuf *os) {
       }
     }
     if (ready >= 0) {
-      if (strcmp(mvs[ready].src, mvs[ready].dst) != 0) {
-        sb_printf(os, "  movq %s, %s\n", mvs[ready].src, mvs[ready].dst);
-      }
+      emit_reg_ext_move(mvs[ready].src, mvs[ready].dst, mvs[ready].ext_w, mvs[ready].ext_u, os);
       mvs[ready].done = true;
       rem--;
     } else {
@@ -563,18 +674,101 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
     }
     case IR_SDIV:
     case IR_SREM: {
+      if (a1.kind == OP_IMM && a1.imm != 0 && a1.imm != INT64_MIN) {
+        int64_t d = a1.imm;
+        const char *dp = gpr_of_vreg(c, in->result);
+        const char *dst = dp ? dp : "%rax";
+        if (d == 1 || d == -1) {
+          if (in->op == IR_SREM) {
+            load_op(c, op_imm(0), dst, os);
+          } else {
+            load_op(c, a0, dst, os);
+            if (d == -1) sb_printf(os, "  negq %s\n", dst);
+          }
+          if (!dp) store_vreg(c, in->result, dst, os);
+          break;
+        }
+        int64_t ad = d < 0 ? -d : d;
+        int sh = 0;
+        if (is_pow2_pos(ad, &sh)) {
+          load_op(c, a0, "%rax", os);
+          if (sh == 1) {
+            sb_puts(os, "  movq %rax, %rdx\n  shrq $63, %rdx\n");
+          } else {
+            sb_printf(os, "  cqto\n  shrq $%d, %%rdx\n", 64 - sh);
+          }
+          if (in->op == IR_SDIV) {
+            sb_printf(os, "  addq %%rdx, %%rax\n  sarq $%d, %%rax\n", sh);
+            if (d < 0) sb_puts(os, "  negq %rax\n");
+            store_vreg(c, in->result, "%rax", os);
+          } else {
+            sb_puts(os, "  addq %rdx, %rax\n");
+            if (sh <= 31) {
+              sb_printf(os, "  andl $%lld, %%eax\n", (long long)((1ULL << sh) - 1ULL));
+            } else if (sh == 32) {
+              sb_puts(os, "  movl %eax, %eax\n");
+            } else {
+              sb_printf(os, "  movabsq $%lld, %%rcx\n  andq %%rcx, %%rax\n",
+                        (long long)((1ULL << sh) - 1ULL));
+            }
+            sb_puts(os, "  subq %rdx, %rax\n");
+            store_vreg(c, in->result, "%rax", os);
+          }
+          break;
+        }
+        SdivMagic64 mag = compute_sdiv64_magic(d);
+        const char *sr = gpr_of_op(c, a0);
+        load_op(c, op_imm(mag.M), "%rcx", os);
+        load_op(c, a0, "%rax", os);
+        sb_puts(os, "  imulq %rcx\n");
+        bool need_n = (d > 0 && mag.M < 0) || (d < 0 && mag.M > 0) || (in->op == IR_SREM);
+        if (need_n && !sr) {
+          load_op(c, a0, "%rcx", os);
+          sr = "%rcx";
+        }
+        if (d > 0 && mag.M < 0) sb_printf(os, "  addq %s, %%rdx\n", sr);
+        else if (d < 0 && mag.M > 0) sb_printf(os, "  subq %s, %%rdx\n", sr);
+        if (mag.s > 0) sb_printf(os, "  sarq $%d, %%rdx\n", mag.s);
+        sb_puts(os, "  movq %rdx, %rax\n  shrq $63, %rax\n  addq %rdx, %rax\n");
+        if (in->op == IR_SDIV) {
+          store_vreg(c, in->result, "%rax", os);
+        } else {
+          if (fits_imm32(d)) {
+            sb_printf(os, "  imulq $%lld, %%rax, %%rax\n", (long long)d);
+          } else {
+            sb_printf(os, "  movabsq $%lld, %%rdx\n  imulq %%rdx, %%rax\n", (long long)d);
+          }
+          const char *rdst = dp ? dp : "%rdx";
+          if (strcmp(sr, rdst) != 0) sb_printf(os, "  movq %s, %s\n", sr, rdst);
+          sb_printf(os, "  subq %%rax, %s\n", rdst);
+          if (!dp) store_vreg(c, in->result, rdst, os);
+        }
+        break;
+      }
       /* Guard INT64_MIN / -1 so hardware idivq never traps with SIGFPE */
-      int id = c->div_lbl_id++;
-      load_op(c, a1, "%rcx", os);
+      const char *dr = gpr_of_op(c, a1);
+      if (!dr) {
+        load_op(c, a1, "%rcx", os);
+        dr = "%rcx";
+      }
       load_op(c, a0, "%rax", os);
+      bool safe_dividend = (a0.kind == OP_IMM && a0.imm != INT64_MIN) ||
+                           (a0.kind == OP_VREG && a0.vreg >= 0 && c->not_i64_min &&
+                            c->not_i64_min[a0.vreg]);
+      if (safe_dividend) {
+        sb_printf(os, "  cqto\n  idivq %s\n", dr);
+        store_vreg(c, in->result, in->op == IR_SREM ? "%rdx" : "%rax", os);
+        break;
+      }
+      int id = c->div_lbl_id++;
       if (in->op == IR_SREM) {
-        sb_printf(os, "  xorl %%edx, %%edx\n  cmpq $-1, %%rcx\n  je .Lsdiv_done_%d\n", id);
-        sb_printf(os, "  cqto\n  idivq %%rcx\n.Lsdiv_done_%d:\n", id);
+        sb_printf(os, "  xorl %%edx, %%edx\n  cmpq $-1, %s\n  je .Lsdiv_done_%d\n", dr, id);
+        sb_printf(os, "  cqto\n  idivq %s\n.Lsdiv_done_%d:\n", dr, id);
         store_vreg(c, in->result, "%rdx", os);
       } else {
-        sb_printf(os, "  cmpq $-1, %%rcx\n  jne .Lsdiv_go_%d\n  negq %%rax\n  jmp .Lsdiv_done_%d\n",
-                  id, id);
-        sb_printf(os, ".Lsdiv_go_%d:\n  cqto\n  idivq %%rcx\n.Lsdiv_done_%d:\n", id, id);
+        sb_printf(os, "  cmpq $-1, %s\n  jne .Lsdiv_go_%d\n  negq %%rax\n  jmp .Lsdiv_done_%d\n",
+                  dr, id, id);
+        sb_printf(os, ".Lsdiv_go_%d:\n  cqto\n  idivq %s\n.Lsdiv_done_%d:\n", id, dr, id);
         store_vreg(c, in->result, "%rax", os);
       }
       break;
@@ -582,29 +776,121 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
     case IR_UDIV:
     case IR_UREM: {
       int sh = 0;
-      if (a1.kind == OP_IMM && is_pow2_pos(a1.imm, &sh)) {
+      if (a1.kind == OP_IMM && a1.imm != 0) {
+        uint64_t ud = (uint64_t)a1.imm;
         const char *dp = gpr_of_vreg(c, in->result);
         const char *t = dp ? dp : "%rax";
-        load_op(c, a0, t, os);
-        if (in->op == IR_UDIV) {
-          if (sh > 0) sb_printf(os, "  shrq $%d, %s\n", sh, t);
-        } else {
-          int64_t mask = a1.imm - 1;
-          if (fits_imm32(mask)) sb_printf(os, "  andq $%lld, %s\n", (long long)mask, t);
-          else {
-            sb_printf(os, "  movabsq $%lld, %%rcx\n  andq %%rcx, %s\n", (long long)mask, t);
+        if (is_pow2_u64(ud, &sh)) {
+          load_op(c, a0, t, os);
+          if (in->op == IR_UDIV) {
+            if (sh > 0) sb_printf(os, "  shrq $%d, %s\n", sh, t);
+          } else {
+            uint64_t mask = ud - 1ULL;
+            if (mask == 0ULL) {
+              load_op(c, op_imm(0), t, os);
+            } else if (mask <= 2147483647ULL) {
+              sb_printf(os, "  andl $%llu, %s\n", (unsigned long long)mask, sub_reg_name(t, 4));
+            } else if (mask == 0xffffffffULL) {
+              sb_printf(os, "  movl %s, %s\n", sub_reg_name(t, 4), sub_reg_name(t, 4));
+            } else {
+              sb_printf(os, "  movabsq $%lld, %%rcx\n  andq %%rcx, %s\n", (long long)mask, t);
+            }
           }
+          if (!dp) store_vreg(c, in->result, t, os);
+          break;
         }
-        if (!dp) store_vreg(c, in->result, t, os);
+        UdivMagic64 mag = compute_udiv64_magic(ud);
+        const char *sr = gpr_of_op(c, a0);
+        load_op(c, op_imm((int64_t)mag.M), "%rcx", os);
+        load_op(c, a0, "%rax", os);
+        sb_puts(os, "  mulq %rcx\n");
+        bool need_n = (mag.a != 0) || (in->op == IR_UREM);
+        if (need_n && !sr) {
+          load_op(c, a0, "%rcx", os);
+          sr = "%rcx";
+        }
+        const char *qreg = "%rdx";
+        if (mag.a == 0) {
+          if (mag.s > 0) sb_printf(os, "  shrq $%d, %%rdx\n", mag.s);
+          qreg = "%rdx";
+        } else {
+          sb_printf(os,
+                    "  movq %s, %%rax\n  subq %%rdx, %%rax\n  shrq $1, %%rax\n  addq %%rdx, %%rax\n",
+                    sr);
+          if (mag.s - 1 > 0) sb_printf(os, "  shrq $%d, %%rax\n", mag.s - 1);
+          qreg = "%rax";
+        }
+        if (in->op == IR_UDIV) {
+          store_vreg(c, in->result, qreg, os);
+        } else {
+          if (fits_imm32((int64_t)ud)) {
+            sb_printf(os, "  imulq $%lld, %s, %%rax\n", (long long)(int64_t)ud, qreg);
+          } else {
+            if (strcmp(qreg, "%rax") != 0) sb_printf(os, "  movq %s, %%rax\n", qreg);
+            sb_printf(os, "  movabsq $%lld, %%rdx\n  imulq %%rdx, %%rax\n", (long long)(int64_t)ud);
+          }
+          const char *rdst = dp ? dp : "%rdx";
+          if (strcmp(sr, rdst) != 0) sb_printf(os, "  movq %s, %s\n", sr, rdst);
+          sb_printf(os, "  subq %%rax, %s\n", rdst);
+          if (!dp) store_vreg(c, in->result, rdst, os);
+        }
         break;
       }
-      load_op(c, a1, "%rcx", os);
+      const char *dr = gpr_of_op(c, a1);
+      if (!dr) {
+        load_op(c, a1, "%rcx", os);
+        dr = "%rcx";
+      }
       load_op(c, a0, "%rax", os);
-      sb_puts(os, "  xorl %edx, %edx\n  divq %rcx\n");
+      sb_printf(os, "  xorl %%edx, %%edx\n  divq %s\n", dr);
       store_vreg(c, in->result, in->op == IR_UDIV ? "%rax" : "%rdx", os);
       break;
     }
-    case IR_AND: emit_bin_x64(c, "andq", in, true, os); break;
+    case IR_AND: {
+      if (a1.kind == OP_IMM &&
+          (a1.imm == 0xffffffffLL || a1.imm == 0xffffLL || a1.imm == 0xffLL)) {
+        const char *dp = gpr_of_vreg(c, in->result);
+        const char *dst = dp ? dp : "%rax";
+        const char *sr = gpr_of_op(c, a0);
+        if (a1.imm == 0xffffffffLL) {
+          if (sr) sb_printf(os, "  movl %s, %s\n", sub_reg_name(sr, 4), sub_reg_name(dst, 4));
+          else if (a0.kind == OP_VREG && c->spill_off[a0.vreg] != 0)
+            sb_printf(os, "  movl -%d(%%rbp), %s\n", c->spill_off[a0.vreg], sub_reg_name(dst, 4));
+          else {
+            load_op(c, a0, dst, os);
+            sb_printf(os, "  movl %s, %s\n", sub_reg_name(dst, 4), sub_reg_name(dst, 4));
+          }
+        } else if (a1.imm == 0xffffLL) {
+          if (sr) sb_printf(os, "  movzwl %s, %s\n", sub_reg_name(sr, 2), sub_reg_name(dst, 4));
+          else if (a0.kind == OP_VREG && c->spill_off[a0.vreg] != 0)
+            sb_printf(os, "  movzwl -%d(%%rbp), %s\n", c->spill_off[a0.vreg], sub_reg_name(dst, 4));
+          else {
+            load_op(c, a0, dst, os);
+            sb_printf(os, "  movzwl %s, %s\n", sub_reg_name(dst, 2), sub_reg_name(dst, 4));
+          }
+        } else {
+          if (sr) sb_printf(os, "  movzbl %s, %s\n", sub_reg_name(sr, 1), sub_reg_name(dst, 4));
+          else if (a0.kind == OP_VREG && c->spill_off[a0.vreg] != 0)
+            sb_printf(os, "  movzbl -%d(%%rbp), %s\n", c->spill_off[a0.vreg], sub_reg_name(dst, 4));
+          else {
+            load_op(c, a0, dst, os);
+            sb_printf(os, "  movzbl %s, %s\n", sub_reg_name(dst, 1), sub_reg_name(dst, 4));
+          }
+        }
+        if (!dp) store_vreg(c, in->result, dst, os);
+        break;
+      }
+      if (a1.kind == OP_IMM && a1.imm > 0 && a1.imm <= 2147483647LL) {
+        const char *dp = gpr_of_vreg(c, in->result);
+        const char *dst = dp ? dp : "%rax";
+        load_op(c, a0, dst, os);
+        sb_printf(os, "  andl $%lld, %s\n", (long long)a1.imm, sub_reg_name(dst, 4));
+        if (!dp) store_vreg(c, in->result, dst, os);
+        break;
+      }
+      emit_bin_x64(c, "andq", in, true, os);
+      break;
+    }
     case IR_OR: emit_bin_x64(c, "orq", in, true, os); break;
     case IR_XOR: emit_bin_x64(c, "xorq", in, true, os); break;
     case IR_SHL:
@@ -940,8 +1226,16 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
           load_op(c, a1, "%rax", os);
         }
       } else if (in->nargs >= 1) {
-        load_op(c, a0, "%rax", os);
-        if (c->fn->ret_float) sb_puts(os, "  movq %rax, %xmm0\n");
+        if (c->fn->ret_float) {
+          const char *fp = (a0.kind == OP_VREG) ? fp_of_vreg(c, a0.vreg) : NULL;
+          if (fp) sb_printf(os, "  movsd %s, %%xmm0\n", fp);
+          else {
+            load_op(c, a0, "%rax", os);
+            sb_puts(os, "  movq %rax, %xmm0\n");
+          }
+        } else {
+          load_op(c, a0, "%rax", os);
+        }
       }
       if (!c->frameless) {
         if (c->saved_bytes > 0) {
@@ -1007,12 +1301,24 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
       bool pad = (nstk % 2) != 0;
       if (pad) sb_puts(os, "  subq $8, %rsp\n");
       for (int i = nstk - 1; i >= 0; --i) {
-        load_op(c, ir_inst_arg(in, stk_idxs[i]), "%rax", os);
-        sb_puts(os, "  pushq %rax\n");
+        IrOperand sa = ir_inst_arg(in, stk_idxs[i]);
+        const char *sr = gpr_of_op(c, sa);
+        if (sr) sb_printf(os, "  pushq %s\n", sr);
+        else {
+          load_op(c, sa, "%rax", os);
+          sb_puts(os, "  pushq %rax\n");
+        }
       }
       for (int i = 0; i < nfp; ++i) {
-        load_op(c, ir_inst_arg(in, fp_idxs[i]), "%rax", os);
-        sb_printf(os, "  movq %%rax, %%xmm%d\n", i);
+        IrOperand fa = ir_inst_arg(in, fp_idxs[i]);
+        const char *xfp = (fa.kind == OP_VREG) ? fp_of_vreg(c, fa.vreg) : NULL;
+        const char *sr = gpr_of_op(c, fa);
+        if (xfp) sb_printf(os, "  movsd %s, %%xmm%d\n", xfp, i);
+        else if (sr) sb_printf(os, "  movq %s, %%xmm%d\n", sr, i);
+        else {
+          load_op(c, fa, "%rax", os);
+          sb_printf(os, "  movq %%rax, %%xmm%d\n", i);
+        }
       }
 
       static const char *const arg_regs[6] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
@@ -1028,6 +1334,8 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
           if (strcmp(sr, arg_regs[i]) != 0) {
             mvs[nmvs].dst = arg_regs[i];
             mvs[nmvs].src = sr;
+            mvs[nmvs].ext_w = 0;
+            mvs[nmvs].ext_u = false;
             mvs[nmvs].done = false;
             nmvs++;
           }
@@ -1043,6 +1351,8 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
           if (strcmp(sr, "%r11") != 0) {
             mvs[nmvs].dst = "%r11";
             mvs[nmvs].src = sr;
+            mvs[nmvs].ext_w = 0;
+            mvs[nmvs].ext_u = false;
             mvs[nmvs].done = false;
             nmvs++;
           }
@@ -1074,20 +1384,29 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
       }
 
       if (in->result >= 0) {
-        if (in->ret_float) {
-          sb_puts(os, "  movq %xmm0, %rax\n");
+        const char *xfp = in->ret_float ? fp_of_vreg(c, in->result) : NULL;
+        if (xfp) {
+          sb_printf(os, "  movsd %%xmm0, %s\n", xfp);
         } else {
-          switch (in->ret_ext) {
-            case 1: sb_puts(os, "  movsbq %al, %rax\n"); break;
-            case 2: sb_puts(os, "  movzbl %al, %eax\n"); break;
-            case 3: sb_puts(os, "  movswq %ax, %rax\n"); break;
-            case 4: sb_puts(os, "  movzwl %ax, %eax\n"); break;
-            case 5: sb_puts(os, "  movslq %eax, %rax\n"); break;
-            case 6: sb_puts(os, "  movl %eax, %eax\n"); break;
-            default: break;
+          const char *dp = gpr_of_vreg(c, in->result);
+          const char *dst = dp ? dp : "%rax";
+          if (in->ret_float) {
+            sb_printf(os, "  movq %%xmm0, %s\n", dst);
+          } else {
+            switch (in->ret_ext) {
+              case 1: sb_printf(os, "  movsbq %%al, %s\n", dst); break;
+              case 2: sb_printf(os, "  movzbl %%al, %s\n", sub_reg_name(dst, 4)); break;
+              case 3: sb_printf(os, "  movswq %%ax, %s\n", dst); break;
+              case 4: sb_printf(os, "  movzwl %%ax, %s\n", sub_reg_name(dst, 4)); break;
+              case 5: sb_printf(os, "  movslq %%eax, %s\n", dst); break;
+              case 6: sb_printf(os, "  movl %%eax, %s\n", sub_reg_name(dst, 4)); break;
+              default:
+                if (strcmp(dst, "%rax") != 0) sb_printf(os, "  movq %%rax, %s\n", dst);
+                break;
+            }
           }
+          if (!dp) store_vreg(c, in->result, dst, os);
         }
-        store_vreg(c, in->result, "%rax", os);
       }
 
       for (int r = 0; r < X64_NUM_CALLER; ++r) {
@@ -1146,8 +1465,11 @@ enum {
   FUSE_GEP_LOAD_ICMP_IMM_SET,
   FUSE_LOAD64_ALU,
   FUSE_GEP_LOAD64_ALU,
+  FUSE_LOAD32_ALU_SEXT,
+  FUSE_GEP_LOAD32_ALU_SEXT,
   FUSE_LOAD64_ICMP_REG_BR,
-  FUSE_GEP_LOAD64_ICMP_REG_BR
+  FUSE_GEP_LOAD64_ICMP_REG_BR,
+  FUSE_SEXT
 };
 
 static IrCmpPred to_unsigned_pred(IrCmpPred p) {
@@ -1215,6 +1537,33 @@ static bool can_fuse_load_icmp_imm(const IrInst *ld, const IrInst *cmp, IrCmpPre
 static bool can_fuse_load64_alu(const IrInst *ld, const IrInst *alu) {
   if (!ld || !alu || ld->op != IR_LOAD || ld->mem_volatile || ld->mem_float32 ||
       ld->mem_width != 8 || ld->result < 0)
+    return false;
+  if (alu->op == IR_ADD || alu->op == IR_AND || alu->op == IR_OR || alu->op == IR_XOR) {
+    IrOperand a0 = ir_inst_arg(alu, 0), a1 = ir_inst_arg(alu, 1);
+    return (a0.kind == OP_VREG && a0.vreg == ld->result) ||
+           (a1.kind == OP_VREG && a1.vreg == ld->result);
+  }
+  if (alu->op == IR_SUB) {
+    IrOperand a1 = ir_inst_arg(alu, 1);
+    return (a1.kind == OP_VREG && a1.vreg == ld->result);
+  }
+  return false;
+}
+
+static bool can_fuse_load32_alu_sext(const IrInst *ld, const IrInst *alu, const int *uses) {
+  if (!ld || !alu || ld->op != IR_LOAD || ld->mem_volatile || ld->mem_float32 ||
+      ld->mem_width != 4 || ld->result < 0)
+    return false;
+  if (alu->result < 0 || uses[alu->result] != 1 || !alu->next || alu->next->op != IR_SHL)
+    return false;
+  const IrInst *sh = alu->next;
+  if (sh->result < 0 || uses[sh->result] != 1 || ir_inst_arg(sh, 0).kind != OP_VREG ||
+      ir_inst_arg(sh, 0).vreg != alu->result || ir_inst_arg(sh, 1).kind != OP_IMM ||
+      (ir_inst_arg(sh, 1).imm & 63) != 32 || !sh->next || sh->next->op != IR_ASHR)
+    return false;
+  const IrInst *as = sh->next;
+  if (ir_inst_arg(as, 0).kind != OP_VREG || ir_inst_arg(as, 0).vreg != sh->result ||
+      ir_inst_arg(as, 1).kind != OP_IMM || (ir_inst_arg(as, 1).imm & 63) != 32)
     return false;
   if (alu->op == IR_ADD || alu->op == IR_AND || alu->op == IR_OR || alu->op == IR_XOR) {
     IrOperand a0 = ir_inst_arg(alu, 0), a1 = ir_inst_arg(alu, 1);
@@ -1491,10 +1840,20 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
             in = ld->next;
             continue;
           }
+          if (can_fuse_load32_alu_sext(ld, ld->next, uses)) {
+            IrInst *alu = ld->next, *sh = alu->next, *as = sh->next;
+            fuse_tag[in->uid] = FUSE_GEP_LOAD32_ALU_SEXT;
+            fuse_tag[ld->uid] = fuse_tag[alu->uid] = fuse_tag[sh->uid] = fuse_tag[as->uid] =
+                FUSE_SKIP;
+            skip_vreg[in->result] = skip_vreg[ld->result] = skip_vreg[alu->result] =
+                skip_vreg[sh->result] = true;
+            in = as;
+            continue;
+          }
         }
       }
 
-      /* 2-inst: Load + (ICmp_imm_set OR ALU64) */
+      /* 2-inst: Load + (ICmp_imm_set OR ALU64 OR ALU32+SEXT) */
       if (in->op == IR_LOAD && !in->mem_volatile && !in->mem_float32 && in->result >= 0 &&
           uses[in->result] == 1 && in->next) {
         if (can_fuse_load_icmp_imm(in, in->next, &dummy_p, &dummy_m)) {
@@ -1511,6 +1870,14 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
           in = in->next;
           continue;
         }
+        if (can_fuse_load32_alu_sext(in, in->next, uses)) {
+          IrInst *alu = in->next, *sh = alu->next, *as = sh->next;
+          fuse_tag[in->uid] = FUSE_LOAD32_ALU_SEXT;
+          fuse_tag[alu->uid] = fuse_tag[sh->uid] = fuse_tag[as->uid] = FUSE_SKIP;
+          skip_vreg[in->result] = skip_vreg[alu->result] = skip_vreg[sh->result] = true;
+          in = as;
+          continue;
+        }
       }
 
       /* 2-inst: ICmp + CondBr */
@@ -1523,6 +1890,22 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
         skip_vreg[in->result] = true;
         in = in->next;
         continue;
+      }
+
+      /* 2-inst: SHL(32/48/56) + ASHR(32/48/56) -> movslq / movswq / movsbq */
+      if (in->op == IR_SHL && in->result >= 0 && uses[in->result] == 1 &&
+          ir_inst_arg(in, 1).kind == OP_IMM && in->next && in->next->op == IR_ASHR &&
+          ir_inst_arg(in->next, 0).kind == OP_VREG && ir_inst_arg(in->next, 0).vreg == in->result &&
+          ir_inst_arg(in->next, 1).kind == OP_IMM) {
+        int64_t k1 = ir_inst_arg(in, 1).imm & 63;
+        int64_t k2 = ir_inst_arg(in->next, 1).imm & 63;
+        if (k1 == k2 && (k1 == 32 || k1 == 48 || k1 == 56)) {
+          fuse_tag[in->uid] = FUSE_SEXT;
+          fuse_tag[in->next->uid] = FUSE_SKIP;
+          skip_vreg[in->result] = true;
+          in = in->next;
+          continue;
+        }
       }
 
       /* 2-inst: GEP + Load/Store */
@@ -1584,6 +1967,38 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
           int64_t off = idx.imm * d->gep_stride;
           if (off >= -1073741824LL && off <= 1073741824LL) is_remat[v] = true;
         }
+      }
+    }
+  }
+
+  c->not_i64_min = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  for (int i = 0; i < fn->nparams; ++i) {
+    const IrParam *p = &fn->params[i];
+    if (!p->is_float && !p->on_stack && p->ext_width > 0 && p->vreg >= 0 && p->vreg < nv &&
+        ndefs[p->vreg] == 0) {
+      c->not_i64_min[p->vreg] = true;
+    }
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int v = 0; v < nv; ++v) {
+      if (is_param_v[v] || ndefs[v] != 1 || !def_in[v]) continue;
+      const IrInst *d = def_in[v];
+      if (d->op == IR_LOAD && !d->mem_volatile && !d->mem_float32 && d->mem_width < 8) {
+        c->not_i64_min[v] = true;
+      } else if (d->op == IR_ICMP || d->op == IR_FCMP || d->op == IR_LNOT) {
+        c->not_i64_min[v] = true;
+      } else if (d->op == IR_CALL && !d->ret_float && d->ret_ext >= 1 && d->ret_ext <= 6) {
+        c->not_i64_min[v] = true;
+      } else if ((d->op == IR_ASHR || d->op == IR_LSHR) && ir_inst_arg(d, 1).kind == OP_IMM &&
+                 (ir_inst_arg(d, 1).imm & 63) > 0) {
+        c->not_i64_min[v] = true;
+      } else if (d->op == IR_AND && ir_inst_arg(d, 1).kind == OP_IMM && ir_inst_arg(d, 1).imm >= 0) {
+        c->not_i64_min[v] = true;
+      } else if (d->op == IR_COPY) {
+        IrOperand s = ir_inst_arg(d, 0);
+        if ((s.kind == OP_IMM && s.imm != INT64_MIN) ||
+            (s.kind == OP_VREG && s.vreg >= 0 && s.vreg < nv && c->not_i64_min[s.vreg]))
+          c->not_i64_min[v] = true;
       }
     }
   }
@@ -1707,7 +2122,7 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
     }
   }
 
-  /* Incoming GPR params */
+  /* Incoming GPR params (fusing register move + narrow integer extension into 1 instruction) */
   RegMove pmvs[8];
   int npmvs = 0;
   int gp_i = 0;
@@ -1718,14 +2133,21 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
     const char *src = arg_regs[gp_i++];
     int r = c->ra.reg_of[p->vreg];
     if (r >= 0) {
-      if (strcmp(k_x64_regs[r], src) != 0) {
+      if (strcmp(k_x64_regs[r], src) != 0 || p->ext_width > 0) {
         pmvs[npmvs].dst = k_x64_regs[r];
         pmvs[npmvs].src = src;
+        pmvs[npmvs].ext_w = p->ext_width;
+        pmvs[npmvs].ext_u = p->ext_unsigned;
         pmvs[npmvs].done = false;
         npmvs++;
       }
-    } else {
-      store_vreg(c, p->vreg, src, &fb);
+    } else if (c->spill_off[p->vreg] != 0) {
+      if (p->ext_width > 0) {
+        emit_reg_ext_move(src, "%rax", p->ext_width, p->ext_unsigned, &fb);
+        store_vreg(c, p->vreg, "%rax", &fb);
+      } else {
+        store_vreg(c, p->vreg, src, &fb);
+      }
     }
   }
   emit_parallel_moves(pmvs, npmvs, &fb);
@@ -1737,15 +2159,16 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
     if (!p->is_float || p->on_stack) continue;
     if (fp_i >= 8) break;
     int xi = fp_i++;
-    const char *dp = phys_of_vreg(c, p->vreg);
-    if (dp) sb_printf(&fb, "  movq %%xmm%d, %s\n", xi, dp);
-    else {
-      sb_printf(&fb, "  movq %%xmm%d, %%rax\n", xi);
-      store_vreg(c, p->vreg, "%rax", &fb);
+    const char *xfp = fp_of_vreg(c, p->vreg);
+    const char *dp = gpr_of_vreg(c, p->vreg);
+    if (xfp) sb_printf(&fb, "  movsd %%xmm%d, %s\n", xi, xfp);
+    else if (dp) sb_printf(&fb, "  movq %%xmm%d, %s\n", xi, dp);
+    else if (c->spill_off[p->vreg] != 0) {
+      sb_printf(&fb, "  movsd %%xmm%d, -%d(%%rbp)\n", xi, c->spill_off[p->vreg]);
     }
   }
 
-  /* Incoming stack params */
+  /* Incoming stack params (loading/extending directly into destination register) */
   gp_i = 0;
   fp_i = 0;
   int stk_i = 0;
@@ -1754,31 +2177,29 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
     bool in_reg = !p->on_stack && (p->is_float ? (fp_i++ < 8) : (gp_i++ < 6));
     if (in_reg) continue;
     int off = 16 + stk_i++ * 8;
-    sb_printf(&fb, "  movq %d(%%rbp), %%rax\n", off);
-    store_vreg(c, p->vreg, "%rax", &fb);
-  }
-
-  /* Re-extend narrow integer register params */
-  gp_i = 0;
-  for (int i = 0; i < fn->nparams; ++i) {
-    const IrParam *p = &fn->params[i];
-    if (p->is_float || p->on_stack) continue;
-    if (gp_i++ >= 6) break;
-    if (p->ext_width == 0) continue;
+    const char *xfp = p->is_float ? fp_of_vreg(c, p->vreg) : NULL;
     const char *dp = gpr_of_vreg(c, p->vreg);
-    if (!dp && c->spill_off[p->vreg] == 0) continue;
-    const char *reg = dp ? dp : "%rax";
-    if (!dp) load_op(c, op_vreg(p->vreg), "%rax", &fb);
-    const char *sub = sub_reg_name(reg, p->ext_width);
-    if (p->ext_width == 4) {
-      if (p->ext_unsigned) sb_printf(&fb, "  movl %s, %s\n", sub, sub);
-      else sb_printf(&fb, "  movslq %s, %s\n", sub, reg);
-    } else if (p->ext_width == 2) {
-      sb_printf(&fb, "  %s %s, %s\n", p->ext_unsigned ? "movzwq" : "movswq", sub, reg);
+    if (!xfp && !dp && c->spill_off[p->vreg] == 0) continue;
+    if (xfp) {
+      sb_printf(&fb, "  movsd %d(%%rbp), %s\n", off, xfp);
     } else {
-      sb_printf(&fb, "  %s %s, %s\n", p->ext_unsigned ? "movzbq" : "movsbq", sub, reg);
+      const char *dst = dp ? dp : "%rax";
+      if (!p->is_float && !p->on_stack && p->ext_width > 0) {
+        if (p->ext_width == 4) {
+          if (p->ext_unsigned) sb_printf(&fb, "  movl %d(%%rbp), %s\n", off, sub_reg_name(dst, 4));
+          else sb_printf(&fb, "  movslq %d(%%rbp), %s\n", off, dst);
+        } else if (p->ext_width == 2) {
+          if (p->ext_unsigned) sb_printf(&fb, "  movzwl %d(%%rbp), %s\n", off, sub_reg_name(dst, 4));
+          else sb_printf(&fb, "  movswq %d(%%rbp), %s\n", off, dst);
+        } else {
+          if (p->ext_unsigned) sb_printf(&fb, "  movzbl %d(%%rbp), %s\n", off, sub_reg_name(dst, 4));
+          else sb_printf(&fb, "  movsbq %d(%%rbp), %s\n", off, dst);
+        }
+      } else {
+        sb_printf(&fb, "  movq %d(%%rbp), %s\n", off, dst);
+      }
+      if (!dp) store_vreg(c, p->vreg, dst, &fb);
     }
-    if (!dp) store_vreg(c, p->vreg, "%rax", &fb);
   }
 
   int emit_idx = 0;
@@ -1890,6 +2311,51 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
           sb_printf(&fb, "  %s %s, %%rax\n", mnem, addr);
           store_vreg(c, alu->result, "%rax", &fb);
         }
+        continue;
+      }
+      if (tag == FUSE_LOAD32_ALU_SEXT || tag == FUSE_GEP_LOAD32_ALU_SEXT) {
+        const IrInst *gep = (tag == FUSE_GEP_LOAD32_ALU_SEXT) ? in : NULL;
+        const IrInst *ld = gep ? in->next : in;
+        const IrInst *alu = ld->next;
+        const IrInst *as = alu->next->next;
+        const char *mnem = (alu->op == IR_ADD)   ? "addl"
+                           : (alu->op == IR_SUB) ? "subl"
+                           : (alu->op == IR_AND) ? "andl"
+                           : (alu->op == IR_OR)  ? "orl"
+                                                 : "xorl";
+        IrOperand a0 = ir_inst_arg(alu, 0), a1 = ir_inst_arg(alu, 1);
+        IrOperand other = (a0.kind == OP_VREG && a0.vreg == ld->result) ? a1 : a0;
+        char *addr = format_ptr_mem(c, gep, ir_inst_arg(ld, 0), "%rcx", "%rdx", &fb);
+        const char *dp = gpr_of_vreg(c, as->result);
+        if (dp && strstr(addr, dp) == NULL) {
+          load_op(c, other, dp, &fb);
+          const char *dp32 = sub_reg_name(dp, 4);
+          sb_printf(&fb, "  %s %s, %s\n  movslq %s, %s\n", mnem, addr, dp32, dp32, dp);
+        } else {
+          load_op(c, other, "%rax", &fb);
+          sb_printf(&fb, "  %s %s, %%eax\n  movslq %%eax, %%rax\n", mnem, addr);
+          store_vreg(c, as->result, "%rax", &fb);
+        }
+        continue;
+      }
+      if (tag == FUSE_SEXT) {
+        const IrInst *as = in->next;
+        int64_t k = ir_inst_arg(in, 1).imm & 63;
+        int w = (k == 32) ? 4 : (k == 48 ? 2 : 1);
+        const char *mnem = (w == 4) ? "movslq" : (w == 2 ? "movswq" : "movsbq");
+        IrOperand src = ir_inst_arg(in, 0);
+        const char *dp = gpr_of_vreg(c, as->result);
+        const char *dst = dp ? dp : "%rax";
+        const char *sr = gpr_of_op(c, src);
+        if (sr) {
+          sb_printf(&fb, "  %s %s, %s\n", mnem, sub_reg_name(sr, w), dst);
+        } else if (src.kind == OP_VREG && c->spill_off[src.vreg] != 0) {
+          sb_printf(&fb, "  %s -%d(%%rbp), %s\n", mnem, c->spill_off[src.vreg], dst);
+        } else {
+          load_op(c, src, dst, &fb);
+          sb_printf(&fb, "  %s %s, %s\n", mnem, sub_reg_name(dst, w), dst);
+        }
+        if (!dp) store_vreg(c, as->result, dst, &fb);
         continue;
       }
 

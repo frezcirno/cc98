@@ -32,6 +32,7 @@ bool pass_global_dce(IrModule *mod, bool inline_only);
 
 void pass_phi_elim(IrFunc *fn);
 void pass_copy_coalesce(IrFunc *fn);
+void pass_thread_jumps(IrFunc *fn);
 void pass_block_layout(IrFunc *fn);
 
 /* =========================================================================
@@ -331,49 +332,6 @@ static bool pass_licm_fn(IrFunc *fn, const StrMap *safe_calls, const StrMap *pur
           }
         }
       }
-
-      /* Hoist up to 2 loop-invariant global base addresses in call-free loops */
-      bool has_call = false;
-      const char *gnames[3] = {NULL, NULL, NULL};
-      int ngnames = 0;
-      for (int ri = 0; ri < dom.nrpo; ++ri) {
-        IrBlock *bb = dom.rpo[ri];
-        if (!in_loop[bb->id]) continue;
-        for (IrInst *in = bb->head; in; in = in->next) {
-          if (in->op == IR_CALL) has_call = true;
-          if (in->op == IR_GEP && ir_inst_arg(in, 0).kind == OP_GLOBAL) {
-            const char *gn = ir_inst_arg(in, 0).global_name;
-            bool seen = false;
-            for (int k = 0; k < ngnames; ++k) {
-              if (strcmp(gnames[k], gn) == 0) { seen = true; break; }
-            }
-            if (!seen && ngnames < 3) gnames[ngnames++] = gn;
-          }
-        }
-      }
-      if (!has_call && ngnames > 0 && ngnames <= 2) {
-        for (int k = 0; k < ngnames; ++k) {
-          IrInst *mat = ir_inst_new(IR_GEP);
-          mat->type = IRT_PTR;
-          mat->result = ir_alloc_vreg(fn);
-          mat->nargs = 2;
-          mat->args[0] = op_global(gnames[k]);
-          mat->args[1] = op_imm(0);
-          mat->gep_stride = 1;
-          ir_insert_before(preheader, preheader->tail, mat);
-          for (int ri = 0; ri < dom.nrpo; ++ri) {
-            IrBlock *bb = dom.rpo[ri];
-            if (!in_loop[bb->id]) continue;
-            for (IrInst *in = bb->head; in; in = in->next) {
-              if (in->op == IR_GEP && ir_inst_arg(in, 0).kind == OP_GLOBAL &&
-                  strcmp(ir_inst_arg(in, 0).global_name, gnames[k]) == 0) {
-                in->args[0] = op_vreg(mat->result);
-              }
-            }
-          }
-          any_changed = true;
-        }
-      }
     }
   }
   return any_changed;
@@ -437,40 +395,48 @@ static bool pass_loop_rotate(IrFunc *fn) {
       IrBlock *exit_bb = hdr->tail->target_false;
       if (!body || !exit_bb || !in_loop[body->id] || in_loop[exit_bb->id]) continue;
       if (!dom_dominates(&dom, hdr->id, body->id)) continue;
-      if (body == hdr || body->npreds != 1 || exit_bb->npreds != 1 || exit_bb->preds[0] != hdr)
-        continue;
+      if (body == hdr || body->npreds != 1) continue;
 
-      /* Header must contain ONLY: Phi* + single ICmp + CondBr(icmp, body, exit) */
-      IrInst *cmp = hdr->tail->prev;
-      if (!cmp || cmp->op != IR_ICMP) continue;
-      IrOperand tc = ir_inst_arg(hdr->tail, 0);
-      if (tc.kind != OP_VREG || tc.vreg != cmp->result) continue;
-
+      /* Header must contain ONLY: Phi* + optional single ICmp + CondBr */
+      IrInst *cmp = NULL;
       bool ok = true;
-      for (IrInst *in = hdr->head; in != cmp; in = in->next) {
-        if (in->op != IR_PHI) {
+      for (IrInst *in = hdr->head; in != hdr->tail; in = in->next) {
+        if (in->op == IR_PHI) {
+          if (cmp != NULL) {
+            ok = false;
+            break;
+          }
+        } else if (in->op == IR_ICMP && cmp == NULL && in->next == hdr->tail) {
+          cmp = in;
+        } else {
           ok = false;
           break;
         }
       }
       if (!ok) continue;
-
-      for (IrBlock *bb = fn->blocks_head; bb && ok; bb = bb->next) {
-        for (IrInst *in = bb->head; in && ok; in = in->next) {
-          if (in == cmp || in == hdr->tail) continue;
-          for (int i = 0; i < in->nargs; ++i) {
-            IrOperand a = ir_inst_arg(in, i);
-            if (a.kind == OP_VREG && a.vreg == cmp->result) ok = false;
-          }
-          if (in->op == IR_PHI) {
-            for (int i = 0; i < in->nphi; ++i) {
-              IrOperand a = in->phi_in[i].val;
+      if (cmp) {
+        IrOperand tc = ir_inst_arg(hdr->tail, 0);
+        if (tc.kind != OP_VREG || tc.vreg != cmp->result) continue;
+        for (IrBlock *bb = fn->blocks_head; bb && ok; bb = bb->next) {
+          for (IrInst *in = bb->head; in && ok; in = in->next) {
+            if (in == cmp || in == hdr->tail) continue;
+            for (int i = 0; i < in->nargs; ++i) {
+              IrOperand a = ir_inst_arg(in, i);
               if (a.kind == OP_VREG && a.vreg == cmp->result) ok = false;
+            }
+            if (in->op == IR_PHI) {
+              for (int i = 0; i < in->nphi; ++i) {
+                IrOperand a = in->phi_in[i].val;
+                if (a.kind == OP_VREG && a.vreg == cmp->result) ok = false;
+              }
             }
           }
         }
+        if (!ok) continue;
       }
-      if (!ok) continue;
+
+      bool shared_exit = (exit_bb->npreds != 1 || exit_bb->preds[0] != hdr);
+      if (shared_exit && fn->nblocks > 128) continue;
 
       int nv = fn->next_vreg + 16;
       IrOperand *pre_map = (IrOperand *)arena_alloc((size_t)nv * sizeof(IrOperand));
@@ -499,7 +465,7 @@ static bool pass_loop_rotate(IrFunc *fn) {
               if (a.kind == OP_VREG && a.vreg < nv && is_hdr_phi[a.vreg] && pred != hdr) {
                 if (pred->id >= dom.nblocks || dom.rpo_num[pred->id] < 0 ||
                     (!dom_dominates(&dom, body->id, pred->id) &&
-                     !dom_dominates(&dom, exit_bb->id, pred->id))) {
+                     (shared_exit || !dom_dominates(&dom, exit_bb->id, pred->id)))) {
                   ok = false;
                 }
               }
@@ -508,13 +474,29 @@ static bool pass_loop_rotate(IrFunc *fn) {
             for (int i = 0; i < in->nargs; ++i) {
               IrOperand a = ir_inst_arg(in, i);
               if (a.kind == OP_VREG && a.vreg < nv && is_hdr_phi[a.vreg]) {
-                if (!dom_dominates(&dom, exit_bb->id, bb->id)) ok = false;
+                if (shared_exit || !dom_dominates(&dom, exit_bb->id, bb->id)) ok = false;
               }
             }
           }
         }
       }
       if (!ok) continue;
+
+      if (shared_exit) {
+        IrBlock *old_exit = exit_bb;
+        IrBlock *ded_exit = ir_create_block(fn, "rot.exit");
+        IrInst *ebr = ir_inst_new(IR_BR);
+        ebr->target_true = old_exit;
+        ir_append_inst(ded_exit, ebr);
+        hdr->tail->target_false = ded_exit;
+        for (IrInst *ep = old_exit->head; ep && ep->op == IR_PHI; ep = ep->next) {
+          for (int k = 0; k < ep->nphi; ++k) {
+            if (ep->phi_in[k].block == hdr) ep->phi_in[k].block = ded_exit;
+          }
+        }
+        dom_build(fn, &dom);
+        exit_bb = ded_exit;
+      }
 
       IrBlock *loop_pre = ir_create_block(fn, "rot.pre");
       IrInst *lp_br = ir_inst_new(IR_BR);
@@ -710,9 +692,16 @@ static bool pass_loop_idiom(IrModule *mod, IrFunc *fn) {
     if (base_ptr.kind == OP_VREG && base_ptr.vreg == phi->result) continue;
 
     if (ir_inst_arg(cmp, 0).kind != OP_VREG || ir_inst_arg(cmp, 0).vreg != add->result) continue;
-    if (cmp->pred != ICMP_LT && cmp->pred != ICMP_ULT && cmp->pred != ICMP_NE) continue;
+    bool is_inc_le = (cmp->pred == ICMP_LE || cmp->pred == ICMP_ULE);
+    if (cmp->pred != ICMP_LT && cmp->pred != ICMP_ULT && cmp->pred != ICMP_NE && !is_inc_le)
+      continue;
     IrOperand bound = ir_inst_arg(cmp, 1);
-    if (bound.kind == OP_IMM && bound.imm <= 0) continue;
+    if (is_inc_le) {
+      if (bound.kind != OP_IMM || bound.imm < 0 || bound.imm == INT64_MAX) continue;
+      bound = op_imm(bound.imm + 1);
+    } else {
+      if (bound.kind == OP_IMM && bound.imm <= 0) continue;
+    }
     if (bound.kind == OP_VREG && (bound.vreg == phi->result || bound.vreg == add->result)) continue;
 
     /* Ensure no instruction inside L is used outside L */
@@ -1250,6 +1239,204 @@ bool run_opt_pipeline(IrModule *mod, int opt_level, bool print_after_all, bool p
   return true;
 }
 
+/* Post-SSA call-free loop optimization:
+ * 1. Hoist variable-index global base addresses (`leaq sym(%rip), %reg`) to loop preheaders after
+ *    constant folding is done (so `const-fold-dce` cannot fold them back into the loop).
+ * 2. Split read-only loop-invariant vregs around call-free loops in functions that contain calls
+ *    elsewhere, giving hot inner loops free caller-saved registers without spilling or saving. */
+static void pass_post_ssa_loop_opt(IrFunc *fn) {
+  if (!fn->blocks_head || fn->next_vreg == 0) return;
+  DomInfo dom;
+  dom_build(fn, &dom);
+  int nb = dom.nblocks;
+  int nv = fn->next_vreg;
+  if (nb <= 1) return;
+
+  int total_calls = 0;
+  int init_cap = nv + 128;
+  bool *is_alloca_v = (bool *)arena_alloc((size_t)init_cap * sizeof(bool));
+  int *total_refs = (int *)arena_alloc((size_t)init_cap * sizeof(int));
+  for (int i = 0; i < fn->nparams; ++i) {
+    int pv = fn->params[i].vreg;
+    if (pv >= 0 && pv < init_cap) total_refs[pv]++;
+  }
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      if (in->op == IR_CALL) total_calls++;
+      if (in->result >= 0 && in->result < init_cap) {
+        total_refs[in->result]++;
+        if (in->op == IR_ALLOCA) is_alloca_v[in->result] = true;
+      }
+      if (in->call_args) {
+        for (int i = 0; i < in->nargs; ++i) {
+          IrOperand a = in->call_args[i];
+          if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < init_cap) total_refs[a.vreg]++;
+        }
+      } else {
+        for (int i = 0; i < in->nargs; ++i) {
+          IrOperand a = in->args[i];
+          if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < init_cap) total_refs[a.vreg]++;
+        }
+      }
+    }
+  }
+
+  /* Scan headers in ascending RPO order (outermost call-free loops first) */
+  int *loop_bbs = (int *)arena_alloc((size_t)(nb + 1) * sizeof(int));
+  for (int hi = 0; hi < dom.nrpo; ++hi) {
+    IrBlock *header = dom.rpo[hi];
+    bool has_backedge = false;
+    for (int pi = 0; pi < header->npreds; ++pi) {
+      IrBlock *p = header->preds[pi];
+      if (dom.rpo_num[p->id] >= 0 && dom_dominates(&dom, header->id, p->id)) {
+        has_backedge = true;
+        break;
+      }
+    }
+    if (!has_backedge) continue;
+
+    bool *in_loop = (bool *)arena_alloc((size_t)nb * sizeof(bool));
+    int qh = 0, qt = 0, nlbb = 0;
+    bool irreducible = false;
+    in_loop[header->id] = true;
+    loop_bbs[nlbb++] = header->id;
+    for (int pi = 0; pi < header->npreds; ++pi) {
+      IrBlock *p = header->preds[pi];
+      if (dom.rpo_num[p->id] >= 0 && dom_dominates(&dom, header->id, p->id) && !in_loop[p->id]) {
+        in_loop[p->id] = true;
+        loop_bbs[nlbb++] = p->id;
+      }
+    }
+    qh = 1;
+    qt = nlbb;
+    while (qh < qt && !irreducible) {
+      IrBlock *cur = dom.bbarr[loop_bbs[qh++]];
+      for (int pi = 0; pi < cur->npreds; ++pi) {
+        IrBlock *p = cur->preds[pi];
+        if (dom.rpo_num[p->id] < 0) continue;
+        if (!dom_dominates(&dom, header->id, p->id)) {
+          irreducible = true;
+          break;
+        }
+        if (!in_loop[p->id]) {
+          in_loop[p->id] = true;
+          loop_bbs[nlbb++] = p->id;
+          qt = nlbb;
+        }
+      }
+    }
+    if (irreducible) continue;
+
+    IrBlock *preheader = NULL;
+    int out_preds = 0;
+    for (int pi = 0; pi < header->npreds; ++pi) {
+      if (!in_loop[header->preds[pi]->id]) {
+        out_preds++;
+        preheader = header->preds[pi];
+      }
+    }
+    if (out_preds != 1 || !preheader || !preheader->tail || preheader->tail->op != IR_BR) continue;
+
+    /* Quick scan strictly over `loop_bbs` (rejecting call-containing loops immediately) */
+    bool loop_has_call = false;
+    const char *gnames[2] = {NULL, NULL};
+    int ngnames = 0;
+    bool too_many_globals = false;
+    for (int li = 0; li < nlbb && !loop_has_call; ++li) {
+      IrBlock *bb = dom.bbarr[loop_bbs[li]];
+      for (IrInst *in = bb->head; in; in = in->next) {
+        if (in->op == IR_CALL || in->op == IR_DYNALLOCA) {
+          loop_has_call = true;
+          break;
+        }
+        if (in->op == IR_GEP && in->args[0].kind == OP_GLOBAL && in->args[1].kind != OP_IMM) {
+          const char *gn = in->args[0].global_name;
+          bool seen = false;
+          for (int k = 0; k < ngnames; ++k) {
+            if (strcmp(gnames[k], gn) == 0) {
+              seen = true;
+              break;
+            }
+          }
+          if (!seen) {
+            if (ngnames < 2) gnames[ngnames++] = gn;
+            else too_many_globals = true;
+          }
+        }
+      }
+    }
+    if (loop_has_call) continue;
+
+    /* 1. Hoist up to 2 variable-index global bases out of this call-free loop */
+    if (!too_many_globals && ngnames > 0) {
+      for (int k = 0; k < ngnames; ++k) {
+        IrInst *mat = ir_inst_new(IR_COPY);
+        mat->type = IRT_PTR;
+        mat->result = ir_alloc_vreg(fn);
+        mat->nargs = 1;
+        mat->args[0] = op_global(gnames[k]);
+        ir_insert_before(preheader, preheader->tail, mat);
+        for (int li = 0; li < nlbb; ++li) {
+          IrBlock *bb = dom.bbarr[loop_bbs[li]];
+          for (IrInst *in = bb->head; in; in = in->next) {
+            if (in->op == IR_GEP && in->args[0].kind == OP_GLOBAL && in->args[1].kind != OP_IMM &&
+                strcmp(in->args[0].global_name, gnames[k]) == 0) {
+              in->args[0] = op_vreg(mat->result);
+            }
+          }
+        }
+      }
+    }
+
+    /* 2. Split top read-only invariant vregs around call-free loop when fn has calls elsewhere */
+    if (total_calls > 0 && nv >= 12) {
+      bool *loop_def = (bool *)arena_alloc((size_t)nv * sizeof(bool));
+      int *loop_uses = (int *)arena_alloc((size_t)nv * sizeof(int));
+      for (int li = 0; li < nlbb; ++li) {
+        IrBlock *bb = dom.bbarr[loop_bbs[li]];
+        for (IrInst *in = bb->head; in; in = in->next) {
+          if (in->result >= 0 && in->result < nv) loop_def[in->result] = true;
+          for (int i = 0; i < in->nargs; ++i) {
+            IrOperand a = in->args[i];
+            if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < nv) loop_uses[a.vreg]++;
+          }
+        }
+      }
+      int nsplit = 0;
+      while (nsplit < 3) {
+        int best_v = -1, best_u = 1;
+        for (int v = 0; v < nv; ++v) {
+          if (loop_def[v] || is_alloca_v[v] || total_refs[v] <= loop_uses[v]) continue;
+          if (loop_uses[v] > best_u) {
+            best_u = loop_uses[v];
+            best_v = v;
+          }
+        }
+        if (best_v < 0) break;
+        total_refs[best_v] -= loop_uses[best_v] - 1;
+        loop_uses[best_v] = 0;
+        IrInst *cp = ir_inst_new(IR_COPY);
+        cp->type = IRT_I64;
+        cp->result = ir_alloc_vreg(fn);
+        cp->nargs = 1;
+        cp->args[0] = op_vreg(best_v);
+        ir_insert_before(preheader, preheader->tail, cp);
+        for (int li = 0; li < nlbb; ++li) {
+          IrBlock *bb = dom.bbarr[loop_bbs[li]];
+          for (IrInst *in = bb->head; in; in = in->next) {
+            for (int i = 0; i < in->nargs; ++i) {
+              if (in->args[i].kind == OP_VREG && in->args[i].vreg == best_v) {
+                in->args[i] = op_vreg(cp->result);
+              }
+            }
+          }
+        }
+        nsplit++;
+      }
+    }
+  }
+}
+
 void run_post_ssa_passes(IrModule *mod, int opt_level) {
   if (opt_level == 0) pass_global_dce(mod, true);
   else pass_global_dce(mod, false);
@@ -1257,6 +1444,8 @@ void run_post_ssa_passes(IrModule *mod, int opt_level) {
     if (fn->is_decl) continue;
     pass_phi_elim(fn);
     if (opt_level >= 1 && !is_pass_disabled("copy-coalesce")) pass_copy_coalesce(fn);
+    if (opt_level >= 2) pass_post_ssa_loop_opt(fn);
+    if (opt_level >= 1) pass_thread_jumps(fn);
     if (opt_level >= 2 && !is_pass_disabled("block-layout")) pass_block_layout(fn);
     ir_rebuild_cfg(fn);
   }

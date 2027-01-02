@@ -27,25 +27,26 @@ x86-64 or RV64 Assembly (.s) ──► Built-in Native ELF64 Writer (src/elf64_x
 
 ### 3-Stage Deterministic Bootstrap (`Stage 3 == Stage 4`)
 
-`cc98` is written in **17,997 lines of strict ISO C99** (`src/*.c`, `src/cc98.h`) with zero `C++`, `Flex`, `Bison`, `libm`, or GNU `as` dependencies:
-- **`make bootstrap`** (`./bootstrap.sh`): Compiles `Stage 1` from `src/*.c`, compiles `Stage 2` with `Stage 1`, self-compiles `Stage 3` with `Stage 2` (`-O2 --native-obj`, directly emitting native ELF64 `.o` files), and re-compiles `Stage 4` with `Stage 3` — verifying **100% bit-for-bit SHA-256 identity** across all 14 `.s` files, all 14 native ELF64 `.o` objects, and the linked `392 KB` `cc98` executable.
+`cc98` is written in **19,293 lines of strict ISO C99** (`src/*.c`, `src/cc98.h`) with zero `C++`, `Flex`, `Bison`, `libm`, or GNU `as` dependencies:
+- **`make bootstrap`** (`./bootstrap.sh`): Compiles `Stage 1` from `src/*.c`, compiles `Stage 2` with `Stage 1`, self-compiles `Stage 3` with `Stage 2` (`-O2 --native-obj`, directly emitting native ELF64 `.o` files), and re-compiles `Stage 4` with `Stage 3` — verifying **100% bit-for-bit SHA-256 identity** across all 14 `.s` files, all 14 native ELF64 `.o` objects, and the linked `404 KB` `cc98` executable (`.text = 370.7 KB`, within **1.078x** of `gcc -O2`'s `343.8 KB`).
 - **`make bootstrap-self`** (`./bootstrap.sh --seed=self`): Self-rebuilds and verifies `Stage 2 → Stage 3 == Stage 4` using `./cc98` itself without invoking any external C compiler (producing the exact same SHA-256 fixed point as `--seed=cc`).
 
 ### Recursive Self-Improvement (`rsi/`)
 
-Because `cc98` compiles its own source code directly to native ELF64 `.o` objects, every compiler improvement compounds on itself at `Stage 3`. The `rsi/` harness ([rsi/eval.py](rsi/eval.py) + [rsi/autotune.py](rsi/autotune.py)) enforces a 3-stage deterministic fixed-point gate (`Stage 3 == Stage 4` SHA-256), differential/ABI/external test gates, and hardware retired-instruction fitness (`perf stat -e instructions:u`):
+Because `cc98` compiles its own source code directly to native ELF64 `.o` objects, every compiler improvement compounds on itself at `Stage 3`. The `rsi/` harness ([rsi/eval.py](rsi/eval.py) + [rsi/autotune.py](rsi/autotune.py)) enforces a 3-stage deterministic fixed-point gate (`Stage 3 == Stage 4` SHA-256), differential/ABI/external test gates, and hardware retired-instruction fitness (`perf stat -e instructions:u`), tracking **both** raw self-compile retired instructions and the **apples-to-apples ratio against `gcc -O2`** compiling the exact same `src/*.c` revision:
 
-| Generation | Stage 3 `.text` | Static Insns | Self-Compile Retired Insns (`perf :u`) | Key Self-Improvement |
-| :--- | ---: | ---: | ---: | :--- |
-| **Gen-0** | 548.3 KB | 127,972 | 5,191,064,974 | Baseline pure-C99 self-hosted Stage 3 (`581 KB` binary) |
-| **Gen-1** | 499.7 KB (-8.9%) | 115,061 | 3,802,147,757 (-26.8%) | Direct short-circuit `gen_branch` + boolean/cmp/GEP `InstCombine` |
-| **Gen-2** | 481.9 KB (-12.1%) | 112,273 | 3,671,924,845 (-29.3%) | Load CSE across pure calls + `xorl`/`movl`/`testq` + in-reg GEP/narrow mem |
-| **Gen-3** | 445.3 KB (-18.8%) | 112,435 | 3,731,521,325 (-28.1%) | Native ELF64 short-branch relaxation (`rel8`) + dominator `MemOpt` |
-| **Gen-4** | 406.8 KB (-25.8%) | 101,848 | 3,493,917,468 (-32.7%) | Precomputed relaxation index + Wave-1 auto-tuned regalloc/inliner (`rsi/autotune.py`) |
-| **Gen-5** | 388.7 KB (-29.1%) | 97,691 | 3,407,459,416 (-34.4%) | x86-64 ISel GEP sinking, `disp(%rbp)`/mem-cmp/ALU fusion, and fused-vreg elision |
-| **Gen-6** | 396.0 KB (-27.8%) | 99,640 | 3,284,714,957 (-36.7%) | Zero-block `memset`/`memcpy`/`strlen`/`select` lowering, `GlobalDCE`, `Load-LICM`, fast `tok_eq` |
-| **Gen-7** | 365.9 KB (-33.3%) | 94,110 | 3,117,925,349 (-39.9%) | 16B 2-reg `IrOperand` + wide-store `SROA`, spill rematerialization, ABI hints, hash-cached `StrMap` |
-| **Gen-8** | **360.0 KB (-34.3%)** | **92,851 (-27.4%)** | **3,058,816,981 (-41.1%)** | 2-reg struct-return inlining + Wave-2 evolutionary auto-tuned `CALL_MULT=1` & inline budget |
+| Generation | Stage 3 `.text` | Static Insns | Self-Compile Retired Insns (`perf :u`) | vs `gcc -O2` Insns | Key Self-Improvement |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **Gen-0** | 548.3 KB | 127,972 | 5,191,064,974 | 2.07x | Baseline pure-C99 self-hosted Stage 3 (`581 KB` binary) |
+| **Gen-1** | 499.7 KB (-8.9%) | 115,061 | 3,802,147,757 (-26.8%) | 1.68x | Direct short-circuit `gen_branch` + boolean/cmp/GEP `InstCombine` |
+| **Gen-2** | 481.9 KB (-12.1%) | 112,273 | 3,671,924,845 (-29.3%) | 1.61x | Load CSE across pure calls + `xorl`/`movl`/`testq` + in-reg GEP/narrow mem |
+| **Gen-3** | 445.3 KB (-18.8%) | 112,435 | 3,731,521,325 (-28.1%) | 1.60x | Native ELF64 short-branch relaxation (`rel8`) + dominator `MemOpt` |
+| **Gen-4** | 406.8 KB (-25.8%) | 101,848 | 3,493,917,468 (-32.7%) | 1.63x | Precomputed relaxation index + Wave-1 auto-tuned regalloc/inliner (`rsi/autotune.py`) |
+| **Gen-5** | 388.7 KB (-29.1%) | 97,691 | 3,407,459,416 (-34.4%) | 1.55x | x86-64 ISel GEP sinking, `disp(%rbp)`/mem-cmp/ALU fusion, and fused-vreg elision |
+| **Gen-6** | 396.0 KB (-27.8%) | 99,640 | 3,284,714,957 (-36.7%) | 1.64x | Zero-block `memset`/`memcpy`/`strlen`/`select` lowering, `GlobalDCE`, `Load-LICM`, fast `tok_eq` |
+| **Gen-7** | 365.9 KB (-33.3%) | 94,110 | 3,117,925,349 (-39.9%) | 1.62x | 16B 2-reg `IrOperand` + wide-store `SROA`, spill rematerialization, ABI hints, hash-cached `StrMap` |
+| **Gen-8** | 360.0 KB (-34.3%) | 92,851 | 3,058,816,981 (-41.1%) | 1.61x | 2-reg struct-return inlining + Wave-2 evolutionary auto-tuned `CALL_MULT=1` & inline budget |
+| **Gen-9** | **370.7 KB** (`1.08x` gcc) | **95,305** | **3,490,674,171** (`19.3k` LOC) | **1.50x** | Greatest-fixpoint narrow bit-width pruning & `sext`/`zext` fusion, 64-bit magic `div`/`rem`, direct param/ret & post-SSA loop/jump opt |
 
 ## Requirements
 
@@ -134,23 +135,26 @@ make bench
 | `rsi/` | Recursive Self-Improvement harness (`eval.py` fixed-point/perf verifier, `autotune.py` evolutionary hyperparameter search, `history.json`) |
 | `bench/` & `test/` | Benchmark suite (`bench/run_bench.sh`), differential/ABI/fuzz tests, **1,133** external tests, and real-world project runners |
 
-## Benchmarks (`make bench`, self-hosted Stage 3 `cc98`, Linux x86-64)
+## Benchmarks (`make bench`, self-hosted Stage 3 `cc98`, deterministic `perf stat -e instructions:u`)
 
-| Benchmark | cc98 -O0 | cc98 -O2 | **cc98 -O3** | gcc -O0 | gcc -O1 | gcc -O2 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `fib35` | 61 ins / 80.6ms | 49 ins / 57.5ms | **93 ins / 30.6ms** | 41 ins / 51.8ms | 35 ins / 76.1ms | 320 ins / 44.8ms |
-| `primes` | 92 ins / 17.8ms | 96 ins / 12.1ms | **96 ins / 11.7ms** | 56 ins / 11.5ms | 49 ins / 10.0ms | 64 ins / 9.9ms |
-| `loop_licm` | 98 ins / 47.1ms | 105 ins / 1.0ms | **105 ins / 2.2ms** | 54 ins / 32.4ms | 37 ins / 2.3ms | 63 ins / 6.8ms |
-| `matmul` | 144 ins / 9.7ms | 129 ins / 6.2ms | **129 ins / 5.2ms** | 105 ins / 6.6ms | 64 ins / 1.1ms | 91 ins / 3.0ms |
-| `quicksort` | 182 ins / 4.3ms | 168 ins / 2.6ms | **168 ins / 2.7ms** | 134 ins / 5.4ms | 106 ins / 5.3ms | 108 ins / 5.0ms |
-| `sieve` | 112 ins / 18.8ms | 89 ins / 14.9ms | **89 ins / 17.0ms** | 72 ins / 14.0ms | 49 ins / 8.0ms | 53 ins / 5.5ms |
-| `struct_list` | 89 ins / 17.6ms | 65 ins / 11.6ms | **65 ins / 11.0ms** | 64 ins / 7.1ms | 35 ins / 5.6ms | 26 ins / 5.5ms |
-| `vm_switch` | 82 ins / 4.0ms | 66 ins / 3.0ms | **66 ins / 1.6ms** | 61 ins / 2.9ms | 44 ins / 3.0ms | 43 ins / 2.4ms |
+| Benchmark | `cc98 -O2` Insns | **`cc98 -O3` Insns** | `gcc -O1` Insns | `gcc -O2` Insns | **`cc98 -O3 / gcc -O2`** | Static Asm (`O3 / gcc -O2`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fib35` | 492,887,578 | **294,693,445** | 343,586,235 | 292,296,419 | **1.008x** | 83 / 320 |
+| `primes` | 37,066,321 | **37,047,096** | 28,583,471 | 27,502,612 | **1.347x** | 72 / 64 |
+| `loop_licm` | 828,904 | **828,885** | 750,169 | 28,350,714 | **0.029x** | 63 / 63 |
+| `matmul` | 11,241,695 | **11,238,623** | 7,330,638 | 4,211,060 | **2.669x** *(no SIMD)* | 115 / 91 |
+| `quicksort` | 5,073,535 | **5,073,537** | 4,744,065 | 4,414,206 | **1.149x** | 103 / 108 |
+| `sieve` | 24,152,144 | **24,152,097** | 25,312,692 | 19,314,854 | **1.250x** | 69 / 53 |
+| `struct_list` | 20,716,328 | **20,716,372** | 16,598,411 | 16,596,357 | **1.248x** | 45 / 26 |
+| `vm_switch` | 5,435,892 | **5,435,891** | 4,238,163 | 4,163,159 | **1.306x** | 47 / 43 |
 
-**Geometric-mean speedup of self-hosted `cc98 -O3`**: **2.41x** vs `cc98 -O0`, **1.08x** vs `cc98 -O2`, **1.68x** vs `gcc -O0`, **1.00x** of `gcc -O2`.
+- **Deterministic Retired-Instruction Ratios (`perf stat -e instructions:u`)**:
+  - Across all 8 benchmarks: `cc98 -O3 / gcc -O2` geomean is **0.840x** (`cc98 -O3 / gcc -O1` is **1.151x**).
+  - Excluding `loop_licm` (where `cc98`'s interprocedural pure-call LICM hoists across `work()`): 7-benchmark geomean `cc98 -O3 / gcc -O2` is **1.357x** (`1.008x–1.347x` on scalar/branch/recursion workloads; `2.669x` on `matmul` where `gcc -O2` emits SSE2/AVX2 SIMD vectorization that `cc98` does not yet implement).
+  - On full compiler self-compilation (`19,293` LOC `src/*.c` at `-O2`): `Stage 3 cc98` retires **1.500x** the instructions of `gcc -O2` (`3.49B` vs `2.33B`) with **1.078x** `.text` size (`370.7 KB` vs `343.8 KB`).
 
 **Verified Self-Hosting & Real-World C Projects**:
-- **cc98 itself** (16,385 LOC pure C99): 3-stage deterministic bootstrap (`Stage 3 == Stage 4` bit-for-bit SHA-256 identity via `--native-obj` in **0.85s** user CPU).
+- **cc98 itself** (19,293 LOC pure C99): 3-stage deterministic bootstrap (`Stage 3 == Stage 4` bit-for-bit SHA-256 identity via `--native-obj`).
 - **Lua 5.4.7** (`lua` + `luac`, 33/33 `.c` files): builds directly via upstream `make CC=./cc98 MYCFLAGS="-DLUA_USE_C89 --native-obj" lua luac` and passes differential tests across `-O0 / -O2 / -O3`.
 - **SQLite 3.47.0** (260,438-LOC amalgamation): compiles directly to native ELF64 `.o` via `./cc98 -O2 --native-obj` in **5.19s** user CPU and passes in-memory SQL queries.
 - **External Compiler Suites** (`make test-external`): **1,133 / 1,133** tests passing across `-O0/-O2/-O3` (`c-testsuite`: **211**, `gcc-c-torture/execute`: **896**, `LLVM Regression/C`: **26**, `0` crashes / `0` miscompiles).

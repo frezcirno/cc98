@@ -13,19 +13,20 @@
    - Tunes `TuneConfig` (`CC98_TUNE_*` / `CC98_DEF_*` in `src/cc98.h`) via coordinate descent followed by multi-knob evolutionary mutations, evaluating each candidate $\theta$ at its **true self-compiled operating point** (compiling `cand_cc` under policy $\theta$, then measuring `cand_cc` self-compiling `src/*.c` under policy $\theta$).
    - Minimizes composite loss $J(\theta) = 0.85 \cdot \frac{I(\theta)}{I(\theta_0)} + 0.15 \cdot \frac{S(\theta)}{S(\theta_0)}$, logging all trials in [autotune_log.json](autotune_log.json) and patching winning defaults back into `src/cc98.h` (`--apply`).
 
-## Multi-Generation Lineage (`Gen-0` → `Gen-8`)
+## Multi-Generation Lineage (`Gen-0` → `Gen-9`)
 
-| Generation | `.text` (KB) | Static Insns | Dynamic Insns (`perf :u`) | vs `Gen-0` Insns | Summary |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **Gen-0** | 548.3 KB | 127,972 | 5,191,064,974 | — | Baseline pure-C99 self-hosted Stage 3 |
-| **Gen-1** | 499.7 KB | 115,061 | 3,802,147,757 | **-26.8%** | Direct short-circuit `gen_branch` control-flow lowering + boolean/cmp/GEP `InstCombine` |
-| **Gen-2** | 481.9 KB | 112,273 | 3,671,924,845 | **-29.3%** | Load-to-load CSE across pure read-only libc calls + `xorl`/`movl`/`testq` + in-register GEP/narrow mem |
-| **Gen-3** | 445.3 KB | 112,435 | 3,731,521,325 | **-28.1%** | Monotone fixed-point ELF64 short-branch relaxation (`rel32` → 2-byte `rel8`) + single-pred dominator `MemOpt` |
-| **Gen-4** | 406.8 KB | 101,848 | 3,493,917,468 | **-32.7%** | Precomputed branch-relaxation index + Wave-1 auto-tuned regalloc (`(ref*ref)/(len+8)`, `2^depth`) & `-O2` inline budget |
-| **Gen-5** | 388.7 KB | 97,691 | 3,407,459,416 | **-34.4%** | x86-64 ISel GEP sinking, `disp(%rbp)`/mem-cmp/ALU fusion, and fused-vreg elision |
-| **Gen-6** | 396.0 KB | 99,640 | 3,284,714,957 | **-36.7%** | Zero-block `memset`/`memcpy`/`strlen`/`select` lowering, `GlobalDCE`, header `Load-LICM`, and fast `tok_eq` |
-| **Gen-7** | 365.9 KB | 94,110 | 3,117,925,349 | **-39.9%** | 16B 2-reg `IrOperand` + wide-store `SROA`, spill rematerialization, ABI param hints, and hash-cached `StrMap`/`func_map` |
-| **Gen-8** | **360.0 KB** | **92,851** | **3,058,816,981** | **-41.1%** | 2-reg struct-return inlining + Wave-2 evolutionary auto-tuned `CALL_MULT=1` & inline budget |
+| Generation | `.text` (KB) | Static Insns | Dynamic Insns (`perf :u`) | vs `Gen-0` Insns | vs `gcc -O2` Insns | Summary |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Gen-0** | 548.3 KB | 127,972 | 5,191,064,974 | — | 2.07x | Baseline pure-C99 self-hosted Stage 3 |
+| **Gen-1** | 499.7 KB | 115,061 | 3,802,147,757 | -26.8% | 1.68x | Direct short-circuit `gen_branch` control-flow lowering + boolean/cmp/GEP `InstCombine` |
+| **Gen-2** | 481.9 KB | 112,273 | 3,671,924,845 | -29.3% | 1.61x | Load-to-load CSE across pure read-only libc calls + `xorl`/`movl`/`testq` + in-register GEP/narrow mem |
+| **Gen-3** | 445.3 KB | 112,435 | 3,731,521,325 | -28.1% | 1.60x | Monotone fixed-point ELF64 short-branch relaxation (`rel32` → 2-byte `rel8`) + single-pred dominator `MemOpt` |
+| **Gen-4** | 406.8 KB | 101,848 | 3,493,917,468 | -32.7% | 1.63x | Precomputed branch-relaxation index + Wave-1 auto-tuned regalloc (`(ref*ref)/(len+8)`, `2^depth`) & `-O2` inline budget |
+| **Gen-5** | 388.7 KB | 97,691 | 3,407,459,416 | -34.4% | 1.55x | x86-64 ISel GEP sinking, `disp(%rbp)`/mem-cmp/ALU fusion, and fused-vreg elision |
+| **Gen-6** | 396.0 KB | 99,640 | 3,284,714,957 | -36.7% | 1.64x | Zero-block `memset`/`memcpy`/`strlen`/`select` lowering, `GlobalDCE`, header `Load-LICM`, and fast `tok_eq` |
+| **Gen-7** | 365.9 KB | 94,110 | 3,117,925,349 | -39.9% | 1.62x | 16B 2-reg `IrOperand` + wide-store `SROA`, spill rematerialization, ABI param hints, and hash-cached `StrMap`/`func_map` |
+| **Gen-8** | 360.0 KB | 92,851 | 3,058,816,981 | -41.1% | 1.61x | 2-reg struct-return inlining + Wave-2 evolutionary auto-tuned `CALL_MULT=1` & inline budget |
+| **Gen-9** | **370.7 KB** (`1.08x` gcc) | **95,305** | **3,490,674,171** | **-32.8%** | **1.50x** | Greatest-fixpoint narrow bit-width pruning & `sext`/`zext` fusion, 64-bit magic `div`/`rem`, direct param/ret & post-SSA loop/jump opt |
 
 ## Usage
 

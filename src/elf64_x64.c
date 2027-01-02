@@ -486,10 +486,15 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
       bb_put1(b, (uint8_t)(0x58 + (a->reg & 7)));
       return true;
     }
-    if ((strcmp(mnem, "negq") == 0 || strcmp(mnem, "notq") == 0 || strcmp(mnem, "idivq") == 0 ||
-         strcmp(mnem, "divq") == 0) &&
+    if ((strcmp(mnem, "negq") == 0 || strcmp(mnem, "notq") == 0 || strcmp(mnem, "mulq") == 0 ||
+         strcmp(mnem, "imulq") == 0 || strcmp(mnem, "idivq") == 0 || strcmp(mnem, "divq") == 0) &&
         a->kind == OPND_REG) {
-      int subop = strcmp(mnem, "notq") == 0 ? 2 : strcmp(mnem, "negq") == 0 ? 3 : strcmp(mnem, "divq") == 0 ? 6 : 7;
+      int subop = strcmp(mnem, "notq") == 0    ? 2
+                  : strcmp(mnem, "negq") == 0  ? 3
+                  : strcmp(mnem, "mulq") == 0  ? 4
+                  : strcmp(mnem, "imulq") == 0 ? 5
+                  : strcmp(mnem, "divq") == 0  ? 6
+                                               : 7;
       emit_rex(b, true, 0, 0, a->reg, false);
       bb_put1(b, 0xf7);
       emit_modrm_rr(b, subop, a->reg);

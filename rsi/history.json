@@ -151,5 +151,22 @@
     "gcc_ref_dyn_insns": 1897999804,
     "gcc_ref_cycles": 3272362530,
     "gcc_ref_wall_ms": 708.58
+  },
+  {
+    "gen": "Gen-9",
+    "desc": "Narrow bit-width GFP & sext/zext fusion, 64-bit magic div/rem, direct param/ret & post-SSA loop/jump opt",
+    "boot_opt": "-O2",
+    "sha256": "217d30beaa48e89f636950fc0839f6928801bc280e5ea086286b039a2ebb9c79",
+    "src_loc": 19293,
+    "text_bytes": 379561,
+    "obj_bytes": 646576,
+    "static_insns": 95305,
+    "self_dyn_insns": 3490674171,
+    "self_cycles": 4847642508,
+    "self_wall_ms": 1515.76,
+    "gcc_ref_text_bytes": 352022,
+    "gcc_ref_dyn_insns": 2326879035,
+    "gcc_ref_cycles": 2785734672,
+    "gcc_ref_wall_ms": 936.81
   }
 ]

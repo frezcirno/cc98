@@ -32,6 +32,7 @@ bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unr
 
 void pass_phi_elim(IrFunc *fn);
 void pass_copy_coalesce(IrFunc *fn);
+void pass_thread_jumps(IrFunc *fn);
 void pass_block_layout(IrFunc *fn);
 
 /* =========================================================================
@@ -1112,10 +1113,398 @@ static bool is_bool_01_def(const IrInst *d) {
   return false;
 }
 
+static int imm_ubits(int64_t x) {
+  if (x < 0) return 64;
+  uint64_t u = (uint64_t)x;
+  int b = 0;
+  while (u != 0) {
+    u >>= 1;
+    b++;
+  }
+  return b;
+}
+
+static int imm_sbits(int64_t x) {
+  int ub = (x < 0) ? imm_ubits((int64_t)(~(uint64_t)x)) : imm_ubits(x);
+  return ub >= 63 ? 64 : (ub + 1);
+}
+
+static int op_ubits_of(IrOperand op, int nv, const uint8_t *ubits) {
+  if (op.kind == OP_IMM) return imm_ubits(op.imm);
+  if (op.kind == OP_VREG && op.vreg >= 0 && op.vreg < nv) return (int)ubits[op.vreg];
+  return 64;
+}
+
+static int op_sbits_of(IrOperand op, int nv, const uint8_t *sbits) {
+  if (op.kind == OP_IMM) return imm_sbits(op.imm);
+  if (op.kind == OP_VREG && op.vreg >= 0 && op.vreg < nv) return (int)sbits[op.vreg];
+  return 64;
+}
+
+static int widen_bits_step(int b) {
+  if (b <= 1) return 1;
+  if (b <= 8) return 8;
+  if (b <= 16) return 16;
+  if (b <= 32) return 32;
+  return 64;
+}
+
+static int widen_ubits_step(int b) {
+  if (b <= 0) return 0;
+  if (b <= 1) return 1;
+  if (b <= 8) return 8;
+  if (b <= 16) return 16;
+  if (b <= 32) return 32;
+  return 64;
+}
+
+static void compute_known_bits(const IrFunc *fn, int nv, const int *ndefs, IrInst *const *def_inst,
+                               uint8_t *sbits, uint8_t *ubits) {
+  (void)def_inst;
+  for (int v = 0; v <= nv; ++v) {
+    sbits[v] = 64;
+    ubits[v] = 64;
+  }
+  int gp_i = 0, fp_i = 0;
+  for (int i = 0; i < fn->nparams; ++i) {
+    const IrParam *p = &fn->params[i];
+    bool in_reg = !p->on_stack && (p->is_float ? (fp_i++ < 8) : (gp_i++ < 6));
+    if (in_reg && !p->is_float && p->ext_width > 0 && p->vreg >= 0 && p->vreg < nv &&
+        ndefs[p->vreg] == 0) {
+      int b = p->ext_width * 8;
+      if (p->ext_unsigned) {
+        ubits[p->vreg] = (uint8_t)b;
+        sbits[p->vreg] = (uint8_t)(b + 1);
+      } else {
+        sbits[p->vreg] = (uint8_t)b;
+      }
+    }
+  }
+
+  /* Optimistic greatest-fixpoint initialization on all single-def SSA nodes (`ndefs[v] == 1`),
+   * widened to `{0/1, 8, 16, 32, 64}` on Phi updates so multi-Phi loops converge in <= 5 passes. */
+  for (int v = 0; v < nv; ++v) {
+    if (ndefs[v] == 1) {
+      sbits[v] = 1;
+      ubits[v] = 0;
+    }
+  }
+
+  bool changed = true;
+  int iter_cnt = 0;
+  while (changed) {
+    changed = false;
+    iter_cnt++;
+    for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+      for (IrInst *in = bb->head; in; in = in->next) {
+        int v = in->result;
+        if (v < 0 || v >= nv || ndefs[v] != 1) continue;
+        int sb = 64, ub = 64;
+        switch (in->op) {
+          case IR_COPY:
+            sb = op_sbits_of(in->args[0], nv, sbits);
+            ub = op_ubits_of(in->args[0], nv, ubits);
+            break;
+          case IR_LOAD:
+            if (!in->mem_volatile && !in->mem_float32 && in->mem_width < 8) {
+              int b = in->mem_width * 8;
+              if (in->mem_unsigned) { ub = b; sb = b + 1; }
+              else sb = b;
+            }
+            break;
+          case IR_ICMP:
+          case IR_FCMP:
+          case IR_LNOT:
+            ub = 1;
+            sb = 2;
+            break;
+          case IR_CALL:
+            if (!in->ret_float) {
+              switch (in->ret_ext) {
+                case 1: sb = 8; break;
+                case 2: ub = 8; sb = 9; break;
+                case 3: sb = 16; break;
+                case 4: ub = 16; sb = 17; break;
+                case 5: sb = 32; break;
+                case 6: ub = 32; sb = 33; break;
+                default: break;
+              }
+            }
+            break;
+          case IR_ASHR:
+            if (in->args[1].kind == OP_IMM) {
+              int s = (int)(in->args[1].imm & 63);
+              if (s > 0) sb = 64 - s;
+              int u0 = op_ubits_of(in->args[0], nv, ubits);
+              if (u0 < 64) {
+                ub = (u0 > s) ? (u0 - s) : 0;
+                if (ub + 1 < sb) sb = ub + 1;
+              }
+              int s0 = op_sbits_of(in->args[0], nv, sbits);
+              if (s0 < 64) {
+                int ns = (s0 > s) ? (s0 - s) : 1;
+                if (ns < sb) sb = ns;
+              }
+            }
+            break;
+          case IR_LSHR:
+            if (in->args[1].kind == OP_IMM) {
+              int s = (int)(in->args[1].imm & 63);
+              if (s > 0) {
+                ub = 64 - s;
+                sb = (ub + 1 < 64) ? (ub + 1) : 64;
+              }
+              int u0 = op_ubits_of(in->args[0], nv, ubits);
+              if (u0 < 64) {
+                int nu = (u0 > s) ? (u0 - s) : 0;
+                if (nu < ub) ub = nu;
+                if (ub + 1 < sb) sb = ub + 1;
+              }
+            }
+            break;
+          case IR_SHL:
+            if (in->args[1].kind == OP_IMM) {
+              int s = (int)(in->args[1].imm & 63);
+              int u0 = op_ubits_of(in->args[0], nv, ubits);
+              if (u0 + s < 64) ub = u0 + s;
+              int s0 = op_sbits_of(in->args[0], nv, sbits);
+              if (s0 + s <= 64) sb = s0 + s;
+              if (ub < 64 && ub + 1 < sb) sb = ub + 1;
+            }
+            break;
+          case IR_AND: {
+            int u0 = op_ubits_of(in->args[0], nv, ubits), u1 = op_ubits_of(in->args[1], nv, ubits);
+            ub = u0 < u1 ? u0 : u1;
+            int s0 = op_sbits_of(in->args[0], nv, sbits), s1 = op_sbits_of(in->args[1], nv, sbits);
+            sb = s0 > s1 ? s0 : s1;
+            if (ub < 64 && ub + 1 < sb) sb = ub + 1;
+            break;
+          }
+          case IR_OR:
+          case IR_XOR: {
+            int u0 = op_ubits_of(in->args[0], nv, ubits), u1 = op_ubits_of(in->args[1], nv, ubits);
+            ub = u0 > u1 ? u0 : u1;
+            int s0 = op_sbits_of(in->args[0], nv, sbits), s1 = op_sbits_of(in->args[1], nv, sbits);
+            sb = s0 > s1 ? s0 : s1;
+            if (ub < 64 && ub + 1 < sb) sb = ub + 1;
+            break;
+          }
+          case IR_NOT:
+            sb = op_sbits_of(in->args[0], nv, sbits);
+            break;
+          case IR_SELECT: {
+            int u1 = op_ubits_of(in->args[1], nv, ubits), u2 = op_ubits_of(in->args[2], nv, ubits);
+            ub = u1 > u2 ? u1 : u2;
+            int s1 = op_sbits_of(in->args[1], nv, sbits), s2 = op_sbits_of(in->args[2], nv, sbits);
+            sb = s1 > s2 ? s1 : s2;
+            break;
+          }
+          case IR_ADD:
+          case IR_SUB: {
+            int s0 = op_sbits_of(in->args[0], nv, sbits), s1 = op_sbits_of(in->args[1], nv, sbits);
+            int ms = s0 > s1 ? s0 : s1;
+            if (ms < 64) sb = ms + 1;
+            if (in->op == IR_ADD) {
+              int u0 = op_ubits_of(in->args[0], nv, ubits), u1 = op_ubits_of(in->args[1], nv, ubits);
+              int mu = u0 > u1 ? u0 : u1;
+              if (mu < 63) {
+                ub = mu + 1;
+                if (ub + 1 < sb) sb = ub + 1;
+              }
+            }
+            break;
+          }
+          case IR_NEG: {
+            int s0 = op_sbits_of(in->args[0], nv, sbits);
+            if (s0 < 64) sb = s0 + 1;
+            break;
+          }
+          case IR_MUL: {
+            int s0 = op_sbits_of(in->args[0], nv, sbits), s1 = op_sbits_of(in->args[1], nv, sbits);
+            if (s0 + s1 <= 64) sb = s0 + s1;
+            int u0 = op_ubits_of(in->args[0], nv, ubits), u1 = op_ubits_of(in->args[1], nv, ubits);
+            if (u0 + u1 < 64) {
+              ub = u0 + u1;
+              if (ub + 1 < sb) sb = ub + 1;
+            }
+            break;
+          }
+          case IR_UREM: {
+            int u0 = op_ubits_of(in->args[0], nv, ubits), u1 = op_ubits_of(in->args[1], nv, ubits);
+            ub = u0 < u1 ? u0 : u1;
+            if (ub < 64) sb = ub + 1;
+            break;
+          }
+          case IR_UDIV:
+            ub = op_ubits_of(in->args[0], nv, ubits);
+            if (ub < 64) sb = ub + 1;
+            break;
+          case IR_SREM: {
+            sb = op_sbits_of(in->args[0], nv, sbits);
+            if (in->args[1].kind == OP_IMM && in->args[1].imm != 0 && in->args[1].imm != INT64_MIN) {
+              int64_t d = in->args[1].imm < 0 ? -in->args[1].imm : in->args[1].imm;
+              int ds = (d == 1) ? 1 : imm_sbits(d - 1);
+              if (ds < sb) sb = ds;
+            }
+            break;
+          }
+          case IR_SDIV: {
+            int s0 = op_sbits_of(in->args[0], nv, sbits);
+            if (in->args[1].kind == OP_IMM && in->args[1].imm != 0 && in->args[1].imm != -1) sb = s0;
+            else if (s0 < 64) sb = s0 + 1;
+            break;
+          }
+          case IR_PHI:
+            if (in->nphi > 0) {
+              int mu = 0, ms = 1;
+              for (int k = 0; k < in->nphi; ++k) {
+                IrOperand pv = in->phi_in[k].val;
+                int pu = op_ubits_of(pv, nv, ubits);
+                int ps = op_sbits_of(pv, nv, sbits);
+                if (pu > mu) mu = pu;
+                if (ps > ms) ms = ps;
+              }
+              if (iter_cnt >= 2) {
+                if (ms > (int)sbits[v]) ms = widen_bits_step(ms);
+                if (mu > (int)ubits[v]) mu = widen_ubits_step(mu);
+              }
+              if (iter_cnt > 6) {
+                if (ms > (int)sbits[v]) ms = 64;
+                if (mu > (int)ubits[v]) mu = 64;
+              }
+              ub = mu;
+              sb = ms;
+            }
+            break;
+          default:
+            break;
+        }
+        if (sb > (int)sbits[v]) {
+          sbits[v] = (uint8_t)sb;
+          changed = true;
+        }
+        if (ub > (int)ubits[v]) {
+          ubits[v] = (uint8_t)ub;
+          changed = true;
+        }
+      }
+    }
+  }
+}
+
+/* Strip an outer narrow extension (`ashr/lshr(shl(u, k), k)` or `and(u, mask)`) when only the low
+ * `req_bits` of `op` are demanded by the consumer. */
+static IrOperand strip_low_bits_ext(IrOperand op, int req_bits, int nv, const int *ndefs,
+                                    IrInst *const *def_inst) {
+  if (req_bits <= 0 || req_bits >= 64 || op.kind != OP_VREG || op.vreg < 0 || op.vreg >= nv ||
+      ndefs[op.vreg] != 1)
+    return op;
+  const IrInst *d = def_inst[op.vreg];
+  if (!d) return op;
+  if ((d->op == IR_ASHR || d->op == IR_LSHR) && d->args[1].kind == OP_IMM &&
+      d->args[0].kind == OP_VREG && d->args[0].vreg >= 0 && d->args[0].vreg < nv &&
+      ndefs[d->args[0].vreg] == 1) {
+    int k = (int)(d->args[1].imm & 63);
+    const IrInst *sh = def_inst[d->args[0].vreg];
+    if (sh && sh->op == IR_SHL && sh->args[1].kind == OP_IMM &&
+        (int)(sh->args[1].imm & 63) == k && (64 - k) >= req_bits) {
+      return sh->args[0];
+    }
+  }
+  if (d->op == IR_AND && d->args[1].kind == OP_IMM) {
+    uint64_t req_mask = (1ULL << req_bits) - 1ULL;
+    if (((uint64_t)d->args[1].imm & req_mask) == req_mask) return d->args[0];
+  }
+  return op;
+}
+
+/* Exact non-overflow check for bounded 32-bit counting loop induction variables:
+ * `%i = phi [init_imm, pre], [sext32(add(%i, step_imm)), latch]` where `latch`'s back-edge
+ * condition mathematically bounds `%i + step_imm` within `[INT32_MIN, INT32_MAX]`. */
+static bool is_bounded_i32_iv_sext(const IrInst *sext_in, const IrInst *add_in, int nv,
+                                   const int *ndefs, IrInst *const *def_inst,
+                                   const uint8_t *sbits) {
+  if (!sext_in || !add_in || add_in->op != IR_ADD || add_in->args[1].kind != OP_IMM) return false;
+  if (add_in->args[0].kind != OP_VREG) return false;
+  int phi_v = add_in->args[0].vreg;
+  if (phi_v < 0 || phi_v >= nv || ndefs[phi_v] != 1) return false;
+  const IrInst *phi = def_inst[phi_v];
+  if (!phi || phi->op != IR_PHI || phi->nphi != 2) return false;
+  IrBlock *hdr = phi->parent;
+  IrBlock *latch = sext_in->parent;
+  if (!hdr || !latch || hdr->npreds != 2 || add_in->parent != latch) return false;
+
+  IrOperand init_op = op_none();
+  bool found_latch = false;
+  for (int k = 0; k < 2; ++k) {
+    if (phi->phi_in[k].block == latch && phi->phi_in[k].val.kind == OP_VREG &&
+        phi->phi_in[k].val.vreg == sext_in->result) {
+      found_latch = true;
+    } else if (phi->phi_in[k].block != latch) {
+      init_op = phi->phi_in[k].val;
+    }
+  }
+  if (!found_latch || init_op.kind != OP_IMM) return false;
+  int64_t init = init_op.imm;
+  int64_t step = add_in->args[1].imm;
+  if (init < -2147483648LL || init > 2147483647LL || step == 0) return false;
+
+  const IrInst *term = latch->tail;
+  if (!term || term->op != IR_CONDBR || term->args[0].kind != OP_VREG) return false;
+  int cv = term->args[0].vreg;
+  if (cv < 0 || cv >= nv || ndefs[cv] != 1) return false;
+  const IrInst *cmp = def_inst[cv];
+  if (!cmp || cmp->op != IR_ICMP || cmp->parent != latch) return false;
+
+  IrCmpPred pred = cmp->pred;
+  if (term->target_true == hdr && term->target_false != hdr) {
+    /* pred holds on back-edge */
+  } else if (term->target_false == hdr && term->target_true != hdr) {
+    pred = invert_icmp_pred(pred);
+  } else {
+    return false;
+  }
+
+  IrOperand lhs = cmp->args[0], rhs = cmp->args[1];
+  if (rhs.kind == OP_VREG && rhs.vreg == sext_in->result) {
+    IrOperand tmp = lhs;
+    lhs = rhs;
+    rhs = tmp;
+    pred = swap_icmp_pred(pred);
+  }
+  if (lhs.kind != OP_VREG || lhs.vreg != sext_in->result) return false;
+
+  if (step > 0 && step <= 1073741823LL) {
+    if (init > 2147483647LL - step) return false;
+    if (pred == ICMP_LT) {
+      if (step == 1 && op_sbits_of(rhs, nv, sbits) <= 32) return true;
+      if (rhs.kind == OP_IMM && rhs.imm <= 2147483647LL - step + 1) return true;
+    } else if (pred == ICMP_LE) {
+      if (rhs.kind == OP_IMM && rhs.imm <= 2147483647LL - step) return true;
+    } else if (pred == ICMP_NE) {
+      if (step == 1 && rhs.kind == OP_IMM && init < rhs.imm && rhs.imm <= 2147483647LL) return true;
+    }
+  } else if (step < 0 && step >= -1073741823LL) {
+    if (init < -2147483648LL - step) return false;
+    if (pred == ICMP_GT) {
+      if (step == -1 && op_sbits_of(rhs, nv, sbits) <= 32) return true;
+      if (rhs.kind == OP_IMM && rhs.imm >= -2147483648LL - step - 1) return true;
+    } else if (pred == ICMP_GE) {
+      if (rhs.kind == OP_IMM && rhs.imm >= -2147483648LL - step) return true;
+    } else if (pred == ICMP_NE) {
+      if (step == -1 && rhs.kind == OP_IMM && init > rhs.imm && rhs.imm >= -2147483648LL)
+        return true;
+    }
+  }
+  return false;
+}
+
 bool pass_const_fold_dce(IrFunc *fn) {
   if (!fn->blocks_head) return false;
+  bool cfg_ready = false;
   bool any_changed = false;
   bool iter = true;
+  bool need_bits = true;
 
   while (iter) {
     iter = false;
@@ -1123,12 +1512,47 @@ bool pass_const_fold_dce(IrFunc *fn) {
     bool *has_rep = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
     IrOperand *reps = (IrOperand *)arena_alloc((size_t)(nv + 1) * sizeof(IrOperand));
     IrInst **def_inst = (IrInst **)arena_alloc((size_t)(nv + 1) * sizeof(IrInst *));
+    int *ndefs = (int *)arena_alloc((size_t)(nv + 1) * sizeof(int));
+    int *pre_uses = (int *)arena_alloc((size_t)(nv + 1) * sizeof(int));
+    uint8_t *sbits = (uint8_t *)arena_alloc((size_t)(nv + 1) * sizeof(uint8_t));
+    uint8_t *ubits = (uint8_t *)arena_alloc((size_t)(nv + 1) * sizeof(uint8_t));
+    bool has_narrow_cand = false;
 
     for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
       for (IrInst *in = bb->head; in; in = in->next) {
-        if (in->result >= 0 && in->result < nv) def_inst[in->result] = in;
+        if (in->result >= 0 && in->result < nv) {
+          ndefs[in->result]++;
+          def_inst[in->result] = in;
+        }
+        if ((in->op == IR_ASHR && in->args[1].kind == OP_IMM) ||
+            (in->op == IR_AND && in->args[1].kind == OP_IMM && in->args[1].imm > 0)) {
+          has_narrow_cand = true;
+        }
+        if (in->call_args) {
+          for (int i = 0; i < in->nargs; ++i) {
+            IrOperand a = in->call_args[i];
+            if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < nv) pre_uses[a.vreg]++;
+          }
+        } else {
+          for (int i = 0; i < in->nargs; ++i) {
+            IrOperand a = in->args[i];
+            if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < nv) pre_uses[a.vreg]++;
+          }
+        }
+        if (in->op == IR_PHI) {
+          for (int i = 0; i < in->nphi; ++i) {
+            IrOperand a = in->phi_in[i].val;
+            if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < nv) pre_uses[a.vreg]++;
+          }
+        }
       }
     }
+    if (need_bits && has_narrow_cand) {
+      compute_known_bits(fn, nv, ndefs, def_inst, sbits, ubits);
+    } else {
+      for (int v = 0; v <= nv; ++v) sbits[v] = ubits[v] = 64;
+    }
+    need_bits = false;
 
     for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
       for (IrInst *in = bb->head; in; in = in->next) {
@@ -1165,6 +1589,92 @@ bool pass_const_fold_dce(IrFunc *fn) {
           in->args[0] = in->args[1];
           in->args[1] = t;
           iter = true;
+        }
+
+        /* Redundant narrow sign/zero-extension pruning & demanded-low-bits operand stripping */
+        if (in->op == IR_ASHR && in->args[0].kind == OP_VREG && in->args[1].kind == OP_IMM) {
+          int k = (int)(in->args[1].imm & 63);
+          int sv = in->args[0].vreg;
+          if ((k == 32 || k == 48 || k == 56) && sv >= 0 && sv < nv && ndefs[sv] == 1) {
+            IrInst *sh = def_inst[sv];
+            if (sh && sh->op == IR_SHL && sh->args[1].kind == OP_IMM &&
+                (int)(sh->args[1].imm & 63) == k) {
+              int bits = 64 - k;
+              IrOperand src = sh->args[0];
+              while (src.kind == OP_VREG && src.vreg < nv && has_rep[src.vreg]) src = reps[src.vreg];
+              if (op_sbits_of(src, nv, sbits) <= bits) {
+                has_rep[in->result] = true;
+                reps[in->result] = src;
+                iter = true;
+                need_bits = true;
+                continue;
+              }
+              if (src.kind == OP_VREG && src.vreg >= 0 && src.vreg < nv && ndefs[src.vreg] == 1) {
+                IrInst *alu = def_inst[src.vreg];
+                if (k == 32) {
+                  if (!cfg_ready) {
+                    ir_rebuild_cfg(fn);
+                    cfg_ready = true;
+                  }
+                  if (is_bounded_i32_iv_sext(in, alu, nv, ndefs, def_inst, sbits)) {
+                    has_rep[in->result] = true;
+                    reps[in->result] = src;
+                    iter = true;
+                    need_bits = true;
+                    continue;
+                  }
+                }
+                if (alu && pre_uses[sv] == 1 && pre_uses[src.vreg] == 1 &&
+                    (alu->op == IR_ADD || alu->op == IR_SUB || alu->op == IR_MUL ||
+                     alu->op == IR_NEG)) {
+                  for (int j = 0; j < alu->nargs; ++j) {
+                    IrOperand nj = strip_low_bits_ext(alu->args[j], bits, nv, ndefs, def_inst);
+                    if (!op_same(nj, alu->args[j])) {
+                      alu->args[j] = nj;
+                      iter = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else if (in->op == IR_AND && in->args[1].kind == OP_IMM && in->args[1].imm > 0) {
+          int64_t m = in->args[1].imm;
+          int mb = imm_ubits(m);
+          if ((m & (m + 1)) == 0 && op_ubits_of(in->args[0], nv, ubits) <= mb) {
+            has_rep[in->result] = true;
+            reps[in->result] = in->args[0];
+            iter = true;
+            continue;
+          }
+          if (mb >= 1 && mb <= 32) {
+            IrOperand ns = strip_low_bits_ext(in->args[0], mb, nv, ndefs, def_inst);
+            if (!op_same(ns, in->args[0])) {
+              in->args[0] = ns;
+              iter = true;
+            } else if (in->args[0].kind == OP_VREG && in->args[0].vreg >= 0 &&
+                       in->args[0].vreg < nv && ndefs[in->args[0].vreg] == 1 &&
+                       pre_uses[in->args[0].vreg] == 1) {
+              IrInst *alu = def_inst[in->args[0].vreg];
+              if (alu && (alu->op == IR_ADD || alu->op == IR_SUB || alu->op == IR_MUL ||
+                          alu->op == IR_NEG)) {
+                for (int j = 0; j < alu->nargs; ++j) {
+                  IrOperand nj = strip_low_bits_ext(alu->args[j], mb, nv, ndefs, def_inst);
+                  if (!op_same(nj, alu->args[j])) {
+                    alu->args[j] = nj;
+                    iter = true;
+                  }
+                }
+              }
+            }
+          }
+        } else if (in->op == IR_STORE && !in->mem_volatile && !in->mem_float32 &&
+                   in->mem_width < 8) {
+          IrOperand nv0 = strip_low_bits_ext(in->args[0], in->mem_width * 8, nv, ndefs, def_inst);
+          if (!op_same(nv0, in->args[0])) {
+            in->args[0] = nv0;
+            iter = true;
+          }
         }
 
         /* InstCombine: boolean comparison chains, chained ADD/GEP constants, CondBr(icmp x, 0) */
@@ -2176,9 +2686,50 @@ static IrFunc *clone_func_snapshot(const IrFunc *src) {
   return snap;
 }
 
+static IrOperand emit_inline_narrow_coerce(IrFunc *fn, IrBlock *bb, IrInst *before, IrOperand val,
+                                           int width, bool is_unsigned) {
+  if (width <= 0 || width >= 8) return val;
+  int bits = width * 8;
+  if (val.kind == OP_IMM) {
+    uint64_t u = (uint64_t)val.imm;
+    if (is_unsigned) return op_imm((int64_t)(u & ((1ULL << bits) - 1ULL)));
+    int sh = 64 - bits;
+    return op_imm((int64_t)((int64_t)(u << sh) >> sh));
+  }
+  if (is_unsigned) {
+    IrInst *an = ir_inst_new(IR_AND);
+    an->type = IRT_I64;
+    an->result = ir_alloc_vreg(fn);
+    an->nargs = 2;
+    an->args[0] = val;
+    an->args[1] = op_imm((int64_t)((1ULL << bits) - 1ULL));
+    if (before) ir_insert_before(bb, before, an);
+    else ir_append_inst(bb, an);
+    return op_vreg(an->result);
+  }
+  IrInst *sh1 = ir_inst_new(IR_SHL);
+  sh1->type = IRT_I64;
+  sh1->result = ir_alloc_vreg(fn);
+  sh1->nargs = 2;
+  sh1->args[0] = val;
+  sh1->args[1] = op_imm(64 - bits);
+  if (before) ir_insert_before(bb, before, sh1);
+  else ir_append_inst(bb, sh1);
+  IrInst *sh2 = ir_inst_new(IR_ASHR);
+  sh2->type = IRT_I64;
+  sh2->result = ir_alloc_vreg(fn);
+  sh2->nargs = 2;
+  sh2->args[0] = op_vreg(sh1->result);
+  sh2->args[1] = op_imm(64 - bits);
+  if (before) ir_insert_before(bb, before, sh2);
+  else ir_append_inst(bb, sh2);
+  return op_vreg(sh2->result);
+}
+
 static void inline_one_call(IrFunc *caller, IrBlock *call_bb, IrInst *call_in, const IrFunc *callee) {
   ir_rebuild_cfg(caller);
   int call_res = call_in->result;
+  int call_ret_ext = call_in->ret_float ? 0 : call_in->ret_ext;
   IrInst *ret2_in = (callee->ret2 != 0 && call_in->next && call_in->next->op == IR_CALLRET2)
                         ? call_in->next
                         : NULL;
@@ -2203,11 +2754,16 @@ static void inline_one_call(IrFunc *caller, IrBlock *call_bb, IrInst *call_in, c
     }
   }
 
-  /* 2. Map callee params -> call args, and allocate fresh vregs & blocks for callee body */
+  /* 2. Map callee params -> call args (preserving narrow integer ABI coercions), and allocate fresh vregs & blocks */
   int cnv = callee->next_vreg;
   IrOperand *vmap = (IrOperand *)arena_alloc((size_t)(cnv + 1) * sizeof(IrOperand));
   for (int i = 0; i < callee->nparams; ++i) {
-    vmap[callee->params[i].vreg] = ir_inst_arg(call_in, i);
+    IrOperand arg = ir_inst_arg(call_in, i);
+    const IrParam *cp = &callee->params[i];
+    if (!cp->is_float && !cp->on_stack && cp->ext_width > 0) {
+      arg = emit_inline_narrow_coerce(caller, call_bb, call_in, arg, cp->ext_width, cp->ext_unsigned);
+    }
+    vmap[cp->vreg] = arg;
   }
   ir_remove_inst(call_bb, call_in);
 
@@ -2260,6 +2816,11 @@ static void inline_one_call(IrFunc *caller, IrBlock *call_bb, IrInst *call_in, c
         if (ret_phi) {
           IrOperand rv = in->nargs >= 1 ? ir_inst_arg(in, 0) : op_imm(0);
           if (rv.kind == OP_VREG && rv.vreg < cnv) rv = vmap[rv.vreg];
+          if (call_ret_ext >= 1 && call_ret_ext <= 6) {
+            int rw = (call_ret_ext <= 2) ? 1 : (call_ret_ext <= 4 ? 2 : 4);
+            bool ru = (call_ret_ext & 1) == 0;
+            rv = emit_inline_narrow_coerce(caller, dst, NULL, rv, rw, ru);
+          }
           ir_phi_add(ret_phi, rv, dst);
         }
         if (ret_phi2) {
@@ -2847,6 +3408,81 @@ void pass_copy_coalesce(IrFunc *fn) {
       in = nxt;
     }
   }
+}
+
+/* Post-SSA empty trampoline jump-threading (eliminates empty `phi.crit` blocks after CopyCoalesce) */
+static IrBlock *resolve_empty_br_target(IrBlock *entry, IrBlock *t) {
+  int hops = 0;
+  while (t && t != entry && t->head && t->head == t->tail && t->head->op == IR_BR &&
+         t->head->target_true && t->head->target_true != t && hops++ < 16) {
+    t = t->head->target_true;
+  }
+  return t;
+}
+
+void pass_thread_jumps(IrFunc *fn) {
+  if (!fn->blocks_head || !fn->blocks_head->next) return;
+  IrBlock *entry = fn->blocks_head;
+  bool any = false;
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    IrInst *term = bb->tail;
+    if (!term) continue;
+    if (term->op == IR_BR) {
+      IrBlock *nt = resolve_empty_br_target(entry, term->target_true);
+      if (nt != term->target_true) {
+        term->target_true = nt;
+        any = true;
+      }
+    } else if (term->op == IR_CONDBR) {
+      IrBlock *nt = resolve_empty_br_target(entry, term->target_true);
+      IrBlock *nf = resolve_empty_br_target(entry, term->target_false);
+      if (nt != term->target_true || nf != term->target_false) {
+        term->target_true = nt;
+        term->target_false = nf;
+        any = true;
+      }
+      if (term->target_true == term->target_false) {
+        term->op = IR_BR;
+        term->nargs = 0;
+        term->target_false = NULL;
+        any = true;
+      }
+    } else if (term->op == IR_SWITCH) {
+      IrBlock *nd = resolve_empty_br_target(entry, term->sw_default);
+      if (nd != term->sw_default) {
+        term->sw_default = nd;
+        any = true;
+      }
+      for (int i = 0; i < term->nsw; ++i) {
+        IrBlock *nc = resolve_empty_br_target(entry, term->sw_cases[i].target);
+        if (nc != term->sw_cases[i].target) {
+          term->sw_cases[i].target = nc;
+          any = true;
+        }
+      }
+    }
+  }
+  if (!any) return;
+  ir_rebuild_cfg(fn);
+
+  IrBlock head_dummy;
+  head_dummy.next = NULL;
+  IrBlock *tail_p = &head_dummy;
+  for (IrBlock *bb = fn->blocks_head; bb;) {
+    IrBlock *nxt = bb->next;
+    if (bb != entry && bb->npreds == 0 && bb->head && bb->head == bb->tail &&
+        bb->head->op == IR_BR) {
+      bb = nxt;
+      continue;
+    }
+    bb->next = NULL;
+    tail_p->next = bb;
+    tail_p = bb;
+    bb = nxt;
+  }
+  fn->blocks_head = head_dummy.next;
+  fn->blocks_tail = tail_p;
+  ir_rebuild_cfg(fn);
 }
 
 /* BlockLayout: sink short cold return/abort blocks to the end of the function */
