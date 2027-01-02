@@ -34,16 +34,32 @@ class CopyCoalescePass : public Pass {
     for (int round = 0; round < 8; ++round) {
       fn.rebuildCFG();
 
-      // 1. Exact backward block liveness
+      // Only endpoints of register copies can become representatives. Liveness
+      // is independent per vreg, so dropping all other vertices preserves every
+      // interference query below. In particular, a large by-value argument
+      // should not create a quadratic graph of unrelated argument chunks.
+      std::vector<bool> candidate(fn.nextVReg, false);
+      bool hasCopies = false;
+      for (const auto& bb : fn.blocks) {
+        for (const auto& inst : bb->insts) {
+          if (inst->op != ir::Opcode::Copy || inst->result < 0 || inst->args.empty() ||
+              !inst->args[0].isVReg()) continue;
+          candidate[inst->result] = candidate[inst->args[0].vreg] = true;
+          hasCopies = true;
+        }
+      }
+      if (!hasCopies) break;
+
+      // 1. Exact backward block liveness for copy candidates
       std::unordered_map<ir::BasicBlock*, std::unordered_set<int>> useSet, defSet, liveIn, liveOut;
       for (auto& bb : fn.blocks) {
         auto& u = useSet[bb.get()];
         auto& d = defSet[bb.get()];
         for (const auto& inst : bb->insts) {
           for (const auto& arg : inst->args) {
-            if (arg.isVReg() && !d.count(arg.vreg)) u.insert(arg.vreg);
+            if (arg.isVReg() && candidate[arg.vreg] && !d.count(arg.vreg)) u.insert(arg.vreg);
           }
-          if (inst->result >= 0) d.insert(inst->result);
+          if (inst->result >= 0 && candidate[inst->result]) d.insert(inst->result);
         }
       }
 
@@ -74,7 +90,7 @@ class CopyCoalescePass : public Pass {
         std::unordered_set<int> live = liveOut[bb.get()];
         for (auto it = bb->insts.rbegin(); it != bb->insts.rend(); ++it) {
           const ir::Inst* inst = it->get();
-          if (inst->result >= 0) {
+          if (inst->result >= 0 && candidate[inst->result]) {
             int d = inst->result;
             int copySrc = (inst->op == ir::Opcode::Copy && !inst->args.empty() &&
                            inst->args[0].isVReg())
@@ -89,7 +105,7 @@ class CopyCoalescePass : public Pass {
             live.erase(d);
           }
           for (const auto& arg : inst->args) {
-            if (arg.isVReg()) live.insert(arg.vreg);
+            if (arg.isVReg() && candidate[arg.vreg]) live.insert(arg.vreg);
           }
         }
       }
