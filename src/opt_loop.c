@@ -1824,8 +1824,6 @@ bool run_opt_pipeline(IrModule *mod, int opt_level, bool print_after_all, bool p
   if (!run_mod_pass_step(mod, nm, k, a1, a2, a3, print_after_all, pass_stats, capture_snaps, out_records)) \
     return false
 
-  const TuneConfig *tune = get_tune_config();
-
   FN_STEP("simplify-cfg", pass_simplify_cfg);
   FN_STEP("sroa", pass_sroa);
   FN_STEP("mem2reg", pass_mem2reg);
@@ -1833,16 +1831,8 @@ bool run_opt_pipeline(IrModule *mod, int opt_level, bool print_after_all, bool p
   FN_STEP("simplify-cfg", pass_simplify_cfg);
 
   if (opt_level >= 2) {
-    if (tune->early_sccp) {
-      FN_STEP("sccp", pass_sccp);
-      FN_STEP("const-fold-dce", pass_const_fold_dce);
-      FN_STEP("simplify-cfg", pass_simplify_cfg);
-    }
-    if (tune->tre_o2) {
-      FN_STEP("tre", pass_tre);
-    }
     MOD_STEP("licm", 1, 0, false, 0);
-    MOD_STEP("inline", 2, tune->inline_o2, false, 0);
+    MOD_STEP("inline", 2, 10, false, 0);
     FN_STEP("sroa", pass_sroa);
     FN_STEP("mem2reg", pass_mem2reg);
     FN_STEP("sccp", pass_sccp);
@@ -1858,10 +1848,6 @@ bool run_opt_pipeline(IrModule *mod, int opt_level, bool print_after_all, bool p
     FN_STEP("simplify-cfg", pass_simplify_cfg);
     MOD_STEP("loop-idiom", 3, 0, false, 0);
     FN_STEP("ivsr", pass_ivsr);
-    if (tune->post_gvn) {
-      FN_STEP("mem-opt", pass_mem_opt);
-      FN_STEP("gvn", pass_gvn);
-    }
     FN_STEP("const-fold-dce", pass_const_fold_dce);
     FN_STEP("simplify-cfg", pass_simplify_cfg);
     if (!mod->is_rv64) {
@@ -1871,7 +1857,7 @@ bool run_opt_pipeline(IrModule *mod, int opt_level, bool print_after_all, bool p
 
   if (opt_level >= 3) {
     FN_STEP("tre", pass_tre);
-    MOD_STEP("inline", 2, tune->inline_o3, true, 2);
+    MOD_STEP("inline", 2, 64, true, 2);
     FN_STEP("sroa", pass_sroa);
     FN_STEP("mem2reg", pass_mem2reg);
     FN_STEP("sccp", pass_sccp);

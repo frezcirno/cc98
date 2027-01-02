@@ -10,7 +10,7 @@ BUILD_DIR = build
 SRCS = $(sort $(wildcard src/*.c))
 OBJS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 
-.PHONY: all bootstrap bootstrap-self rsi-eval rsi-autotune test test-external test-realworld test-lua fuzz bench playground clean
+.PHONY: all bootstrap bootstrap-self test test-external test-realworld test-lua fuzz bench playground clean
 all: cc98 translator
 
 $(BUILD_DIR):
@@ -30,12 +30,6 @@ bootstrap: $(SRCS) src/cc98.h
 
 bootstrap-self: | cc98
 	bash bootstrap.sh --seed=self
-
-rsi-eval:
-	python3 rsi/eval.py
-
-rsi-autotune:
-	python3 rsi/autotune.py
 
 test: translator cc98
 	python3 test/run_suite.py

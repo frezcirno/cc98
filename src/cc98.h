@@ -116,34 +116,6 @@ void strmap_del(StrMap *m, const char *key);
 void diag_error_at(const char *file, int line, const char *fmt, ...);
 void diag_error_tok(const Token *tok, const char *fmt, ...);
 
-/* Auto-tunable compiler heuristics & pass schedule defaults (RSI Gen-4) */
-#define CC98_DEF_INLINE_O2     10
-#define CC98_DEF_INLINE_O3     64
-#define CC98_DEF_INLINE_BUDGET 3
-#define CC98_DEF_IFCONV_MAX    1
-#define CC98_DEF_LOOP_SHIFT    1
-#define CC98_DEF_CALL_MULT     1
-#define CC98_DEF_SCORE_MODE    2
-#define CC98_DEF_TRE_O2        0
-#define CC98_DEF_EARLY_SCCP    0
-#define CC98_DEF_POST_GVN      0
-
-typedef struct TuneConfig TuneConfig;
-struct TuneConfig {
-  int inline_o2;
-  int inline_o3;
-  int inline_budget;
-  int ifconv_max;
-  int loop_shift;
-  int call_mult;
-  int score_mode;
-  int tre_o2;
-  int early_sccp;
-  int post_gvn;
-};
-
-const TuneConfig *get_tune_config(void);
-
 /* =========================================================================
  * 2. Lexer & Token-Stream C99 Preprocessor
  * ========================================================================= */

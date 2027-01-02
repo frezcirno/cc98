@@ -2596,7 +2596,7 @@ bool pass_if_convert(IrFunc *fn) {
     for (IrInst *in = join->head; in && in->op == IR_PHI; in = in->next) nphis++;
     if (nphis < 1 || nphis > 2) continue;
 
-    int max_arm = get_tune_config()->ifconv_max;
+    int max_arm = 1;
     bool ok = true;
     int cnt1 = 0, cnt2 = 0;
     for (IrInst *in = arm1->head; in && in != arm1->tail; in = in->next) {
@@ -3178,7 +3178,7 @@ bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unr
     }
 
     int caller_insts = count_func_insts(caller);
-    int budget = get_tune_config()->inline_budget;
+    int budget = 3;
     int leaf_budget = 24;
     int single_budget = 8;
 
