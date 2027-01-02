@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <ostream>
 #include <sstream>
@@ -21,10 +22,15 @@ class X86CodeGen {
   // are available between calls as well as in leaf functions.
   static constexpr int kNumCallerSaved = 6;
   static constexpr int kNumCalleeSaved = 5;
-  static constexpr int kNumAllocRegs = kNumCallerSaved + kNumCalleeSaved;
+  // Reserve xmm0 and xmm1 as scratch registers for instructions with mixed inputs.
+  static constexpr int kNumFP = 14;
+  static constexpr int kNumGPR = kNumCallerSaved + kNumCalleeSaved;
+  static constexpr int kNumAllocRegs = kNumGPR + kNumFP;
   static constexpr const char* kAllocRegs[kNumAllocRegs] = {
       "%r10", "%r11", "%r8", "%r9", "%rsi", "%rdi",
       "%rbx", "%r12", "%r13", "%r14", "%r15",
+      "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7", "%xmm8",
+      "%xmm9", "%xmm10", "%xmm11", "%xmm12", "%xmm13", "%xmm14", "%xmm15",
   };
 
   void setDumpRegAlloc(bool v) { dumpRegAlloc_ = v; }
@@ -218,7 +224,7 @@ class X86CodeGen {
     }
 
     int curNumRegs = kNumAllocRegs;
-    ra_ = RegisterAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
+    ra_ = RegisterAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved, kNumFP);
     allRegAlloc_.push_back({fn.name, ra_, activeRegNames_, curNumRegs});
     if (dumpRegAlloc_) {
       RegisterAllocator::dump(fn, ra_, activeRegNames_, std::cerr);
@@ -497,6 +503,10 @@ class X86CodeGen {
 
   // Width/sign/float-aware load from a memory operand string into ld.result
   void emitLoadFrom(const std::string& addr, const ir::Inst& ld, std::ostream& os) {
+    if (const char* fp = fpReg(ld.result)) {
+      os << (ld.memFloat32 ? "  movss " : "  movsd ") << addr << ", " << fp << "\n";
+      return;
+    }
     const char* dstPhys = physRegOfVReg(ld.result);
     const char* dst = dstPhys ? dstPhys : "%rax";
     if (ld.memFloat32) {
@@ -522,6 +532,12 @@ class X86CodeGen {
 
   // Width/float-aware store of st.args[0] to a memory operand string (clobbers %rax/%xmm0)
   void emitStoreTo(const std::string& addr, const ir::Inst& st, std::ostream& os) {
+    if (st.args[0].isVReg()) {
+      if (const char* fp = fpReg(st.args[0].vreg)) {
+        os << (st.memFloat32 ? "  movss " : "  movsd ") << fp << ", " << addr << "\n";
+        return;
+      }
+    }
     if (st.memFloat32) {
       loadOperand(st.args[0], "%rax", os);
       os << "  movq %rax, %xmm0\n";
@@ -641,6 +657,31 @@ class X86CodeGen {
     if (vreg < 0) return nullptr;
     auto it = ra_.regOf.find(vreg);
     return it != ra_.regOf.end() ? activeRegNames_[it->second] : nullptr;
+  }
+
+  const char* fpReg(int vreg) const {
+    auto it = ra_.regOf.find(vreg);
+    return it != ra_.regOf.end() && it->second >= kNumGPR ? kAllocRegs[it->second] : nullptr;
+  }
+
+  // Return an existing scalar register or materialize one in the scratch register.
+  const char* floatOperand(const ir::Operand& value, bool single, const char* scratch, std::ostream& os) {
+    if (value.isVReg()) {
+      if (const char* fp = fpReg(value.vreg)) return fp;
+    }
+    if (single && value.isImm()) {
+      double d;
+      std::memcpy(&d, &value.imm, sizeof(d));
+      float f = static_cast<float>(d);
+      uint32_t bits;
+      std::memcpy(&bits, &f, sizeof(f));
+      os << "  movl $" << bits << ", %eax\n  movd %eax, " << scratch << "\n";
+    } else {
+      loadOperand(value, "%rax", os);
+      os << "  movq %rax, " << scratch << "\n";
+      if (single) os << "  cvtsd2ss " << scratch << ", " << scratch << "\n";
+    }
+    return scratch;
   }
 
   static bool fitsImm32(int64_t v) { return v >= -2147483648LL && v <= 2147483647LL; }
@@ -815,26 +856,23 @@ class X86CodeGen {
       case ir::Opcode::FSub:
       case ir::Opcode::FMul:
       case ir::Opcode::FDiv: {
-        const char* mn = inst.op == ir::Opcode::FAdd   ? "addsd"
-                         : inst.op == ir::Opcode::FSub ? "subsd"
-                         : inst.op == ir::Opcode::FMul ? "mulsd"
-                                                       : "divsd";
-        loadOperand(inst.args[0], "%rax", os);
-        os << "  movq %rax, %xmm0\n";
-        loadOperand(inst.args[1], "%rcx", os);
-        os << "  movq %rcx, %xmm1\n";
-        if (inst.fp32) {
-          os << "  cvtsd2ss %xmm0, %xmm0\n  cvtsd2ss %xmm1, %xmm1\n";
-          os << "  " << std::string(mn, 3) << "ss %xmm1, %xmm0\n  cvtss2sd %xmm0, %xmm0\n";
+        const char* op = inst.op == ir::Opcode::FAdd ? "add" : inst.op == ir::Opcode::FSub ? "sub"
+                         : inst.op == ir::Opcode::FMul ? "mul" : "div";
+        const char* dst = fpReg(inst.result);
+        const char* rhs = floatOperand(inst.args[1], inst.fp32, "%xmm1", os);
+        // A dying RHS may occupy the destination. Keep it intact until the
+        // two-address instruction has consumed it, even for sub/div.
+        const char* tmp = (dst && dst != rhs) ? dst : "%xmm0";
+        const char* lhs = floatOperand(inst.args[0], inst.fp32, tmp, os);
+        if (lhs != tmp) os << "  movaps " << lhs << ", " << tmp << "\n";
+        os << "  " << op << (inst.fp32 ? "ss " : "sd ") << rhs << ", " << tmp << "\n";
+        if (dst) {
+          if (dst != tmp) os << "  movaps " << tmp << ", " << dst << "\n";
         } else {
-          os << "  " << mn << " %xmm1, %xmm0\n";
-        }
-        const char* dstPhys = physRegOfVReg(inst.result);
-        if (dstPhys) {
-          os << "  movq %xmm0, " << dstPhys << "\n";
-        } else {
-          os << "  movq %xmm0, %rax\n";
-          storeVReg(inst.result, "%rax", os);
+          if (inst.fp32) os << "  cvtss2sd %xmm0, %xmm0\n";
+          const char* gp = physRegOfVReg(inst.result);
+          os << "  movq %xmm0, " << (gp ? gp : "%rax") << "\n";
+          if (!gp) storeVReg(inst.result, "%rax", os);
         }
         break;
       }

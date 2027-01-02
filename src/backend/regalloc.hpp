@@ -38,8 +38,9 @@ struct RegAllocResult {
 class RegisterAllocator {
  public:
   // Registers [0, numCallerSaved) are caller-saved.
-  // Registers [numCallerSaved, numCallerSaved + numCalleeSaved) are callee-saved.
-  static RegAllocResult allocate(const ir::Function& fn, int numCallerSaved, int numCalleeSaved) {
+  // Callee-saved GPRs follow, then optional caller-saved scalar FP registers.
+  static RegAllocResult allocate(const ir::Function& fn, int numCallerSaved, int numCalleeSaved,
+                                 int numFP = 0) {
     RegAllocResult res;
     if (fn.blocks.empty()) return res;
     const int numRegs = numCallerSaved + numCalleeSaved;
@@ -110,6 +111,11 @@ class RegisterAllocator {
       std::vector<std::pair<int, int>> spans;  // inclusive, block-local
       std::vector<const ir::Inst*> calls;
       int hint = -1;
+      // Intersect representations allowed by every definition and use after
+      // phi elimination. Untyped copies, call arguments and mixed uses force
+      // the canonical GPR representation.
+      unsigned fpKinds = 3;  // bit 0 binary32, bit 1 binary64
+      bool hasFPOp = false;
       double references = 0;
       double callCost = 0;
       int length = 0;
@@ -122,7 +128,10 @@ class RegisterAllocator {
       }
     };
     std::vector<Range> ranges(fn.nextVReg);
-    for (const auto& p : fn.params) ranges[p.vreg].add(0, 0);
+    for (const auto& p : fn.params) {
+      ranges[p.vreg].add(0, 0);
+      ranges[p.vreg].fpKinds = 0;
+    }
 
     // Approximate loop weight from layout back edges. This heuristic affects
     // spill costs only. It never participates in liveness or correctness.
@@ -145,12 +154,18 @@ class RegisterAllocator {
       int pos = end;
       for (auto it = bb->insts.rbegin(); it != bb->insts.rend(); ++it, --pos) {
         const auto& inst = **it;
+        bool arithmetic = inst.op == ir::Opcode::FAdd || inst.op == ir::Opcode::FSub ||
+                          inst.op == ir::Opcode::FMul || inst.op == ir::Opcode::FDiv;
+        unsigned fpKind = arithmetic ? (inst.fp32 ? 1 : 2) : 0;
+        unsigned memKind = inst.memFloat32 ? 1 : (inst.memWidth == 8 ? 2 : 0);
         int d = inst.result;
         if (d >= 0 && !allocaVRegs.count(d)) {
           auto live = last.find(d);
           int write = 2 * pos + 2;
           ranges[d].add(write, live == last.end() ? write : live->second);
           ranges[d].references += weight;
+          ranges[d].fpKinds &= inst.op == ir::Opcode::Load ? memKind : fpKind;
+          ranges[d].hasFPOp |= arithmetic;
           if (live != last.end()) last.erase(live);
         }
         // At this point last excludes the call result and arguments dying
@@ -167,6 +182,9 @@ class RegisterAllocator {
           last.emplace(arg.vreg, 2 * pos + 1);
           auto& src = ranges[arg.vreg];
           src.references += weight;
+          bool stored = inst.op == ir::Opcode::Store && &arg == &inst.args.front();
+          src.fpKinds &= stored ? memKind : fpKind;
+          src.hasFPOp |= arithmetic;
           if (inst.op == ir::Opcode::Copy && d >= 0) {
             src.hint = d;
             ranges[d].hint = arg.vreg;
@@ -179,8 +197,9 @@ class RegisterAllocator {
     // 5. Allocate high spill-cost values first. A single physical register
     // covers all segments of a value, but unrelated values can fill holes.
     // One mask per slot avoids building a quadratic interference matrix.
-    assert(numRegs > 0 && numRegs < 32);
+    assert(numRegs > 0 && numRegs + numFP < 32);
     const uint32_t all = (1u << numRegs) - 1;
+    const uint32_t floats = ((1u << numFP) - 1) << numRegs;
     const uint32_t caller = (1u << numCallerSaved) - 1;
     std::vector<uint32_t> occupied(2 * curPos + 1);
     std::vector<std::pair<double, int>> order;
@@ -196,11 +215,13 @@ class RegisterAllocator {
     for (const auto& [score, v] : order) {
       const auto& range = ranges[v];
       res.intervals.push_back(range.iv);
-      uint32_t free = all;
+      const bool preferFP = range.fpKinds && range.hasFPOp && !range.iv.crossesCall;
+      uint32_t free = preferFP ? (all | floats) : all;
       for (auto [first, last] : range.spans) {
         for (int i = first; i <= last && free; ++i) free &= ~occupied[i];
         if (!free) break;
       }
+      if (free & floats) free &= floats;
       if (range.iv.crossesCall) {
         // Prefer callee-saved locations. Split around calls only if the
         // estimated save/reload cost is lower than spilling every reference.
@@ -219,6 +240,7 @@ class RegisterAllocator {
       }
       res.regOf[v] = reg;
       res.usedRegs.insert(reg);
+      if (reg >= numRegs) continue;
       if (reg >= numCallerSaved) {
         res.usedCalleeRegs.insert(reg);
       } else if (range.iv.crossesCall) {
