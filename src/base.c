@@ -105,26 +105,37 @@ void strmap_init(StrMap *m) {
 static void strmap_grow(StrMap *m) {
   int new_cap = m->cap == 0 ? 32 : m->cap * 2;
   StrMapEntry *ne = (StrMapEntry *)arena_alloc((size_t)new_cap * sizeof(StrMapEntry));
+  uint64_t mask = (uint64_t)(new_cap - 1);
   for (int i = 0; i < m->cap; ++i) {
     const char *k = m->entries[i].key;
     if (!k || k == TOMBSTONE_KEY) continue;
-    uint64_t idx = fnv1a_str(k) & (uint64_t)(new_cap - 1);
-    while (ne[idx].key != NULL) idx = (idx + 1) & (uint64_t)(new_cap - 1);
+    uint64_t h = m->entries[i].hash;
+    uint64_t idx = h & mask;
+    while (ne[idx].key != NULL) idx = (idx + 1) & mask;
     ne[idx].key = k;
     ne[idx].val = m->entries[i].val;
+    ne[idx].hash = h;
   }
   m->entries = ne;
   m->cap = new_cap;
   m->used = m->count;
 }
 
+static bool strmap_key_eq(const StrMapEntry *e, uint64_t h, const char *key) {
+  const char *k = e->key;
+  if (k == key) return true;
+  if (e->hash != h || k[0] != key[0]) return false;
+  return k[0] == '\0' || strcmp(k + 1, key + 1) == 0;
+}
+
 void *strmap_get(const StrMap *m, const char *key) {
   if (!m || m->count == 0 || !key) return NULL;
   uint64_t mask = (uint64_t)(m->cap - 1);
-  uint64_t idx = fnv1a_str(key) & mask;
+  uint64_t h = fnv1a_str(key);
+  uint64_t idx = h & mask;
   while (m->entries[idx].key != NULL) {
     const char *k = m->entries[idx].key;
-    if (k != TOMBSTONE_KEY && (k == key || strcmp(k, key) == 0)) return m->entries[idx].val;
+    if (k != TOMBSTONE_KEY && strmap_key_eq(&m->entries[idx], h, key)) return m->entries[idx].val;
     idx = (idx + 1) & mask;
   }
   return NULL;
@@ -133,10 +144,11 @@ void *strmap_get(const StrMap *m, const char *key) {
 bool strmap_has(const StrMap *m, const char *key) {
   if (!m || m->count == 0 || !key) return false;
   uint64_t mask = (uint64_t)(m->cap - 1);
-  uint64_t idx = fnv1a_str(key) & mask;
+  uint64_t h = fnv1a_str(key);
+  uint64_t idx = h & mask;
   while (m->entries[idx].key != NULL) {
     const char *k = m->entries[idx].key;
-    if (k != TOMBSTONE_KEY && (k == key || strcmp(k, key) == 0)) return true;
+    if (k != TOMBSTONE_KEY && strmap_key_eq(&m->entries[idx], h, key)) return true;
     idx = (idx + 1) & mask;
   }
   return false;
@@ -145,13 +157,14 @@ bool strmap_has(const StrMap *m, const char *key) {
 void strmap_put(StrMap *m, const char *key, void *val) {
   if (m->used * 10 >= m->cap * 7) strmap_grow(m);
   uint64_t mask = (uint64_t)(m->cap - 1);
-  uint64_t idx = fnv1a_str(key) & mask;
+  uint64_t h = fnv1a_str(key);
+  uint64_t idx = h & mask;
   int first_tomb = -1;
   while (m->entries[idx].key != NULL) {
     const char *k = m->entries[idx].key;
     if (k == TOMBSTONE_KEY) {
       if (first_tomb < 0) first_tomb = (int)idx;
-    } else if (k == key || strcmp(k, key) == 0) {
+    } else if (strmap_key_eq(&m->entries[idx], h, key)) {
       m->entries[idx].val = val;
       return;
     }
@@ -160,9 +173,11 @@ void strmap_put(StrMap *m, const char *key, void *val) {
   if (first_tomb >= 0) {
     m->entries[first_tomb].key = key;
     m->entries[first_tomb].val = val;
+    m->entries[first_tomb].hash = h;
   } else {
     m->entries[idx].key = key;
     m->entries[idx].val = val;
+    m->entries[idx].hash = h;
     m->used++;
   }
   m->count++;
@@ -171,10 +186,11 @@ void strmap_put(StrMap *m, const char *key, void *val) {
 void strmap_del(StrMap *m, const char *key) {
   if (!m || m->count == 0 || !key) return;
   uint64_t mask = (uint64_t)(m->cap - 1);
-  uint64_t idx = fnv1a_str(key) & mask;
+  uint64_t h = fnv1a_str(key);
+  uint64_t idx = h & mask;
   while (m->entries[idx].key != NULL) {
     const char *k = m->entries[idx].key;
-    if (k != TOMBSTONE_KEY && (k == key || strcmp(k, key) == 0)) {
+    if (k != TOMBSTONE_KEY && strmap_key_eq(&m->entries[idx], h, key)) {
       m->entries[idx].key = TOMBSTONE_KEY;
       m->entries[idx].val = NULL;
       m->count--;

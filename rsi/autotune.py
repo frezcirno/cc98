@@ -33,9 +33,9 @@ HEADER_PATH = ROOT / "src" / "cc98.h"
 LOG_PATH = ROOT / "rsi" / "autotune_log.json"
 
 SEARCH_SPACE = {
-    "INLINE_O2":     [16, 24, 32, 40, 48, 64],
-    "INLINE_BUDGET": [4, 6, 8, 12, 16],
-    "IFCONV_MAX":    [0, 2, 3, 4, 6],
+    "INLINE_O2":     [10, 14, 16, 20, 24, 32, 40],
+    "INLINE_BUDGET": [3, 4, 6, 8, 12],
+    "IFCONV_MAX":    [1, 2, 3, 4],
     "LOOP_SHIFT":    [1, 2, 3],
     "CALL_MULT":     [1, 2, 3, 4],
     "SCORE_MODE":    [0, 1, 2, 3, 4],
@@ -45,13 +45,13 @@ SEARCH_SPACE = {
 }
 
 DEFAULTS = {
-    "INLINE_O2":     40,
+    "INLINE_O2":     16,
     "INLINE_O3":     64,
-    "INLINE_BUDGET": 8,
-    "IFCONV_MAX":    3,
-    "LOOP_SHIFT":    2,
+    "INLINE_BUDGET": 4,
+    "IFCONV_MAX":    2,
+    "LOOP_SHIFT":    1,
     "CALL_MULT":     2,
-    "SCORE_MODE":    0,
+    "SCORE_MODE":    2,
     "TRE_O2":        0,
     "EARLY_SCCP":    0,
     "POST_GVN":      0,

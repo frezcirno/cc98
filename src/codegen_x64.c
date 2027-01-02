@@ -18,6 +18,7 @@ struct X64Ctx {
   StrMap defined_funcs;
   int *alloca_off;
   int *spill_off;
+  const IrInst **remat;
   int call_save_off[X64_NUM_CALLER];
   int saved_regs[X64_NUM_CALLEE];
   int nsaved_regs;
@@ -119,6 +120,15 @@ static void load_op(const X64Ctx *c, IrOperand op, const char *reg, StrBuf *os) 
   } else if (op.kind == OP_VREG) {
     if (c->alloca_off[op.vreg] != 0) {
       sb_printf(os, "  leaq -%d(%%rbp), %s\n", c->alloca_off[op.vreg], reg);
+    } else if (c->remat && c->remat[op.vreg] != NULL) {
+      const IrInst *rm = c->remat[op.vreg];
+      if (rm->op == IR_COPY) {
+        load_op(c, ir_inst_arg(rm, 0), reg, os);
+      } else if (rm->op == IR_GEP) {
+        IrOperand b = ir_inst_arg(rm, 0), idx = ir_inst_arg(rm, 1);
+        int64_t disp = idx.imm * rm->gep_stride - (int64_t)c->alloca_off[b.vreg];
+        sb_printf(os, "  leaq %lld(%%rbp), %s\n", (long long)disp, reg);
+      }
     } else {
       int r = c->ra.reg_of[op.vreg];
       if (r >= 0) {
@@ -298,6 +308,19 @@ static char *format_gep_mem(const X64Ctx *c, const IrInst *gep, const char *sbas
     if (off > 0) return arena_fmt("%s+%lld(%%rip)", b_op.global_name, (long long)off);
     return arena_fmt("%s%lld(%%rip)", b_op.global_name, (long long)off);
   }
+  if (b_op.kind == OP_VREG && c->alloca_off[b_op.vreg] != 0) {
+    int64_t aoff = (int64_t)c->alloca_off[b_op.vreg];
+    if (i_op.kind == OP_IMM && fits_imm32(i_op.imm * gep->gep_stride - aoff)) {
+      int64_t disp = i_op.imm * gep->gep_stride - aoff;
+      return disp == 0 ? arena_fmt("(%%rbp)") : arena_fmt("%lld(%%rbp)", (long long)disp);
+    }
+    const char *idx = gpr_of_op(c, i_op);
+    if (!idx) {
+      load_op(c, i_op, sidx, os);
+      idx = sidx;
+    }
+    return arena_fmt("-%lld(%%rbp, %s, %d)", (long long)aoff, idx, gep->gep_stride);
+  }
   const char *base = gpr_of_op(c, b_op);
   if (!base) {
     load_op(c, b_op, sbase, os);
@@ -313,6 +336,20 @@ static char *format_gep_mem(const X64Ctx *c, const IrInst *gep, const char *sbas
     idx = sidx;
   }
   return arena_fmt("(%s, %s, %d)", base, idx, gep->gep_stride);
+}
+
+static char *format_ptr_mem(const X64Ctx *c, const IrInst *opt_gep, IrOperand ptr_op,
+                            const char *sbase, const char *sidx, StrBuf *os) {
+  if (opt_gep) return format_gep_mem(c, opt_gep, sbase, sidx, os);
+  if (ptr_op.kind == OP_GLOBAL) return arena_fmt("%s(%%rip)", ptr_op.global_name);
+  if (ptr_op.kind == OP_VREG && c->alloca_off[ptr_op.vreg] != 0)
+    return arena_fmt("-%d(%%rbp)", c->alloca_off[ptr_op.vreg]);
+  const char *pr = gpr_of_op(c, ptr_op);
+  if (!pr) {
+    load_op(c, ptr_op, sbase, os);
+    pr = sbase;
+  }
+  return arena_fmt("(%s)", pr);
 }
 
 static void emit_bin_x64(const X64Ctx *c, const char *mnem, const IrInst *in, bool comm,
@@ -426,10 +463,19 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
           if (off == 0) sb_printf(os, "  leaq %s(%%rip), %s\n", a0.global_name, dst);
           else if (off > 0) sb_printf(os, "  leaq %s+%lld(%%rip), %s\n", a0.global_name, (long long)off, dst);
           else sb_printf(os, "  leaq %s%lld(%%rip), %s\n", a0.global_name, (long long)off, dst);
+        } else if (a0.kind == OP_VREG && c->alloca_off[a0.vreg] != 0 &&
+                   fits_imm32(off - (int64_t)c->alloca_off[a0.vreg])) {
+          int64_t disp = off - (int64_t)c->alloca_off[a0.vreg];
+          sb_printf(os, "  leaq %lld(%%rbp), %s\n", (long long)disp, dst);
         } else {
           load_op(c, a0, dst, os);
           if (off != 0) sb_printf(os, "  addq $%lld, %s\n", (long long)off, dst);
         }
+      } else if (a0.kind == OP_VREG && c->alloca_off[a0.vreg] != 0 && ip &&
+                 (in->gep_stride == 1 || in->gep_stride == 2 || in->gep_stride == 4 ||
+                  in->gep_stride == 8)) {
+        sb_printf(os, "  leaq -%d(%%rbp, %s, %d), %s\n", c->alloca_off[a0.vreg], ip,
+                  in->gep_stride, dst);
       } else if (bp && ip &&
                  (in->gep_stride == 1 || in->gep_stride == 2 || in->gep_stride == 4 ||
                   in->gep_stride == 8)) {
@@ -595,7 +641,8 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
       }
       const char *dp = gpr_of_vreg(c, in->result);
       const char *dst = dp ? dp : "%rax";
-      sb_printf(os, "  testq %s, %s\n  sete %%al\n  movzbq %%al, %s\n", sr, sr, dst);
+      sb_printf(os, "  testq %s, %s\n  sete %%al\n  movzbl %%al, %s\n", sr, sr,
+                sub_reg_name(dst, 4));
       if (!dp) store_vreg(c, in->result, dst, os);
       break;
     }
@@ -734,20 +781,21 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
       const char *rhs = float_op_reg(c, a1, false, "%xmm1", os);
       const char *dp = gpr_of_vreg(c, in->result);
       const char *dst = dp ? dp : "%rax";
+      const char *dst32 = sub_reg_name(dst, 4);
       if (in->pred == ICMP_EQ) {
-        sb_printf(os, "  ucomisd %s, %s\n  sete %%al\n  setnp %%cl\n  andb %%cl, %%al\n  movzbq %%al, %s\n",
-                  rhs, lhs, dst);
+        sb_printf(os, "  ucomisd %s, %s\n  sete %%al\n  setnp %%cl\n  andb %%cl, %%al\n  movzbl %%al, %s\n",
+                  rhs, lhs, dst32);
       } else if (in->pred == ICMP_NE) {
-        sb_printf(os, "  ucomisd %s, %s\n  setne %%al\n  setp %%cl\n  orb %%cl, %%al\n  movzbq %%al, %s\n",
-                  rhs, lhs, dst);
+        sb_printf(os, "  ucomisd %s, %s\n  setne %%al\n  setp %%cl\n  orb %%cl, %%al\n  movzbl %%al, %s\n",
+                  rhs, lhs, dst32);
       } else if (in->pred == ICMP_LT || in->pred == ICMP_ULT) {
-        sb_printf(os, "  ucomisd %s, %s\n  seta %%al\n  movzbq %%al, %s\n", lhs, rhs, dst);
+        sb_printf(os, "  ucomisd %s, %s\n  seta %%al\n  movzbl %%al, %s\n", lhs, rhs, dst32);
       } else if (in->pred == ICMP_LE || in->pred == ICMP_ULE) {
-        sb_printf(os, "  ucomisd %s, %s\n  setae %%al\n  movzbq %%al, %s\n", lhs, rhs, dst);
+        sb_printf(os, "  ucomisd %s, %s\n  setae %%al\n  movzbl %%al, %s\n", lhs, rhs, dst32);
       } else if (in->pred == ICMP_GT || in->pred == ICMP_UGT) {
-        sb_printf(os, "  ucomisd %s, %s\n  seta %%al\n  movzbq %%al, %s\n", rhs, lhs, dst);
+        sb_printf(os, "  ucomisd %s, %s\n  seta %%al\n  movzbl %%al, %s\n", rhs, lhs, dst32);
       } else {
-        sb_printf(os, "  ucomisd %s, %s\n  setae %%al\n  movzbq %%al, %s\n", rhs, lhs, dst);
+        sb_printf(os, "  ucomisd %s, %s\n  setae %%al\n  movzbl %%al, %s\n", rhs, lhs, dst32);
       }
       if (!dp) store_vreg(c, in->result, dst, os);
       break;
@@ -772,16 +820,39 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
       }
       const char *dp = gpr_of_vreg(c, in->result);
       const char *dst = dp ? dp : "%rax";
-      sb_printf(os, "  set%s %%al\n  movzbq %%al, %s\n", cc_suffix(in->pred), dst);
+      sb_printf(os, "  set%s %%al\n  movzbl %%al, %s\n", cc_suffix(in->pred), sub_reg_name(dst, 4));
       if (!dp) store_vreg(c, in->result, dst, os);
       break;
     }
     case IR_SELECT: {
       IrOperand a2 = ir_inst_arg(in, 2);
-      load_op(c, a0, "%rdx", os);
+      const char *cr = gpr_of_op(c, a0);
+      if (!cr) {
+        load_op(c, a0, "%rdx", os);
+        cr = "%rdx";
+      }
+      const char *dp = gpr_of_vreg(c, in->result);
+      const char *tr = gpr_of_op(c, a1);
+      if (dp && tr && strcmp(dp, tr) == 0 && strcmp(dp, cr) != 0) {
+        const char *fr = gpr_of_op(c, a2);
+        if (!fr) {
+          load_op(c, a2, "%rax", os);
+          fr = "%rax";
+        }
+        sb_printf(os, "  testq %s, %s\n  cmoveq %s, %s\n", cr, cr, fr, dp);
+        break;
+      }
+      if (!tr) {
+        load_op(c, a1, "%rcx", os);
+        tr = "%rcx";
+      }
+      if (dp && strcmp(dp, cr) != 0 && strcmp(dp, tr) != 0) {
+        load_op(c, a2, dp, os);
+        sb_printf(os, "  testq %s, %s\n  cmovneq %s, %s\n", cr, cr, tr, dp);
+        break;
+      }
       load_op(c, a2, "%rax", os);
-      load_op(c, a1, "%rcx", os);
-      sb_puts(os, "  testq %rdx, %rdx\n  cmovneq %rcx, %rax\n");
+      sb_printf(os, "  testq %s, %s\n  cmovneq %s, %%rax\n", cr, cr, tr);
       store_vreg(c, in->result, "%rax", os);
       break;
     }
@@ -1063,24 +1134,480 @@ static void peephole_emit_x64(const char *raw, StrBuf *out) {
   }
 }
 
-static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, StrBuf *out) {
+enum {
+  FUSE_NONE = 0,
+  FUSE_SKIP,
+  FUSE_GEP_LOAD,
+  FUSE_GEP_STORE,
+  FUSE_ICMP_BR,
+  FUSE_LOAD_ICMP_IMM_BR,
+  FUSE_GEP_LOAD_ICMP_IMM_BR,
+  FUSE_LOAD_ICMP_IMM_SET,
+  FUSE_GEP_LOAD_ICMP_IMM_SET,
+  FUSE_LOAD64_ALU,
+  FUSE_GEP_LOAD64_ALU,
+  FUSE_LOAD64_ICMP_REG_BR,
+  FUSE_GEP_LOAD64_ICMP_REG_BR
+};
+
+static IrCmpPred to_unsigned_pred(IrCmpPred p) {
+  switch (p) {
+    case ICMP_LT: return ICMP_ULT;
+    case ICMP_LE: return ICMP_ULE;
+    case ICMP_GT: return ICMP_UGT;
+    case ICMP_GE: return ICMP_UGE;
+    default: return p;
+  }
+}
+
+static bool can_fuse_load_icmp_imm(const IrInst *ld, const IrInst *cmp, IrCmpPred *out_pred,
+                                   const char **out_mnem) {
+  if (!ld || !cmp || ld->op != IR_LOAD || cmp->op != IR_ICMP) return false;
+  if (ld->mem_volatile || ld->mem_float32 || ld->result < 0) return false;
+  IrOperand c0 = ir_inst_arg(cmp, 0), c1 = ir_inst_arg(cmp, 1);
+  if (c0.kind != OP_VREG || c0.vreg != ld->result || c1.kind != OP_IMM) return false;
+  int64_t imm = c1.imm;
+  if (ld->mem_width == 8) {
+    if (!fits_imm32(imm)) return false;
+    *out_pred = cmp->pred;
+    *out_mnem = "cmpq";
+    return true;
+  }
+  if (ld->mem_width == 4) {
+    if (!ld->mem_unsigned) {
+      if (imm < -2147483648LL || imm > 2147483647LL) return false;
+      *out_pred = cmp->pred;
+      *out_mnem = "cmpl";
+      return true;
+    }
+    if (imm < 0 || imm > 4294967295LL) return false;
+    *out_pred = to_unsigned_pred(cmp->pred);
+    *out_mnem = "cmpl";
+    return true;
+  }
+  if (ld->mem_width == 2) {
+    if (!ld->mem_unsigned) {
+      if (imm < -32768LL || imm > 32767LL) return false;
+      *out_pred = cmp->pred;
+      *out_mnem = "cmpw";
+      return true;
+    }
+    if (imm < 0 || imm > 65535LL) return false;
+    *out_pred = to_unsigned_pred(cmp->pred);
+    *out_mnem = "cmpw";
+    return true;
+  }
+  if (ld->mem_width == 1) {
+    if (!ld->mem_unsigned) {
+      if (imm < -128LL || imm > 127LL) return false;
+      *out_pred = cmp->pred;
+      *out_mnem = "cmpb";
+      return true;
+    }
+    if (imm < 0 || imm > 255LL) return false;
+    *out_pred = to_unsigned_pred(cmp->pred);
+    *out_mnem = "cmpb";
+    return true;
+  }
+  return false;
+}
+
+static bool can_fuse_load64_alu(const IrInst *ld, const IrInst *alu) {
+  if (!ld || !alu || ld->op != IR_LOAD || ld->mem_volatile || ld->mem_float32 ||
+      ld->mem_width != 8 || ld->result < 0)
+    return false;
+  if (alu->op == IR_ADD || alu->op == IR_AND || alu->op == IR_OR || alu->op == IR_XOR) {
+    IrOperand a0 = ir_inst_arg(alu, 0), a1 = ir_inst_arg(alu, 1);
+    return (a0.kind == OP_VREG && a0.vreg == ld->result) ||
+           (a1.kind == OP_VREG && a1.vreg == ld->result);
+  }
+  if (alu->op == IR_SUB) {
+    IrOperand a1 = ir_inst_arg(alu, 1);
+    return (a1.kind == OP_VREG && a1.vreg == ld->result);
+  }
+  return false;
+}
+
+static bool is_fusable_gep_stride(int s) { return s == 1 || s == 2 || s == 4 || s == 8; }
+
+static void emit_mem_cmp_imm(const char *mnem, int width, int64_t imm, const char *addr,
+                             StrBuf *os) {
+  if (width == 1) sb_printf(os, "  %s $%d, %s\n", mnem, (int)(int8_t)(uint8_t)imm, addr);
+  else if (width == 2) sb_printf(os, "  %s $%d, %s\n", mnem, (int)(int16_t)(uint16_t)imm, addr);
+  else if (width == 4) sb_printf(os, "  %s $%d, %s\n", mnem, (int)(int32_t)(uint32_t)imm, addr);
+  else sb_printf(os, "  %s $%lld, %s\n", mnem, (long long)imm, addr);
+}
+
+static void emit_condbr_cc(const char *fn_name, IrCmpPred pred, const IrInst *br,
+                           const IrBlock *next_bb, StrBuf *os) {
+  if (br->target_true == next_bb && br->target_false != next_bb) {
+    sb_printf(os, "  j%s .L%s_%s\n", cc_suffix(invert_pred(pred)), fn_name, br->target_false->name);
+  } else {
+    sb_printf(os, "  j%s .L%s_%s\n", cc_suffix(pred), fn_name, br->target_true->name);
+    if (br->target_false != next_bb) {
+      sb_printf(os, "  jmp .L%s_%s\n", fn_name, br->target_false->name);
+    }
+  }
+}
+
+/* Pre-RegAlloc sinking/cloning of address-only GEPs right before each Load/Store user so
+ * x86-64 addressing modes (`disp(%rbp)`, `sym+disp(%rip)`, `disp(%base)`) fold cleanly and
+ * free the intermediate pointer vreg completely from register allocation. */
+static void sink_addr_geps_x64(IrFunc *fn) {
+  int nv = fn->next_vreg;
+  if (!fn->blocks_head || nv <= 0) return;
+
+  int *ndefs = (int *)arena_alloc((size_t)nv * sizeof(int));
+  int *uses = (int *)arena_alloc((size_t)nv * sizeof(int));
+  bool *is_alloca_v = (bool *)arena_alloc((size_t)nv * sizeof(bool));
+  bool *bad_use = (bool *)arena_alloc((size_t)nv * sizeof(bool));
+  IrInst **def_in = (IrInst **)arena_alloc((size_t)nv * sizeof(IrInst *));
+  IrBlock **def_bb = (IrBlock **)arena_alloc((size_t)nv * sizeof(IrBlock *));
+  bool *cross_bb = (bool *)arena_alloc((size_t)nv * sizeof(bool));
+
+  for (int i = 0; i < fn->nparams; ++i) {
+    if (fn->params[i].vreg >= 0 && fn->params[i].vreg < nv) ndefs[fn->params[i].vreg]++;
+  }
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      if (in->result >= 0 && in->result < nv) {
+        ndefs[in->result]++;
+        def_in[in->result] = in;
+        def_bb[in->result] = bb;
+        if (in->op == IR_ALLOCA) is_alloca_v[in->result] = true;
+      }
+    }
+  }
+
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      for (int i = 0; i < in->nargs; ++i) {
+        IrOperand a = ir_inst_arg(in, i);
+        if (a.kind != OP_VREG || a.vreg < 0 || a.vreg >= nv) continue;
+        int v = a.vreg;
+        uses[v]++;
+        if (def_bb[v] != bb) cross_bb[v] = true;
+        bool ok_addr = (in->op == IR_LOAD && i == 0) ||
+                       (in->op == IR_STORE && i == 1 &&
+                        !(ir_inst_arg(in, 0).kind == OP_VREG && ir_inst_arg(in, 0).vreg == v));
+        if (!ok_addr) bad_use[v] = true;
+      }
+      if (in->op == IR_PHI) {
+        for (int i = 0; i < in->nphi; ++i) {
+          IrOperand a = in->phi_in[i].val;
+          if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < nv) {
+            uses[a.vreg]++;
+            bad_use[a.vreg] = true;
+          }
+        }
+      }
+    }
+  }
+
+  bool *do_sink = (bool *)arena_alloc((size_t)nv * sizeof(bool));
+  bool any = false;
+  for (int v = 0; v < nv; ++v) {
+    IrInst *g = def_in[v];
+    if (!g || g->op != IR_GEP || ndefs[v] != 1 || uses[v] < 1 || bad_use[v]) continue;
+    if (!is_fusable_gep_stride(g->gep_stride)) continue;
+    /* Already adjacent to its single user? */
+    if (uses[v] == 1 && g->next &&
+        ((g->next->op == IR_LOAD && ir_inst_arg(g->next, 0).kind == OP_VREG &&
+          ir_inst_arg(g->next, 0).vreg == v) ||
+         (g->next->op == IR_STORE && ir_inst_arg(g->next, 1).kind == OP_VREG &&
+          ir_inst_arg(g->next, 1).vreg == v))) {
+      continue;
+    }
+
+    IrOperand b_op = ir_inst_arg(g, 0), i_op = ir_inst_arg(g, 1);
+    if (i_op.kind == OP_IMM) {
+      int64_t off = i_op.imm * g->gep_stride;
+      if (off < -1073741824LL || off > 1073741824LL) continue;
+      if (b_op.kind == OP_GLOBAL ||
+          (b_op.kind == OP_VREG && b_op.vreg >= 0 && b_op.vreg < nv && is_alloca_v[b_op.vreg])) {
+        do_sink[v] = true;
+        any = true;
+      } else if (b_op.kind == OP_VREG && b_op.vreg >= 0 && b_op.vreg < nv &&
+                 ndefs[b_op.vreg] <= 1 && !cross_bb[v] && uses[v] <= 4) {
+        do_sink[v] = true;
+        any = true;
+      }
+    } else if (i_op.kind == OP_VREG && i_op.vreg >= 0 && i_op.vreg < nv &&
+               !is_alloca_v[i_op.vreg] && ndefs[i_op.vreg] <= 1 && uses[v] == 1 && !cross_bb[v]) {
+      if (b_op.kind == OP_VREG && b_op.vreg >= 0 && b_op.vreg < nv &&
+          (is_alloca_v[b_op.vreg] || ndefs[b_op.vreg] <= 1)) {
+        do_sink[v] = true;
+        any = true;
+      }
+    }
+  }
+  if (!any) return;
+
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      if (in->op == IR_LOAD) {
+        IrOperand p = ir_inst_arg(in, 0);
+        if (p.kind == OP_VREG && p.vreg >= 0 && p.vreg < nv && do_sink[p.vreg]) {
+          IrInst *src_g = def_in[p.vreg];
+          IrInst *cg = ir_inst_new(IR_GEP);
+          cg->type = IRT_PTR;
+          cg->result = ir_alloc_vreg(fn);
+          cg->nargs = 2;
+          cg->args[0] = ir_inst_arg(src_g, 0);
+          cg->args[1] = ir_inst_arg(src_g, 1);
+          cg->gep_stride = src_g->gep_stride;
+          ir_insert_before(bb, in, cg);
+          ir_inst_set_arg(in, 0, op_vreg(cg->result));
+        }
+      } else if (in->op == IR_STORE) {
+        IrOperand p = ir_inst_arg(in, 1);
+        if (p.kind == OP_VREG && p.vreg >= 0 && p.vreg < nv && do_sink[p.vreg]) {
+          IrInst *src_g = def_in[p.vreg];
+          IrInst *cg = ir_inst_new(IR_GEP);
+          cg->type = IRT_PTR;
+          cg->result = ir_alloc_vreg(fn);
+          cg->nargs = 2;
+          cg->args[0] = ir_inst_arg(src_g, 0);
+          cg->args[1] = ir_inst_arg(src_g, 1);
+          cg->gep_stride = src_g->gep_stride;
+          ir_insert_before(bb, in, cg);
+          ir_inst_set_arg(in, 1, op_vreg(cg->result));
+        }
+      }
+    }
+  }
+  for (int v = 0; v < nv; ++v) {
+    if (do_sink[v]) ir_remove_inst(def_bb[v], def_in[v]);
+  }
+}
+
+static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, StrBuf *out) {
   c->fn = fn;
+  if (allow_sink) sink_addr_geps_x64(fn);
+
   bool has_call = false;
   bool has_ret2 = false;
   c->has_dyn_alloca = false;
+  int ninsts = 0;
+  int *uses = (int *)arena_alloc((size_t)(fn->next_vreg + 1) * sizeof(int));
   for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
     for (IrInst *in = bb->head; in; in = in->next) {
+      in->uid = ninsts++;
       if (in->op == IR_CALL) {
         has_call = true;
         if (in->ret2 != 0) has_ret2 = true;
       }
       if (in->op == IR_CALLRET2) has_ret2 = true;
       if (in->op == IR_DYNALLOCA) c->has_dyn_alloca = true;
+      for (int i = 0; i < in->nargs; ++i) {
+        IrOperand a = ir_inst_arg(in, i);
+        if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < fn->next_vreg) uses[a.vreg]++;
+      }
     }
   }
 
-  c->ra = regalloc_run(fn, X64_NUM_CALLER, X64_NUM_CALLEE, X64_NUM_FP);
+  /* Pre-RegAlloc instruction fusion matching & elided-vreg marking */
+  int *fuse_tag = (int *)arena_alloc((size_t)(ninsts + 1) * sizeof(int));
+  bool *skip_vreg = (bool *)arena_alloc((size_t)(fn->next_vreg + 1) * sizeof(bool));
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      IrCmpPred dummy_p;
+      const char *dummy_m;
+      /* 4-inst: GEP + Load + ICmp + CondBr */
+      if (in->op == IR_GEP && in->result >= 0 && uses[in->result] == 1 &&
+          is_fusable_gep_stride(in->gep_stride) && in->next && in->next->op == IR_LOAD) {
+        IrInst *ld = in->next;
+        if (!ld->mem_volatile && !ld->mem_float32 && ld->result >= 0 && uses[ld->result] == 1 &&
+            ir_inst_arg(ld, 0).kind == OP_VREG && ir_inst_arg(ld, 0).vreg == in->result &&
+            ld->next && ld->next->op == IR_ICMP) {
+          IrInst *cmp = ld->next;
+          if (cmp->result >= 0 && uses[cmp->result] == 1 && cmp->next && cmp->next == bb->tail &&
+              cmp->next->op == IR_CONDBR && ir_inst_arg(cmp->next, 0).kind == OP_VREG &&
+              ir_inst_arg(cmp->next, 0).vreg == cmp->result) {
+            if (can_fuse_load_icmp_imm(ld, cmp, &dummy_p, &dummy_m)) {
+              fuse_tag[in->uid] = FUSE_GEP_LOAD_ICMP_IMM_BR;
+              fuse_tag[ld->uid] = fuse_tag[cmp->uid] = fuse_tag[cmp->next->uid] = FUSE_SKIP;
+              skip_vreg[in->result] = skip_vreg[ld->result] = skip_vreg[cmp->result] = true;
+              in = cmp->next;
+              continue;
+            }
+            if (ld->mem_width == 8 &&
+                ((ir_inst_arg(cmp, 0).kind == OP_VREG && ir_inst_arg(cmp, 0).vreg == ld->result) ||
+                 (ir_inst_arg(cmp, 1).kind == OP_VREG && ir_inst_arg(cmp, 1).vreg == ld->result))) {
+              fuse_tag[in->uid] = FUSE_GEP_LOAD64_ICMP_REG_BR;
+              fuse_tag[ld->uid] = fuse_tag[cmp->uid] = fuse_tag[cmp->next->uid] = FUSE_SKIP;
+              skip_vreg[in->result] = skip_vreg[ld->result] = skip_vreg[cmp->result] = true;
+              in = cmp->next;
+              continue;
+            }
+          }
+        }
+      }
+
+      /* 3-inst: Load + ICmp + CondBr */
+      if (in->op == IR_LOAD && !in->mem_volatile && !in->mem_float32 && in->result >= 0 &&
+          uses[in->result] == 1 && in->next && in->next->op == IR_ICMP) {
+        IrInst *cmp = in->next;
+        if (cmp->result >= 0 && uses[cmp->result] == 1 && cmp->next && cmp->next == bb->tail &&
+            cmp->next->op == IR_CONDBR && ir_inst_arg(cmp->next, 0).kind == OP_VREG &&
+            ir_inst_arg(cmp->next, 0).vreg == cmp->result) {
+          if (can_fuse_load_icmp_imm(in, cmp, &dummy_p, &dummy_m)) {
+            fuse_tag[in->uid] = FUSE_LOAD_ICMP_IMM_BR;
+            fuse_tag[cmp->uid] = fuse_tag[cmp->next->uid] = FUSE_SKIP;
+            skip_vreg[in->result] = skip_vreg[cmp->result] = true;
+            in = cmp->next;
+            continue;
+          }
+          if (in->mem_width == 8 &&
+              ((ir_inst_arg(cmp, 0).kind == OP_VREG && ir_inst_arg(cmp, 0).vreg == in->result) ||
+               (ir_inst_arg(cmp, 1).kind == OP_VREG && ir_inst_arg(cmp, 1).vreg == in->result))) {
+            fuse_tag[in->uid] = FUSE_LOAD64_ICMP_REG_BR;
+            fuse_tag[cmp->uid] = fuse_tag[cmp->next->uid] = FUSE_SKIP;
+            skip_vreg[in->result] = skip_vreg[cmp->result] = true;
+            in = cmp->next;
+            continue;
+          }
+        }
+      }
+
+      /* 3-inst: GEP + Load + (ICmp_imm_set OR ALU64) */
+      if (in->op == IR_GEP && in->result >= 0 && uses[in->result] == 1 &&
+          is_fusable_gep_stride(in->gep_stride) && in->next && in->next->op == IR_LOAD) {
+        IrInst *ld = in->next;
+        if (!ld->mem_volatile && !ld->mem_float32 && ld->result >= 0 && uses[ld->result] == 1 &&
+            ir_inst_arg(ld, 0).kind == OP_VREG && ir_inst_arg(ld, 0).vreg == in->result &&
+            ld->next) {
+          if (can_fuse_load_icmp_imm(ld, ld->next, &dummy_p, &dummy_m)) {
+            fuse_tag[in->uid] = FUSE_GEP_LOAD_ICMP_IMM_SET;
+            fuse_tag[ld->uid] = fuse_tag[ld->next->uid] = FUSE_SKIP;
+            skip_vreg[in->result] = skip_vreg[ld->result] = true;
+            in = ld->next;
+            continue;
+          }
+          if (can_fuse_load64_alu(ld, ld->next)) {
+            fuse_tag[in->uid] = FUSE_GEP_LOAD64_ALU;
+            fuse_tag[ld->uid] = fuse_tag[ld->next->uid] = FUSE_SKIP;
+            skip_vreg[in->result] = skip_vreg[ld->result] = true;
+            in = ld->next;
+            continue;
+          }
+        }
+      }
+
+      /* 2-inst: Load + (ICmp_imm_set OR ALU64) */
+      if (in->op == IR_LOAD && !in->mem_volatile && !in->mem_float32 && in->result >= 0 &&
+          uses[in->result] == 1 && in->next) {
+        if (can_fuse_load_icmp_imm(in, in->next, &dummy_p, &dummy_m)) {
+          fuse_tag[in->uid] = FUSE_LOAD_ICMP_IMM_SET;
+          fuse_tag[in->next->uid] = FUSE_SKIP;
+          skip_vreg[in->result] = true;
+          in = in->next;
+          continue;
+        }
+        if (can_fuse_load64_alu(in, in->next)) {
+          fuse_tag[in->uid] = FUSE_LOAD64_ALU;
+          fuse_tag[in->next->uid] = FUSE_SKIP;
+          skip_vreg[in->result] = true;
+          in = in->next;
+          continue;
+        }
+      }
+
+      /* 2-inst: ICmp + CondBr */
+      if (in->op == IR_ICMP && in->result >= 0 && uses[in->result] == 1 && in->next &&
+          in->next == bb->tail && in->next->op == IR_CONDBR &&
+          ir_inst_arg(in->next, 0).kind == OP_VREG &&
+          ir_inst_arg(in->next, 0).vreg == in->result) {
+        fuse_tag[in->uid] = FUSE_ICMP_BR;
+        fuse_tag[in->next->uid] = FUSE_SKIP;
+        skip_vreg[in->result] = true;
+        in = in->next;
+        continue;
+      }
+
+      /* 2-inst: GEP + Load/Store */
+      if (in->op == IR_GEP && in->result >= 0 && uses[in->result] == 1 &&
+          is_fusable_gep_stride(in->gep_stride) && in->next) {
+        IrInst *nxt = in->next;
+        if (nxt->op == IR_LOAD && ir_inst_arg(nxt, 0).kind == OP_VREG &&
+            ir_inst_arg(nxt, 0).vreg == in->result) {
+          fuse_tag[in->uid] = FUSE_GEP_LOAD;
+          fuse_tag[nxt->uid] = FUSE_SKIP;
+          skip_vreg[in->result] = true;
+          in = nxt;
+          continue;
+        }
+        if (nxt->op == IR_STORE && ir_inst_arg(nxt, 1).kind == OP_VREG &&
+            ir_inst_arg(nxt, 1).vreg == in->result &&
+            !(ir_inst_arg(nxt, 0).kind == OP_VREG && ir_inst_arg(nxt, 0).vreg == in->result)) {
+          fuse_tag[in->uid] = FUSE_GEP_STORE;
+          fuse_tag[nxt->uid] = FUSE_SKIP;
+          skip_vreg[in->result] = true;
+          in = nxt;
+          continue;
+        }
+      }
+    }
+  }
+
+  /* Identify single-def rematerializable vregs (constants, globals, and alloca+imm addresses) */
+  int nv = fn->next_vreg;
+  int *ndefs = (int *)arena_alloc((size_t)(nv + 1) * sizeof(int));
+  bool *is_param_v = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  bool *is_alloca_v = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  IrInst **def_in = (IrInst **)arena_alloc((size_t)(nv + 1) * sizeof(IrInst *));
+  bool *is_remat = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  for (int i = 0; i < fn->nparams; ++i) {
+    if (fn->params[i].vreg >= 0 && fn->params[i].vreg < nv) is_param_v[fn->params[i].vreg] = true;
+  }
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      if (in->result >= 0 && in->result < nv) {
+        ndefs[in->result]++;
+        def_in[in->result] = in;
+        if (in->op == IR_ALLOCA) is_alloca_v[in->result] = true;
+      }
+    }
+  }
+  if (allow_sink) {
+    for (int v = 0; v < nv; ++v) {
+      if (is_param_v[v] || ndefs[v] != 1 || skip_vreg[v] || !def_in[v]) continue;
+      IrInst *d = def_in[v];
+      if (fuse_tag[d->uid] != FUSE_NONE) continue;
+      if (d->op == IR_COPY) {
+        IrOperand src = ir_inst_arg(d, 0);
+        if ((src.kind == OP_IMM && fits_imm32(src.imm)) || src.kind == OP_GLOBAL) is_remat[v] = true;
+      } else if (d->op == IR_GEP) {
+        IrOperand b = ir_inst_arg(d, 0), idx = ir_inst_arg(d, 1);
+        if (b.kind == OP_VREG && b.vreg >= 0 && b.vreg < nv && is_alloca_v[b.vreg] &&
+            idx.kind == OP_IMM) {
+          int64_t off = idx.imm * d->gep_stride;
+          if (off >= -1073741824LL && off <= 1073741824LL) is_remat[v] = true;
+        }
+      }
+    }
+  }
+
+  /* Note: regalloc_run rewrites in->uid, so snapshot def uid before regalloc_run! */
+  int *def_orig_uid = (int *)arena_alloc((size_t)(nv + 1) * sizeof(int));
+  for (int v = 0; v < nv; ++v) {
+    def_orig_uid[v] = def_in[v] ? def_in[v]->uid : -1;
+  }
+
+  c->ra = regalloc_run(fn, X64_NUM_CALLER, X64_NUM_CALLEE, X64_NUM_FP,
+                       allow_sink ? skip_vreg : NULL, allow_sink ? is_remat : NULL);
   if (dump_ra) regalloc_dump(fn, &c->ra, k_x64_regs);
+
+  c->remat = (const IrInst **)arena_alloc((size_t)(nv + 1) * sizeof(IrInst *));
+  if (allow_sink) {
+    for (int v = 0; v < nv; ++v) {
+      if (is_remat[v] && c->ra.reg_of[v] < 0 && def_orig_uid[v] >= 0) {
+        c->remat[v] = def_in[v];
+        fuse_tag[def_orig_uid[v]] = FUSE_SKIP;
+        skip_vreg[v] = true;
+      }
+    }
+  }
 
   c->nsaved_regs = 0;
   for (int r = X64_NUM_CALLER; r < X64_NUM_GPR; ++r) {
@@ -1128,7 +1655,8 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, StrBuf *out) {
           c->alloca_off[in->result] = local_top;
           any_alloca = true;
         }
-      } else if (in->result >= 0 && c->ra.reg_of[in->result] < 0 && c->spill_off[in->result] == 0) {
+      } else if (in->result >= 0 && !(allow_sink && skip_vreg[in->result]) &&
+                 c->ra.reg_of[in->result] < 0 && c->spill_off[in->result] == 0) {
         local_top += 8;
         c->spill_off[in->result] = local_top;
         any_spill = true;
@@ -1253,25 +1781,25 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, StrBuf *out) {
     if (!dp) store_vreg(c, p->vreg, "%rax", &fb);
   }
 
-  /* Count uses per vreg in function for single-use fusion checks */
-  int *uses = (int *)arena_alloc((size_t)(fn->next_vreg + 1) * sizeof(int));
-  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
-    for (IrInst *in = bb->head; in; in = in->next) {
-      for (int i = 0; i < in->nargs; ++i) {
-        IrOperand a = ir_inst_arg(in, i);
-        if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < fn->next_vreg) uses[a.vreg]++;
-      }
-    }
-  }
-
+  int emit_idx = 0;
   for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
     const IrBlock *next_bb = bb->next;
     sb_printf(&fb, ".L%s_%s:\n", fn->name, bb->name);
     for (IrInst *in = bb->head; in; in = in->next) {
-      /* Fuse single-use ICmp + CondBr */
-      if (in->op == IR_ICMP && in->next && in->next == bb->tail && in->next->op == IR_CONDBR &&
-          in->result >= 0 && uses[in->result] == 1 && ir_inst_arg(in->next, 0).kind == OP_VREG &&
-          ir_inst_arg(in->next, 0).vreg == in->result) {
+      int tag = fuse_tag[emit_idx++];
+      if (tag == FUSE_SKIP) continue;
+
+      if (tag == FUSE_GEP_LOAD) {
+        char *addr = format_gep_mem(c, in, "%rax", "%rcx", &fb);
+        emit_load_from(c, addr, in->next, &fb);
+        continue;
+      }
+      if (tag == FUSE_GEP_STORE) {
+        char *addr = format_gep_mem(c, in, "%rdx", "%rcx", &fb);
+        emit_store_to(c, addr, in->next, &fb);
+        continue;
+      }
+      if (tag == FUSE_ICMP_BR) {
         const IrInst *br = in->next;
         IrOperand l = ir_inst_arg(in, 0), r = ir_inst_arg(in, 1);
         const char *lr = gpr_of_op(c, l);
@@ -1291,38 +1819,80 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, StrBuf *out) {
           }
           sb_printf(&fb, "  cmpq %s, %s\n", rr, lr);
         }
-        if (br->target_true == next_bb && br->target_false != next_bb) {
-          sb_printf(&fb, "  j%s .L%s_%s\n", cc_suffix(invert_pred(in->pred)), fn->name,
-                    br->target_false->name);
-        } else {
-          sb_printf(&fb, "  j%s .L%s_%s\n", cc_suffix(in->pred), fn->name, br->target_true->name);
-          if (br->target_false != next_bb) {
-            sb_printf(&fb, "  jmp .L%s_%s\n", fn->name, br->target_false->name);
-          }
-        }
-        in = in->next;
+        emit_condbr_cc(fn->name, in->pred, br, next_bb, &fb);
         continue;
       }
-      /* Fuse single-use Gep + Load/Store */
-      if (in->op == IR_GEP && in->next && in->result >= 0 && uses[in->result] == 1 &&
-          (in->gep_stride == 1 || in->gep_stride == 2 || in->gep_stride == 4 ||
-           in->gep_stride == 8)) {
-        const IrInst *nxt = in->next;
-        if (nxt->op == IR_LOAD && ir_inst_arg(nxt, 0).kind == OP_VREG &&
-            ir_inst_arg(nxt, 0).vreg == in->result) {
-          char *addr = format_gep_mem(c, in, "%rax", "%rcx", &fb);
-          emit_load_from(c, addr, nxt, &fb);
-          in = in->next;
-          continue;
-        }
-        if (nxt->op == IR_STORE && ir_inst_arg(nxt, 1).kind == OP_VREG &&
-            ir_inst_arg(nxt, 1).vreg == in->result) {
-          char *addr = format_gep_mem(c, in, "%rdx", "%rcx", &fb);
-          emit_store_to(c, addr, nxt, &fb);
-          in = in->next;
-          continue;
-        }
+      if (tag == FUSE_LOAD_ICMP_IMM_BR || tag == FUSE_GEP_LOAD_ICMP_IMM_BR) {
+        const IrInst *gep = (tag == FUSE_GEP_LOAD_ICMP_IMM_BR) ? in : NULL;
+        const IrInst *ld = gep ? in->next : in;
+        const IrInst *cmp = ld->next;
+        const IrInst *br = cmp->next;
+        IrCmpPred pred = cmp->pred;
+        const char *mnem = "cmpq";
+        can_fuse_load_icmp_imm(ld, cmp, &pred, &mnem);
+        char *addr = format_ptr_mem(c, gep, ir_inst_arg(ld, 0), "%rax", "%rcx", &fb);
+        emit_mem_cmp_imm(mnem, ld->mem_width, ir_inst_arg(cmp, 1).imm, addr, &fb);
+        emit_condbr_cc(fn->name, pred, br, next_bb, &fb);
+        continue;
       }
+      if (tag == FUSE_LOAD64_ICMP_REG_BR || tag == FUSE_GEP_LOAD64_ICMP_REG_BR) {
+        const IrInst *gep = (tag == FUSE_GEP_LOAD64_ICMP_REG_BR) ? in : NULL;
+        const IrInst *ld = gep ? in->next : in;
+        const IrInst *cmp = ld->next;
+        const IrInst *br = cmp->next;
+        IrOperand c0 = ir_inst_arg(cmp, 0), c1 = ir_inst_arg(cmp, 1);
+        bool ld_is_lhs = (c0.kind == OP_VREG && c0.vreg == ld->result);
+        IrOperand other = ld_is_lhs ? c1 : c0;
+        char *addr = format_ptr_mem(c, gep, ir_inst_arg(ld, 0), "%rax", "%rcx", &fb);
+        const char *rr = gpr_of_op(c, other);
+        if (!rr) {
+          load_op(c, other, "%rdx", &fb);
+          rr = "%rdx";
+        }
+        if (ld_is_lhs) sb_printf(&fb, "  cmpq %s, %s\n", rr, addr);
+        else sb_printf(&fb, "  cmpq %s, %s\n", addr, rr);
+        emit_condbr_cc(fn->name, cmp->pred, br, next_bb, &fb);
+        continue;
+      }
+      if (tag == FUSE_LOAD_ICMP_IMM_SET || tag == FUSE_GEP_LOAD_ICMP_IMM_SET) {
+        const IrInst *gep = (tag == FUSE_GEP_LOAD_ICMP_IMM_SET) ? in : NULL;
+        const IrInst *ld = gep ? in->next : in;
+        const IrInst *cmp = ld->next;
+        IrCmpPred pred = cmp->pred;
+        const char *mnem = "cmpq";
+        can_fuse_load_icmp_imm(ld, cmp, &pred, &mnem);
+        char *addr = format_ptr_mem(c, gep, ir_inst_arg(ld, 0), "%rax", "%rcx", &fb);
+        emit_mem_cmp_imm(mnem, ld->mem_width, ir_inst_arg(cmp, 1).imm, addr, &fb);
+        const char *dp = gpr_of_vreg(c, cmp->result);
+        const char *dst = dp ? dp : "%rax";
+        sb_printf(&fb, "  set%s %%al\n  movzbl %%al, %s\n", cc_suffix(pred), sub_reg_name(dst, 4));
+        if (!dp) store_vreg(c, cmp->result, dst, &fb);
+        continue;
+      }
+      if (tag == FUSE_LOAD64_ALU || tag == FUSE_GEP_LOAD64_ALU) {
+        const IrInst *gep = (tag == FUSE_GEP_LOAD64_ALU) ? in : NULL;
+        const IrInst *ld = gep ? in->next : in;
+        const IrInst *alu = ld->next;
+        const char *mnem = (alu->op == IR_ADD)   ? "addq"
+                           : (alu->op == IR_SUB) ? "subq"
+                           : (alu->op == IR_AND) ? "andq"
+                           : (alu->op == IR_OR)  ? "orq"
+                                                 : "xorq";
+        IrOperand a0 = ir_inst_arg(alu, 0), a1 = ir_inst_arg(alu, 1);
+        IrOperand other = (a0.kind == OP_VREG && a0.vreg == ld->result) ? a1 : a0;
+        char *addr = format_ptr_mem(c, gep, ir_inst_arg(ld, 0), "%rcx", "%rdx", &fb);
+        const char *dp = gpr_of_vreg(c, alu->result);
+        if (dp && strstr(addr, dp) == NULL) {
+          load_op(c, other, dp, &fb);
+          sb_printf(&fb, "  %s %s, %s\n", mnem, addr, dp);
+        } else {
+          load_op(c, other, "%rax", &fb);
+          sb_printf(&fb, "  %s %s, %%rax\n", mnem, addr);
+          store_vreg(c, alu->result, "%rax", &fb);
+        }
+        continue;
+      }
+
       emit_inst_x64(c, in, next_bb, &fb);
     }
   }
@@ -1382,7 +1952,7 @@ void emit_x86_64_module(IrModule *mod, StrBuf *out, bool dump_ra, PtrVec *out_js
   sb_puts(out, ".section .text\n.align 16\n");
   for (IrFunc *fn = mod->funcs_head; fn; fn = fn->next) {
     if (fn->is_decl) continue;
-    emit_func_x64(&ctx, fn, dump_ra, out);
+    emit_func_x64(&ctx, fn, dump_ra, out_json_ra == NULL, out);
     if (out_json_ra) {
       StrBuf jb;
       sb_init(&jb);

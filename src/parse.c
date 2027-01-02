@@ -2752,6 +2752,7 @@ static Token *parse_function_or_globals(Token *tok) {
 
       AstObj *fn = (AstObj *)strmap_get(&g_func_decls, name);
       bool prior_static = fn ? fn->is_static : false;
+      bool prior_inline = fn ? fn->is_inline : false;
       if (!fn) {
         fn = (AstObj *)arena_alloc(sizeof(AstObj));
         fn->name = name;
@@ -2772,6 +2773,7 @@ static Token *parse_function_or_globals(Token *tok) {
       fn->ty = ty;
       fn->is_definition = true;
       fn->is_static = spec.is_static || prior_static || (spec.is_inline && !spec.is_extern);
+      fn->is_inline = spec.is_inline || prior_inline;
       push_scope_entry(name)->var = fn;
 
       g_cur_fn = fn;
@@ -2812,11 +2814,13 @@ static Token *parse_function_or_globals(Token *tok) {
           fn->ty = ty;
           fn->is_function = true;
           fn->is_static = spec.is_static;
+          fn->is_inline = spec.is_inline;
           strmap_put(&g_func_decls, name, fn);
           append_global(fn);
         } else {
           if (ty->has_proto) fn->ty = ty;
           if (spec.is_static) fn->is_static = true;
+          if (spec.is_inline) fn->is_inline = true;
         }
         push_scope_entry(name)->var = fn;
       }

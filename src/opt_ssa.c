@@ -344,6 +344,7 @@ struct AllocaSroa {
   FieldSlot *fields;
   int nfields;
   int fcap;
+  IntVec wide_store_offs;
 };
 
 static void sroa_record_access(AllocaSroa *as, int off, int width, bool fp32) {
@@ -423,8 +424,14 @@ bool pass_sroa(IrFunc *fn) {
         IrOperand val = ir_inst_arg(in, 0), p = ir_inst_arg(in, 1);
         if (val.kind == OP_VREG && deriv_base[val.vreg] >= 0) info[deriv_base[val.vreg]].bad = true;
         if (p.kind == OP_VREG && deriv_base[p.vreg] >= 0) {
-          sroa_record_access(&info[deriv_base[p.vreg]], deriv_off[p.vreg], in->mem_width,
-                             in->mem_float32);
+          AllocaSroa *as = &info[deriv_base[p.vreg]];
+          int off = deriv_off[p.vreg];
+          if (in->mem_width == 8 && !in->mem_float32 && off >= 0 && off + 8 <= as->total_bytes &&
+              (off & 7) == 0) {
+            ivec_push(&as->wide_store_offs, off);
+          } else {
+            sroa_record_access(as, off, in->mem_width, in->mem_float32);
+          }
           continue;
         }
       }
@@ -444,8 +451,26 @@ bool pass_sroa(IrFunc *fn) {
   bool any_split = false;
   for (int v = 0; v < nv; ++v) {
     AllocaSroa *as = &info[v];
-    if (!as->is_cand || as->bad || as->nfields == 0) continue;
-    if (as->nfields == 1 && as->fields[0].off == 0 && as->total_bytes == 8) continue;
+    if (!as->is_cand || as->bad) continue;
+    for (int wi = 0; wi < as->wide_store_offs.len && !as->bad; ++wi) {
+      int c_off = (int)as->wide_store_offs.items[wi];
+      bool has_sub = false;
+      for (int i = 0; i < as->nfields; ++i) {
+        int fo = as->fields[i].off, fw = as->fields[i].width;
+        if (fo < c_off + 8 && fo + fw > c_off) {
+          has_sub = true;
+          if (fo < c_off || fo + fw > c_off + 8 || as->fields[i].fp32) {
+            as->bad = true;
+            break;
+          }
+        }
+      }
+      if (!has_sub && !as->bad) sroa_record_access(as, c_off, 8, false);
+    }
+    if (as->bad || as->nfields == 0) continue;
+    if (as->nfields == 1 && as->fields[0].off == 0 && as->fields[0].width == 8 &&
+        as->total_bytes == 8)
+      continue;
 
     /* Sort fields ascending by offset and check no overlaps */
     for (int i = 1; i < as->nfields; ++i) {
@@ -481,7 +506,8 @@ bool pass_sroa(IrFunc *fn) {
   if (!any_split) return false;
 
   for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
-    for (IrInst *in = bb->head; in; in = in->next) {
+    for (IrInst *in = bb->head; in;) {
+      IrInst *nxt = in->next;
       if (in->op == IR_LOAD && in->args[0].kind == OP_VREG && in->args[0].vreg < nv) {
         int pv = in->args[0].vreg;
         int base = deriv_base[pv];
@@ -498,15 +524,48 @@ bool pass_sroa(IrFunc *fn) {
         int pv = in->args[1].vreg;
         int base = deriv_base[pv];
         if (base >= 0 && info[base].nfields > 0 && info[base].fields[0].new_vreg >= 0) {
+          AllocaSroa *as = &info[base];
           int off = deriv_off[pv];
-          for (int i = 0; i < info[base].nfields; ++i) {
-            if (info[base].fields[i].off == off) {
-              in->args[1] = op_vreg(info[base].fields[i].new_vreg);
+          bool exact = false;
+          for (int i = 0; i < as->nfields; ++i) {
+            if (as->fields[i].off == off && as->fields[i].width == in->mem_width) {
+              in->args[1] = op_vreg(as->fields[i].new_vreg);
+              exact = true;
               break;
             }
           }
+          if (!exact && in->mem_width == 8 && !in->mem_float32) {
+            IrOperand val = ir_inst_arg(in, 0);
+            for (int i = 0; i < as->nfields; ++i) {
+              int fo = as->fields[i].off, fw = as->fields[i].width;
+              if (fo >= off && fo + fw <= off + 8) {
+                int shift = (fo - off) * 8;
+                IrOperand fval = val;
+                if (val.kind == OP_IMM) {
+                  fval = op_imm((int64_t)((uint64_t)val.imm >> shift));
+                } else if (shift > 0) {
+                  IrInst *sh = ir_inst_new(IR_LSHR);
+                  sh->type = IRT_I64;
+                  sh->result = ir_alloc_vreg(fn);
+                  sh->nargs = 2;
+                  sh->args[0] = val;
+                  sh->args[1] = op_imm(shift);
+                  ir_insert_before(bb, in, sh);
+                  fval = op_vreg(sh->result);
+                }
+                IrInst *nst = ir_inst_new(IR_STORE);
+                nst->nargs = 2;
+                nst->args[0] = fval;
+                nst->args[1] = op_vreg(as->fields[i].new_vreg);
+                nst->mem_width = fw;
+                ir_insert_before(bb, in, nst);
+              }
+            }
+            ir_remove_inst(bb, in);
+          }
         }
       }
+      in = nxt;
     }
   }
   return true;
@@ -1200,8 +1259,12 @@ bool pass_const_fold_dce(IrFunc *fn) {
     for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
       for (IrInst *in = bb->head; in;) {
         IrInst *nxt = in->next;
-        if (!in->mem_volatile && !opt_is_side_effecting(in->op) && in->result >= 0 &&
-            uses[in->result] == 0) {
+        if (in->op == IR_CALL && in->result >= 0 && uses[in->result] == 0 && in->ret2 == 0) {
+          in->result = -1;
+          in->type = IRT_VOID;
+          iter = true;
+        } else if (!in->mem_volatile && !opt_is_side_effecting(in->op) && in->result >= 0 &&
+                   uses[in->result] == 0) {
           ir_remove_inst(bb, in);
           iter = true;
         }
@@ -2039,13 +2102,15 @@ bool pass_tre(IrFunc *fn) {
 }
 
 static bool can_inline_callee(const IrFunc *caller, const IrFunc *callee, int nargs, int max_insts,
-                              bool is_self) {
-  if (!callee || callee->is_decl || callee->is_variadic || callee->ret2 != 0) return false;
+                              bool is_self, bool *out_is_hinted) {
+  if (!callee || callee->is_decl || callee->is_variadic) return false;
+  if (is_self && callee->ret2 != 0) return false;
   if (!is_self && strcmp(callee->name, caller->name) == 0) return false;
   if (strcmp(callee->name, "main") == 0) return false;
   if (strncmp(callee->name, "diag_", 5) == 0 || strncmp(callee->name, "print_usage", 11) == 0)
     return false;
   if (!callee->blocks_head || callee->nparams != nargs) return false;
+  int eff_max = (!is_self && callee->is_inline && max_insts < 48) ? 48 : max_insts;
   int cnt = 0;
   for (const IrBlock *bb = callee->blocks_head; bb; bb = bb->next) {
     for (const IrInst *in = bb->head; in; in = in->next) {
@@ -2057,7 +2122,8 @@ static bool can_inline_callee(const IrFunc *caller, const IrFunc *callee, int na
       cnt++;
     }
   }
-  return cnt <= max_insts;
+  if (out_is_hinted) *out_is_hinted = callee->is_inline || ( !callee->blocks_head->next && cnt <= 8 );
+  return cnt <= eff_max;
 }
 
 static IrFunc *clone_func_snapshot(const IrFunc *src) {
@@ -2113,6 +2179,11 @@ static IrFunc *clone_func_snapshot(const IrFunc *src) {
 static void inline_one_call(IrFunc *caller, IrBlock *call_bb, IrInst *call_in, const IrFunc *callee) {
   ir_rebuild_cfg(caller);
   int call_res = call_in->result;
+  IrInst *ret2_in = (callee->ret2 != 0 && call_in->next && call_in->next->op == IR_CALLRET2)
+                        ? call_in->next
+                        : NULL;
+  int call_res2 = ret2_in ? ret2_in->result : -1;
+  if (ret2_in) ir_remove_inst(call_bb, ret2_in);
 
   /* 1. Split call_bb after call_in into after_bb */
   IrBlock *after_bb = ir_create_block(caller, "inl.cont");
@@ -2164,6 +2235,13 @@ static void inline_one_call(IrFunc *caller, IrBlock *call_bb, IrInst *call_in, c
     ret_phi->result = call_res;
     ir_insert_before(after_bb, after_bb->head, ret_phi);
   }
+  IrInst *ret_phi2 = NULL;
+  if (call_res2 >= 0) {
+    ret_phi2 = ir_inst_new(IR_PHI);
+    ret_phi2->type = IRT_I64;
+    ret_phi2->result = call_res2;
+    ir_insert_before(after_bb, after_bb->head, ret_phi2);
+  }
 
   /* 3. Clone instructions (hoisting Allocas to caller's entry block!) */
   for (const IrBlock *bb = callee->blocks_head; bb; bb = bb->next) {
@@ -2183,6 +2261,11 @@ static void inline_one_call(IrFunc *caller, IrBlock *call_bb, IrInst *call_in, c
           IrOperand rv = in->nargs >= 1 ? ir_inst_arg(in, 0) : op_imm(0);
           if (rv.kind == OP_VREG && rv.vreg < cnv) rv = vmap[rv.vreg];
           ir_phi_add(ret_phi, rv, dst);
+        }
+        if (ret_phi2) {
+          IrOperand rv2 = in->nargs >= 2 ? ir_inst_arg(in, 1) : op_imm(0);
+          if (rv2.kind == OP_VREG && rv2.vreg < cnv) rv2 = vmap[rv2.vreg];
+          ir_phi_add(ret_phi2, rv2, dst);
         }
         IrInst *rbr = ir_inst_new(IR_BR);
         rbr->target_true = after_bb;
@@ -2248,7 +2331,7 @@ bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unr
             self_calls++;
         }
       }
-      if (self_calls > 0 && can_inline_callee(caller, caller, caller->nparams, 32, true)) {
+      if (self_calls > 0 && can_inline_callee(caller, caller, caller->nparams, 32, true, NULL)) {
         for (int u = 0; u < max_self_unrolls; ++u) {
           ir_rebuild_cfg(caller);
           IrFunc *snap = clone_func_snapshot(caller);
@@ -2278,7 +2361,7 @@ bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unr
         for (IrInst *in = bb->head; in; in = in->next) {
           if (in->op != IR_CALL || in->indirect || !in->callee) continue;
           IrFunc *callee = ir_find_func(mod, in->callee);
-          if (!can_inline_callee(caller, callee, in->nargs, max_insts, false)) continue;
+          if (!can_inline_callee(caller, callee, in->nargs, max_insts, false, NULL)) continue;
           ir_rebuild_cfg(callee);
           inline_one_call(caller, bb, in, callee);
           changed = true;
@@ -2289,6 +2372,140 @@ bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unr
     }
   }
   return any_changed;
+}
+
+/* Eliminate unreferenced `static` functions (or `static inline` only at -O0) and dead .rodata strings */
+bool pass_global_dce(IrModule *mod, bool inline_only) {
+  if (!mod) return false;
+  StrMap live_fn;
+  strmap_init(&live_fn);
+  PtrVec work;
+  memset(&work, 0, sizeof(work));
+
+  bool has_static_cand = false;
+  for (IrFunc *fn = mod->funcs_head; fn; fn = fn->next) {
+    if (fn->is_decl) continue;
+    if (!fn->is_static || (inline_only && !fn->is_inline)) {
+      strmap_put(&live_fn, fn->name, (void *)1);
+      pvec_push(&work, fn);
+    } else {
+      has_static_cand = true;
+    }
+  }
+  bool changed = false;
+  if (has_static_cand) {
+    for (IrGlobal *g = mod->globals_head; g; g = g->next) {
+      for (int i = 0; i < g->nitems; ++i) {
+        if (g->items[i].kind == DATA_SYM && g->items[i].sym) {
+          IrFunc *tf = ir_find_func(mod, g->items[i].sym);
+          if (tf && !tf->is_decl && !strmap_has(&live_fn, tf->name)) {
+            strmap_put(&live_fn, tf->name, (void *)1);
+            pvec_push(&work, tf);
+          }
+        }
+      }
+    }
+
+    for (int wi = 0; wi < work.len; ++wi) {
+      IrFunc *fn = (IrFunc *)work.items[wi];
+      for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+        for (IrInst *in = bb->head; in; in = in->next) {
+          if (in->op == IR_CALL && !in->indirect && in->callee) {
+            IrFunc *tf = ir_find_func(mod, in->callee);
+            if (tf && !tf->is_decl && !strmap_has(&live_fn, tf->name)) {
+              strmap_put(&live_fn, tf->name, (void *)1);
+              pvec_push(&work, tf);
+            }
+          }
+          for (int i = 0; i < in->nargs; ++i) {
+            IrOperand a = ir_inst_arg(in, i);
+            if (a.kind == OP_GLOBAL && a.global_name && a.global_name[0] != '.') {
+              IrFunc *tf = ir_find_func(mod, a.global_name);
+              if (tf && !tf->is_decl && !strmap_has(&live_fn, tf->name)) {
+                strmap_put(&live_fn, tf->name, (void *)1);
+                pvec_push(&work, tf);
+              }
+            }
+          }
+          if (in->op == IR_PHI) {
+            for (int i = 0; i < in->nphi; ++i) {
+              IrOperand a = in->phi_in[i].val;
+              if (a.kind == OP_GLOBAL && a.global_name && a.global_name[0] != '.') {
+                IrFunc *tf = ir_find_func(mod, a.global_name);
+                if (tf && !tf->is_decl && !strmap_has(&live_fn, tf->name)) {
+                  strmap_put(&live_fn, tf->name, (void *)1);
+                  pvec_push(&work, tf);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    IrFunc *fhead = NULL, *ftail = NULL;
+    for (IrFunc *fn = mod->funcs_head; fn;) {
+      IrFunc *nxt = fn->next;
+      if (!fn->is_decl && !strmap_has(&live_fn, fn->name)) {
+        strmap_del(&mod->func_map, fn->name);
+        changed = true;
+        fn = nxt;
+        continue;
+      }
+      fn->next = NULL;
+      if (!fhead) fhead = ftail = fn;
+      else { ftail->next = fn; ftail = fn; }
+      fn = nxt;
+    }
+    mod->funcs_head = fhead;
+    mod->funcs_tail = ftail;
+  }
+
+  if (!inline_only && mod->strings_head) {
+    StrMap live_sym;
+    strmap_init(&live_sym);
+    for (IrGlobal *g = mod->globals_head; g; g = g->next) {
+      for (int i = 0; i < g->nitems; ++i) {
+        if (g->items[i].kind == DATA_SYM && g->items[i].sym && g->items[i].sym[0] == '.')
+          strmap_put(&live_sym, g->items[i].sym, (void *)1);
+      }
+    }
+    for (IrFunc *fn = mod->funcs_head; fn; fn = fn->next) {
+      if (fn->is_decl) continue;
+      for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+        for (IrInst *in = bb->head; in; in = in->next) {
+          for (int i = 0; i < in->nargs; ++i) {
+            IrOperand a = ir_inst_arg(in, i);
+            if (a.kind == OP_GLOBAL && a.global_name && a.global_name[0] == '.')
+              strmap_put(&live_sym, a.global_name, (void *)1);
+          }
+          if (in->op == IR_PHI) {
+            for (int i = 0; i < in->nphi; ++i) {
+              IrOperand a = in->phi_in[i].val;
+              if (a.kind == OP_GLOBAL && a.global_name && a.global_name[0] == '.')
+                strmap_put(&live_sym, a.global_name, (void *)1);
+            }
+          }
+        }
+      }
+    }
+    IrString *shead = NULL, *stail = NULL;
+    for (IrString *s = mod->strings_head; s;) {
+      IrString *nxt = s->next;
+      if (!strmap_has(&live_sym, s->label)) {
+        changed = true;
+        s = nxt;
+        continue;
+      }
+      s->next = NULL;
+      if (!shead) shead = stail = s;
+      else { stail->next = s; stail = s; }
+      s = nxt;
+    }
+    mod->strings_head = shead;
+    mod->strings_tail = stail;
+  }
+  return changed;
 }
 
 /* =========================================================================

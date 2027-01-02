@@ -2,24 +2,24 @@
 
 IrOperand op_none(void) {
   IrOperand o;
-  memset(&o, 0, sizeof(o));
   o.kind = OP_NONE;
   o.vreg = -1;
+  o.imm = 0;
   return o;
 }
 
 IrOperand op_vreg(int v) {
   IrOperand o;
-  memset(&o, 0, sizeof(o));
   o.kind = OP_VREG;
   o.vreg = v;
+  o.imm = 0;
   return o;
 }
 
 IrOperand op_imm(int64_t v) {
   IrOperand o;
-  memset(&o, 0, sizeof(o));
   o.kind = OP_IMM;
+  o.vreg = 0;
   o.imm = v;
   return o;
 }
@@ -32,8 +32,8 @@ IrOperand op_fimm(double d) {
 
 IrOperand op_global(const char *name) {
   IrOperand o;
-  memset(&o, 0, sizeof(o));
   o.kind = OP_GLOBAL;
+  o.vreg = 0;
   o.global_name = name;
   return o;
 }
@@ -42,19 +42,20 @@ bool op_same(IrOperand a, IrOperand b) {
   if (a.kind != b.kind) return false;
   if (a.kind == OP_VREG) return a.vreg == b.vreg;
   if (a.kind == OP_IMM) return a.imm == b.imm;
-  if (a.kind == OP_GLOBAL) return a.global_name == b.global_name || strcmp(a.global_name, b.global_name) == 0;
+  if (a.kind == OP_GLOBAL)
+    return a.global_name == b.global_name || strcmp(a.global_name, b.global_name) == 0;
   return true;
 }
 
 IrModule *ir_module_new(void) {
-  return (IrModule *)arena_alloc(sizeof(IrModule));
+  IrModule *m = (IrModule *)arena_alloc(sizeof(IrModule));
+  strmap_init(&m->func_map);
+  return m;
 }
 
 IrFunc *ir_find_func(IrModule *m, const char *name) {
-  for (IrFunc *f = m->funcs_head; f; f = f->next) {
-    if (f->name == name || strcmp(f->name, name) == 0) return f;
-  }
-  return NULL;
+  if (!m || !name) return NULL;
+  return (IrFunc *)strmap_get(&m->func_map, name);
 }
 
 IrFunc *ir_create_func(IrModule *m, const char *name, IrType ret_ty, bool is_decl) {
@@ -68,6 +69,7 @@ IrFunc *ir_create_func(IrModule *m, const char *name, IrType ret_ty, bool is_dec
     m->funcs_tail->next = f;
     m->funcs_tail = f;
   }
+  strmap_put(&m->func_map, f->name, f);
   return f;
 }
 

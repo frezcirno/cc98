@@ -28,6 +28,7 @@ bool pass_gvn(IrFunc *fn);
 bool pass_if_convert(IrFunc *fn);
 bool pass_tre(IrFunc *fn);
 bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unrolls);
+bool pass_global_dce(IrModule *mod, bool inline_only);
 
 void pass_phi_elim(IrFunc *fn);
 void pass_copy_coalesce(IrFunc *fn);
@@ -124,6 +125,46 @@ static IrInst *first_proven_body_call(IrBlock *header, IrBlock *preheader) {
   return body->head->op == IR_CALL ? body->head : NULL;
 }
 
+static bool is_licm_readonly_libc(const char *c) {
+  return strcmp(c, "strcmp") == 0 || strcmp(c, "strncmp") == 0 || strcmp(c, "memcmp") == 0 ||
+         strcmp(c, "strlen") == 0 || strcmp(c, "strchr") == 0 || strcmp(c, "strrchr") == 0;
+}
+
+static void licm_decompose_ptr(IrOperand p, IrInst **def_of, int nv, IrOperand *out_base,
+                               int64_t *out_off, bool *out_has_off) {
+  int64_t off = 0;
+  bool has_off = true;
+  int guard = 0;
+  while (p.kind == OP_VREG && p.vreg >= 0 && p.vreg < nv && def_of[p.vreg] &&
+         def_of[p.vreg]->op == IR_GEP && guard++ < 16) {
+    IrInst *g = def_of[p.vreg];
+    IrOperand idx = ir_inst_arg(g, 1);
+    if (idx.kind == OP_IMM) off += idx.imm * g->gep_stride;
+    else has_off = false;
+    p = ir_inst_arg(g, 0);
+  }
+  *out_base = p;
+  *out_off = off;
+  *out_has_off = has_off;
+}
+
+static bool licm_no_alias(IrOperand b1, int64_t o1, bool h1, int w1, IrOperand b2, int64_t o2,
+                          bool h2, int w2, const bool *is_alloca_v, const bool *alloca_esc,
+                          int nv) {
+  if (op_same(b1, b2)) {
+    if (h1 && h2 && (o1 + w1 <= o2 || o2 + w2 <= o1)) return true;
+    return false;
+  }
+  bool a1 = (b1.kind == OP_VREG && b1.vreg >= 0 && b1.vreg < nv && is_alloca_v[b1.vreg]);
+  bool a2 = (b2.kind == OP_VREG && b2.vreg >= 0 && b2.vreg < nv && is_alloca_v[b2.vreg]);
+  if (a1 && a2) return b1.vreg != b2.vreg;
+  if (b1.kind == OP_GLOBAL && b2.kind == OP_GLOBAL) return !op_same(b1, b2);
+  if ((a1 && b2.kind == OP_GLOBAL) || (a2 && b1.kind == OP_GLOBAL)) return true;
+  if (a1 && !alloca_esc[b1.vreg]) return true;
+  if (a2 && !alloca_esc[b2.vreg]) return true;
+  return false;
+}
+
 static bool pass_licm_fn(IrFunc *fn, const StrMap *safe_calls, const StrMap *pure_calls) {
   if (!fn->blocks_head) return false;
   DomInfo dom;
@@ -132,11 +173,55 @@ static bool pass_licm_fn(IrFunc *fn, const StrMap *safe_calls, const StrMap *pur
   int nv = fn->next_vreg;
   bool any_changed = false;
 
+  IrInst **def_of = NULL;
+  bool *is_alloca_v = NULL;
+  bool *alloca_esc = NULL;
+
   for (int ti = 0; ti < dom.nrpo; ++ti) {
     IrBlock *tail = dom.rpo[ti];
     for (int si = 0; si < tail->nsuccs; ++si) {
       IrBlock *header = tail->succs[si];
       if (!dom_dominates(&dom, header->id, tail->id)) continue;
+
+      if (!def_of) {
+        def_of = (IrInst **)arena_alloc((size_t)(nv + 64) * sizeof(IrInst *));
+        is_alloca_v = (bool *)arena_alloc((size_t)(nv + 64) * sizeof(bool));
+        alloca_esc = (bool *)arena_alloc((size_t)(nv + 64) * sizeof(bool));
+        for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+          for (IrInst *in = bb->head; in; in = in->next) {
+            if (in->result >= 0 && in->result < nv) {
+              def_of[in->result] = in;
+              if (in->op == IR_ALLOCA) is_alloca_v[in->result] = true;
+            }
+          }
+        }
+        for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+          for (IrInst *in = bb->head; in; in = in->next) {
+            if (in->op == IR_GEP) continue;
+            for (int i = 0; i < in->nargs; ++i) {
+              IrOperand a = ir_inst_arg(in, i);
+              bool ok_ptr = (in->op == IR_LOAD && i == 0) || (in->op == IR_STORE && i == 1);
+              if (!ok_ptr && a.kind == OP_VREG && a.vreg >= 0 && a.vreg < nv) {
+                IrOperand base; int64_t dummy_o; bool dummy_h;
+                licm_decompose_ptr(a, def_of, nv, &base, &dummy_o, &dummy_h);
+                if (base.kind == OP_VREG && base.vreg >= 0 && base.vreg < nv && is_alloca_v[base.vreg])
+                  alloca_esc[base.vreg] = true;
+              }
+            }
+            if (in->op == IR_PHI) {
+              for (int i = 0; i < in->nphi; ++i) {
+                IrOperand a = in->phi_in[i].val;
+                if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < nv) {
+                  IrOperand base; int64_t dummy_o; bool dummy_h;
+                  licm_decompose_ptr(a, def_of, nv, &base, &dummy_o, &dummy_h);
+                  if (base.kind == OP_VREG && base.vreg >= 0 && base.vreg < nv && is_alloca_v[base.vreg])
+                    alloca_esc[base.vreg] = true;
+                }
+              }
+            }
+          }
+        }
+      }
 
       bool *in_loop = (bool *)arena_alloc((size_t)nb * sizeof(bool));
       int *q = (int *)arena_alloc((size_t)(nb + 1) * sizeof(int));
@@ -168,11 +253,27 @@ static bool pass_licm_fn(IrFunc *fn, const StrMap *safe_calls, const StrMap *pur
       if (out_preds != 1 || !preheader || !preheader->tail || preheader->tail->op != IR_BR) continue;
 
       bool *loop_def = (bool *)arena_alloc((size_t)(nv + 64) * sizeof(bool));
+      bool loop_clobber_call = false;
+      PtrVec loop_stores;
+      memset(&loop_stores, 0, sizeof(loop_stores));
       for (int ri = 0; ri < dom.nrpo; ++ri) {
         IrBlock *bb = dom.rpo[ri];
         if (!in_loop[bb->id]) continue;
         for (IrInst *in = bb->head; in; in = in->next) {
           if (in->result >= 0 && in->result < nv) loop_def[in->result] = true;
+          if (in->op == IR_VASTART || (in->op == IR_LOAD && in->mem_volatile))
+            loop_clobber_call = true;
+          if (in->op == IR_STORE) {
+            if (in->mem_volatile) loop_clobber_call = true;
+            else pvec_push(&loop_stores, in);
+          }
+          if (in->op == IR_CALL) {
+            if (in->indirect || !in->callee ||
+                (!strmap_has(safe_calls, in->callee) && !strmap_has(pure_calls, in->callee) &&
+                 !is_licm_readonly_libc(in->callee))) {
+              loop_clobber_call = true;
+            }
+          }
         }
       }
 
@@ -189,6 +290,25 @@ static bool pass_licm_fn(IrFunc *fn, const StrMap *safe_calls, const StrMap *pur
             if (in->op == IR_CALL && !in->indirect && in->ret2 == 0 && in->callee) {
               ok = strmap_has(safe_calls, in->callee) ||
                    (in == proven_call && strmap_has(pure_calls, in->callee));
+            }
+            if (in->op == IR_LOAD && bb == header && !in->mem_volatile && !loop_clobber_call) {
+              IrOperand lp = ir_inst_arg(in, 0);
+              if (!(lp.kind == OP_VREG && lp.vreg >= 0 && lp.vreg < nv && loop_def[lp.vreg])) {
+                IrOperand lb; int64_t lo; bool lh;
+                licm_decompose_ptr(lp, def_of, nv, &lb, &lo, &lh);
+                bool alias_free = true;
+                for (int si2 = 0; si2 < loop_stores.len; ++si2) {
+                  IrInst *st = (IrInst *)loop_stores.items[si2];
+                  IrOperand sb2; int64_t so; bool sh;
+                  licm_decompose_ptr(ir_inst_arg(st, 1), def_of, nv, &sb2, &so, &sh);
+                  if (!licm_no_alias(lb, lo, lh, in->mem_width, sb2, so, sh, st->mem_width,
+                                     is_alloca_v, alloca_esc, nv)) {
+                    alias_free = false;
+                    break;
+                  }
+                }
+                if (alias_free) ok = true;
+              }
             }
             if (ok && in->result >= 0) {
               bool inv = true;
@@ -965,16 +1085,17 @@ static bool run_fn_pass_step(IrModule *mod, const char *name, FnPassPtr fn_pass,
                              bool print_after_all, bool pass_stats, bool capture_snaps,
                              PtrVec *out_records) {
   if (is_pass_disabled(name)) return true;
-  size_t before = ir_count_module_insts(mod);
+  bool need_cnt = pass_stats || capture_snaps;
+  size_t before = need_cnt ? ir_count_module_insts(mod) : 0;
   bool changed = false;
   for (IrFunc *fn = mod->funcs_head; fn; fn = fn->next) {
     if (!fn->is_decl && fn_pass(fn)) changed = true;
   }
-  if (!ir_verify_module(mod)) {
+  if (changed && !ir_verify_module(mod)) {
     fprintf(stderr, "IR verification failed after pass '%s'\n", name);
     return false;
   }
-  size_t after = ir_count_module_insts(mod);
+  size_t after = need_cnt ? ir_count_module_insts(mod) : 0;
   if (print_after_all) {
     StrBuf sb;
     sb_init(&sb);
@@ -1006,22 +1127,26 @@ static bool run_mod_pass_step(IrModule *mod, const char *name, int kind, int arg
                               int arg3, bool print_after_all, bool pass_stats, bool capture_snaps,
                               PtrVec *out_records) {
   if (is_pass_disabled(name)) return true;
-  size_t before = ir_count_module_insts(mod);
+  bool need_cnt = pass_stats || capture_snaps;
+  size_t before = need_cnt ? ir_count_module_insts(mod) : 0;
   bool changed = false;
   if (kind == 1) {
     changed = pass_licm_module(mod);
   } else if (kind == 2) {
     changed = pass_inline(mod, arg1, arg2, arg3);
+    if (changed) pass_global_dce(mod, false);
   } else if (kind == 3) {
     for (IrFunc *fn = mod->funcs_head; fn; fn = fn->next) {
       if (!fn->is_decl && pass_loop_idiom(mod, fn)) changed = true;
     }
+  } else if (kind == 4) {
+    changed = pass_global_dce(mod, false);
   }
-  if (!ir_verify_module(mod)) {
+  if (changed && !ir_verify_module(mod)) {
     fprintf(stderr, "IR verification failed after pass '%s'\n", name);
     return false;
   }
-  size_t after = ir_count_module_insts(mod);
+  size_t after = need_cnt ? ir_count_module_insts(mod) : 0;
   if (print_after_all) {
     StrBuf sb;
     sb_init(&sb);
@@ -1126,6 +1251,8 @@ bool run_opt_pipeline(IrModule *mod, int opt_level, bool print_after_all, bool p
 }
 
 void run_post_ssa_passes(IrModule *mod, int opt_level) {
+  if (opt_level == 0) pass_global_dce(mod, true);
+  else pass_global_dce(mod, false);
   for (IrFunc *fn = mod->funcs_head; fn; fn = fn->next) {
     if (fn->is_decl) continue;
     pass_phi_elim(fn);

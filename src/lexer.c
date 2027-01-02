@@ -2,7 +2,13 @@
 
 bool tok_eq(const Token *t, const char *s) {
   if (!t || !t->str || !s) return false;
-  return strcmp(t->str, s) == 0;
+  const char *a = t->str;
+  if (a == s) return true;
+  if (a[0] != s[0]) return false;
+  if (a[0] == '\0') return true;
+  if (a[1] != s[1]) return false;
+  if (a[1] == '\0') return true;
+  return strcmp(a + 2, s + 2) == 0;
 }
 
 static bool is_ident1(unsigned char c) {

@@ -27,21 +27,25 @@ x86-64 or RV64 Assembly (.s) ──► Built-in Native ELF64 Writer (src/elf64_x
 
 ### 3-Stage Deterministic Bootstrap (`Stage 3 == Stage 4`)
 
-`cc98` is written in **16,823 lines of strict ISO C99** (`src/*.c`, `src/cc98.h`) with zero `C++`, `Flex`, `Bison`, `libm`, or GNU `as` dependencies:
-- **`make bootstrap`** (`./bootstrap.sh`): Compiles `Stage 1` from `src/*.c`, compiles `Stage 2` with `Stage 1`, self-compiles `Stage 3` with `Stage 2` (`-O2 --native-obj`, directly emitting native ELF64 `.o` files), and re-compiles `Stage 4` with `Stage 3` — verifying **100% bit-for-bit SHA-256 identity** across all 14 `.s` files, all 14 native ELF64 `.o` objects, and the linked `440 KB` `cc98` executable (`0.35s` single-process self-compile).
+`cc98` is written in **17,997 lines of strict ISO C99** (`src/*.c`, `src/cc98.h`) with zero `C++`, `Flex`, `Bison`, `libm`, or GNU `as` dependencies:
+- **`make bootstrap`** (`./bootstrap.sh`): Compiles `Stage 1` from `src/*.c`, compiles `Stage 2` with `Stage 1`, self-compiles `Stage 3` with `Stage 2` (`-O2 --native-obj`, directly emitting native ELF64 `.o` files), and re-compiles `Stage 4` with `Stage 3` — verifying **100% bit-for-bit SHA-256 identity** across all 14 `.s` files, all 14 native ELF64 `.o` objects, and the linked `392 KB` `cc98` executable.
 - **`make bootstrap-self`** (`./bootstrap.sh --seed=self`): Self-rebuilds and verifies `Stage 2 → Stage 3 == Stage 4` using `./cc98` itself without invoking any external C compiler (producing the exact same SHA-256 fixed point as `--seed=cc`).
 
 ### Recursive Self-Improvement (`rsi/`)
 
 Because `cc98` compiles its own source code directly to native ELF64 `.o` objects, every compiler improvement compounds on itself at `Stage 3`. The `rsi/` harness ([rsi/eval.py](rsi/eval.py) + [rsi/autotune.py](rsi/autotune.py)) enforces a 3-stage deterministic fixed-point gate (`Stage 3 == Stage 4` SHA-256), differential/ABI/external test gates, and hardware retired-instruction fitness (`perf stat -e instructions:u`):
 
-| Generation | Stage 3 `.text` | Static Insns | Self-Compile Retired Insns (`perf :u`) | Self-Compile Latency | Key Self-Improvement |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **Gen-0** | 548.3 KB | 127,972 | 5,191,064,974 | 417.7 ms | Baseline pure-C99 self-hosted Stage 3 |
-| **Gen-1** | 499.7 KB (-8.9%) | 115,061 | 3,802,147,757 (-26.8%) | 358.8 ms | Direct short-circuit `gen_branch` + boolean/cmp/GEP `InstCombine` |
-| **Gen-2** | 481.9 KB (-12.1%) | 112,273 | 3,671,924,845 (-29.3%) | — | Load CSE across pure calls + `xorl`/`movl`/`testq` + in-reg GEP/narrow mem |
-| **Gen-3** | 445.3 KB (-18.8%) | 112,435 | 3,731,521,325 (-28.1%) | — | Native ELF64 short-branch relaxation (`rel8`) + dominator `MemOpt` |
-| **Gen-4** | **406.8 KB (-25.8%)** | **101,848 (-20.4%)** | **3,493,917,468 (-32.7%)** | **351.0 ms (-16.0%)** | Precomputed relaxation index + evolutionary auto-tuned regalloc/inliner (`rsi/autotune.py`) |
+| Generation | Stage 3 `.text` | Static Insns | Self-Compile Retired Insns (`perf :u`) | Key Self-Improvement |
+| :--- | ---: | ---: | ---: | :--- |
+| **Gen-0** | 548.3 KB | 127,972 | 5,191,064,974 | Baseline pure-C99 self-hosted Stage 3 (`581 KB` binary) |
+| **Gen-1** | 499.7 KB (-8.9%) | 115,061 | 3,802,147,757 (-26.8%) | Direct short-circuit `gen_branch` + boolean/cmp/GEP `InstCombine` |
+| **Gen-2** | 481.9 KB (-12.1%) | 112,273 | 3,671,924,845 (-29.3%) | Load CSE across pure calls + `xorl`/`movl`/`testq` + in-reg GEP/narrow mem |
+| **Gen-3** | 445.3 KB (-18.8%) | 112,435 | 3,731,521,325 (-28.1%) | Native ELF64 short-branch relaxation (`rel8`) + dominator `MemOpt` |
+| **Gen-4** | 406.8 KB (-25.8%) | 101,848 | 3,493,917,468 (-32.7%) | Precomputed relaxation index + Wave-1 auto-tuned regalloc/inliner (`rsi/autotune.py`) |
+| **Gen-5** | 388.7 KB (-29.1%) | 97,691 | 3,407,459,416 (-34.4%) | x86-64 ISel GEP sinking, `disp(%rbp)`/mem-cmp/ALU fusion, and fused-vreg elision |
+| **Gen-6** | 396.0 KB (-27.8%) | 99,640 | 3,284,714,957 (-36.7%) | Zero-block `memset`/`memcpy`/`strlen`/`select` lowering, `GlobalDCE`, `Load-LICM`, fast `tok_eq` |
+| **Gen-7** | 365.9 KB (-33.3%) | 94,110 | 3,117,925,349 (-39.9%) | 16B 2-reg `IrOperand` + wide-store `SROA`, spill rematerialization, ABI hints, hash-cached `StrMap` |
+| **Gen-8** | **360.0 KB (-34.3%)** | **92,851 (-27.4%)** | **3,058,816,981 (-41.1%)** | 2-reg struct-return inlining + Wave-2 evolutionary auto-tuned `CALL_MULT=1` & inline budget |
 
 ## Requirements
 

@@ -550,6 +550,42 @@ static IrOperand gen_cond_bool(GenCtx *g, const AstNode *n) {
   return v;
 }
 
+static bool is_user_defined_func(const GenCtx *g, const char *name) {
+  for (const IrFunc *f = g->mod->funcs_head; f; f = f->next) {
+    if (!f->is_decl && (f->name == name || strcmp(f->name, name) == 0)) return true;
+  }
+  return false;
+}
+
+static bool extract_str_lit(const AstNode *e, const uint8_t **out_bytes, int *out_cstrlen) {
+  while (e && e->kind == ND_CAST && ty_is_ptr_like(e->ty)) e = e->lhs;
+  if (e && e->kind == ND_ADDR) e = e->lhs;
+  if (!e || (e->kind != ND_STR && e->kind != ND_VAR) || !e->obj || !e->obj->is_string_lit ||
+      !e->obj->init_buf || !e->obj->ty || e->obj->ty->kind != TY_ARRAY || !e->obj->ty->base ||
+      e->obj->ty->base->size != 1 || e->obj->ty->size < 1)
+    return false;
+  const uint8_t *b = e->obj->init_buf;
+  int max_n = e->obj->ty->size;
+  int len = 0;
+  while (len < max_n && b[len] != 0) len++;
+  if (len >= max_n) return false;
+  *out_bytes = b;
+  *out_cstrlen = len;
+  return true;
+}
+
+static bool extract_const_int(const AstNode *e, int64_t *out_val) {
+  while (e && e->kind == ND_CAST && ty_is_integer(e->ty) && e->lhs && ty_is_integer(e->lhs->ty) &&
+         e->ty->size >= 4) {
+    e = e->lhs;
+  }
+  if (e && e->kind == ND_NUM && ty_is_integer(e->ty)) {
+    *out_val = (int64_t)e->ival;
+    return true;
+  }
+  return false;
+}
+
 static void gen_branch(GenCtx *g, const AstNode *n, IrBlock *t_bb, IrBlock *f_bb) {
   if (!n) {
     emit_br(g, t_bb);
@@ -786,8 +822,100 @@ static IrOperand emit_builtin(GenCtx *g, BuiltinId bid, const AstNode *args) {
   return op_imm(0);
 }
 
+static bool try_emit_libc_builtin(GenCtx *g, const AstNode *n, IrOperand *out) {
+  if (!n->callee_name || is_user_defined_func(g, n->callee_name)) return false;
+  const char *cn = n->callee_name;
+  const AstNode *a0 = n->args;
+  const AstNode *a1 = a0 ? a0->next : NULL;
+  const AstNode *a2 = a1 ? a1->next : NULL;
+
+  /* 1. strlen("literal") -> compile-time constant */
+  if (strcmp(cn, "strlen") == 0 && a0 && !a1) {
+    const uint8_t *lit = NULL;
+    int len = 0;
+    if (extract_str_lit(a0, &lit, &len)) {
+      *out = op_imm(len);
+      return true;
+    }
+  }
+
+  /* 2. Zero-block strcmp(s, "") / strcmp("a", "b") */
+  if (strcmp(cn, "strcmp") == 0 && a0 && a1 && !a2) {
+    const uint8_t *lit0 = NULL, *lit1 = NULL;
+    int len0 = 0, len1 = 0;
+    bool s0 = extract_str_lit(a0, &lit0, &len0);
+    bool s1 = extract_str_lit(a1, &lit1, &len1);
+    if (s0 && s1) {
+      *out = op_imm(strcmp((const char *)lit0, (const char *)lit1));
+      return true;
+    }
+    if (s1 && len1 == 0) {
+      IrOperand p = gen_expr(g, a0);
+      *out = emit_load(g, p, 1, true, false, false);
+      return true;
+    }
+    if (s0 && len0 == 0) {
+      IrOperand p = gen_expr(g, a1);
+      IrOperand ch = emit_load(g, p, 1, true, false, false);
+      *out = emit_unop(g, IR_NEG, ch, false);
+      return true;
+    }
+  }
+
+  /* 3. Small constant-size memset / memcpy / memmove on x86-64 (unaligned-safe, unlocks SROA!) */
+  if (!g->rv64 && a0 && a1 && a2 && !a2->next) {
+    int64_t sz = -1;
+    if ((strcmp(cn, "memset") == 0 || strcmp(cn, "__builtin_memset") == 0) &&
+        extract_const_int(a2, &sz) && sz >= 0 && sz <= 32) {
+      int64_t cval = 0;
+      if (extract_const_int(a1, &cval)) {
+        IrOperand dst = gen_expr(g, a0);
+        uint64_t b = (uint8_t)cval;
+        uint64_t pat = b * 0x0101010101010101ULL;
+        int pos = 0;
+        static const int ws[4] = {8, 4, 2, 1};
+        for (int wi = 0; wi < 4; ++wi) {
+          int w = ws[wi];
+          while (sz - pos >= w) {
+            int64_t imm = (w == 8)   ? (int64_t)pat
+                          : (w == 4) ? (int64_t)(int32_t)(uint32_t)pat
+                          : (w == 2) ? (int64_t)(uint16_t)pat
+                                     : (int64_t)b;
+            emit_store(g, op_imm(imm), addr_at(g, dst, pos), w, false, false);
+            pos += w;
+          }
+        }
+        *out = dst;
+        return true;
+      }
+    }
+    if ((strcmp(cn, "memcpy") == 0 || strcmp(cn, "__builtin_memcpy") == 0 ||
+         strcmp(cn, "memmove") == 0 || strcmp(cn, "__builtin_memmove") == 0) &&
+        extract_const_int(a2, &sz) && (sz == 0 || sz == 1 || sz == 2 || sz == 4 || sz == 8 || sz == 16)) {
+      IrOperand dst = gen_expr(g, a0);
+      IrOperand src = gen_expr(g, a1);
+      if (sz == 16) {
+        IrOperand v0 = emit_load(g, src, 8, true, false, false);
+        IrOperand v1 = emit_load(g, addr_at(g, src, 8), 8, true, false, false);
+        emit_store(g, v0, dst, 8, false, false);
+        emit_store(g, v1, addr_at(g, dst, 8), 8, false, false);
+      } else if (sz > 0) {
+        IrOperand v0 = emit_load(g, src, (int)sz, true, false, false);
+        emit_store(g, v0, dst, (int)sz, false, false);
+      }
+      *out = dst;
+      return true;
+    }
+  }
+  return false;
+}
+
 static IrOperand gen_call(GenCtx *g, const AstNode *n) {
   bool indirect = (n->callee_name == NULL);
+  if (!indirect) {
+    IrOperand bi_res = op_none();
+    if (try_emit_libc_builtin(g, n, &bi_res)) return bi_res;
+  }
   IrOperand fn_ptr = indirect ? gen_expr(g, n->lhs) : op_none();
   const Type *fty = n->func_ty;
   const Type *ret_ty = n->ty ? n->ty : ty_int;
@@ -1101,6 +1229,28 @@ static IrOperand gen_expr(GenCtx *g, const AstNode *n) {
       return emit_load(g, slot, 8, false, false, false);
     }
     case ND_COND: {
+      /* Zero-block IR_SELECT lowering for non-trapping pure scalar/pointer ternary arms */
+      if (n->ty && n->ty->kind != TY_VOID && !ty_is_struct_like(n->ty) && !ty_is_flonum(n->ty)) {
+        const AstNode *tb = n->then_br, *eb = n->else_br;
+        while (tb && tb->kind == ND_CAST && !ty_is_flonum(tb->ty) && !ty_is_flonum(tb->lhs->ty))
+          tb = tb->lhs;
+        while (eb && eb->kind == ND_CAST && !ty_is_flonum(eb->ty) && !ty_is_flonum(eb->lhs->ty))
+          eb = eb->lhs;
+        bool t_pure = tb && ((tb->kind == ND_NUM && !ty_is_flonum(tb->ty)) || tb->kind == ND_STR ||
+                             (tb->kind == ND_ADDR && tb->lhs &&
+                              (tb->lhs->kind == ND_STR || tb->lhs->kind == ND_VAR)) ||
+                             (tb->kind == ND_VAR && tb->ty && !tb->ty->is_volatile));
+        bool e_pure = eb && ((eb->kind == ND_NUM && !ty_is_flonum(eb->ty)) || eb->kind == ND_STR ||
+                             (eb->kind == ND_ADDR && eb->lhs &&
+                              (eb->lhs->kind == ND_STR || eb->lhs->kind == ND_VAR)) ||
+                             (eb->kind == ND_VAR && eb->ty && !eb->ty->is_volatile));
+        if (t_pure && e_pure) {
+          IrOperand cv = gen_cond_bool(g, n->cond);
+          IrOperand tv = gen_expr(g, n->then_br);
+          IrOperand ev = gen_expr(g, n->else_br);
+          return emit_select(g, cv, tv, ev);
+        }
+      }
       IrBlock *t_bb = ir_create_block(g->fn, "cond.true");
       IrBlock *e_bb = ir_create_block(g->fn, "cond.false");
       IrBlock *end_bb = ir_create_block(g->fn, "cond.end");
@@ -1575,6 +1725,7 @@ static void lower_function(GenCtx *g, AstObj *fobj) {
   fn->ret2 = 0;
   fn->is_variadic = fty->is_variadic;
   fn->is_static = fobj->is_static;
+  fn->is_inline = fobj->is_inline;
   if (struct_ret && !rc.memory) {
     fn->ret_float = rc.sse[0];
     fn->ret2 = (rc.n == 2) ? (rc.sse[1] ? 2 : 1) : 0;

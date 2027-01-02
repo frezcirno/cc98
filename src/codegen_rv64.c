@@ -538,7 +538,7 @@ void emit_rv64_module(IrModule *mod, StrBuf *out, bool dump_ra, PtrVec *out_json
     RVCtx c;
     memset(&c, 0, sizeof(c));
     c.fn = fn;
-    c.ra = regalloc_run(fn, RV_NUM_CALLER, RV_NUM_CALLEE, 0);
+    c.ra = regalloc_run(fn, RV_NUM_CALLER, RV_NUM_CALLEE, 0, NULL, NULL);
     if (dump_ra) regalloc_dump(fn, &c.ra, k_rv_regs);
 
     for (int r = RV_NUM_CALLER; r < RV_NUM_ALL; ++r) {

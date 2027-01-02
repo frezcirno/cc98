@@ -781,7 +781,7 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
     return true;
   }
 
-  /* Standard ALU binary ops: addq, subq, andq, orq, xorq, cmpq, andl, xorl, andb, orb */
+  /* Standard ALU binary ops: add/sub/and/or/xor/cmp across 8/16/32/64-bit reg, imm, and mem */
   {
     int grp = -1;
     int width = 64;
@@ -791,10 +791,16 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
     else if (strcmp(mnem, "subq") == 0) grp = 5;
     else if (strcmp(mnem, "xorq") == 0) grp = 6;
     else if (strcmp(mnem, "cmpq") == 0) grp = 7;
+    else if (strcmp(mnem, "addl") == 0) { grp = 0; width = 32; }
+    else if (strcmp(mnem, "orl") == 0) { grp = 1; width = 32; }
     else if (strcmp(mnem, "andl") == 0) { grp = 4; width = 32; }
+    else if (strcmp(mnem, "subl") == 0) { grp = 5; width = 32; }
     else if (strcmp(mnem, "xorl") == 0) { grp = 6; width = 32; }
+    else if (strcmp(mnem, "cmpl") == 0) { grp = 7; width = 32; }
+    else if (strcmp(mnem, "cmpw") == 0) { grp = 7; width = 16; }
     else if (strcmp(mnem, "orb") == 0) { grp = 1; width = 8; }
     else if (strcmp(mnem, "andb") == 0) { grp = 4; width = 8; }
+    else if (strcmp(mnem, "cmpb") == 0) { grp = 7; width = 8; }
 
     if (grp >= 0 && dst->kind == OPND_REG) {
       if (src->kind == OPND_IMM && width >= 32) {
@@ -811,11 +817,57 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
         return true;
       }
       if (src->kind == OPND_REG) {
+        if (width == 16) bb_put1(b, 0x66);
         bool f8 = (width == 8 && (src->needs_rex8 || dst->needs_rex8));
         emit_rex(b, width == 64, src->reg, 0, dst->reg, f8);
         uint8_t op = (uint8_t)((grp << 3) | (width == 8 ? 0 : 1));
         bb_put1(b, op);
         emit_modrm_rr(b, src->reg, dst->reg);
+        return true;
+      }
+      if (src->kind == OPND_MEM) {
+        if (width == 16) bb_put1(b, 0x66);
+        bool f8 = (width == 8 && dst->needs_rex8);
+        emit_rex(b, width == 64, dst->reg, src->idx_reg >= 0 ? src->idx_reg : 0,
+                 src->base_reg >= 0 ? src->base_reg : 0, f8);
+        uint8_t op = (uint8_t)((grp << 3) | (width == 8 ? 2 : 3));
+        bb_put1(b, op);
+        emit_modrm_mem(ctx, b, dst->reg, src, 0);
+        return true;
+      }
+    }
+    if (grp >= 0 && dst->kind == OPND_MEM) {
+      if (src->kind == OPND_IMM) {
+        if (width == 16) bb_put1(b, 0x66);
+        emit_rex(b, width == 64, 0, dst->idx_reg >= 0 ? dst->idx_reg : 0,
+                 dst->base_reg >= 0 ? dst->base_reg : 0, false);
+        if (width == 8) {
+          bb_put1(b, 0x80);
+          emit_modrm_mem(ctx, b, grp, dst, 1);
+          bb_put1(b, (uint8_t)src->imm);
+        } else if (fits_s8(src->imm)) {
+          bb_put1(b, 0x83);
+          emit_modrm_mem(ctx, b, grp, dst, 1);
+          bb_put1(b, (uint8_t)(int8_t)src->imm);
+        } else if (width == 16) {
+          bb_put1(b, 0x81);
+          emit_modrm_mem(ctx, b, grp, dst, 2);
+          bb_put2(b, (uint16_t)src->imm);
+        } else {
+          bb_put1(b, 0x81);
+          emit_modrm_mem(ctx, b, grp, dst, 4);
+          bb_put4(b, (uint32_t)(int32_t)src->imm);
+        }
+        return true;
+      }
+      if (src->kind == OPND_REG) {
+        if (width == 16) bb_put1(b, 0x66);
+        bool f8 = (width == 8 && src->needs_rex8);
+        emit_rex(b, width == 64, src->reg, dst->idx_reg >= 0 ? dst->idx_reg : 0,
+                 dst->base_reg >= 0 ? dst->base_reg : 0, f8);
+        uint8_t op = (uint8_t)((grp << 3) | (width == 8 ? 0 : 1));
+        bb_put1(b, op);
+        emit_modrm_mem(ctx, b, src->reg, dst, 0);
         return true;
       }
     }

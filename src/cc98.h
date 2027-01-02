@@ -97,6 +97,7 @@ void ivec_push(IntVec *v, int64_t val);
 struct StrMapEntry {
   const char *key; /* NULL = empty, (const char*)-1 = tombstone */
   void *val;
+  uint64_t hash;
 };
 
 struct StrMap {
@@ -116,12 +117,12 @@ void diag_error_at(const char *file, int line, const char *fmt, ...);
 void diag_error_tok(const Token *tok, const char *fmt, ...);
 
 /* Auto-tunable compiler heuristics & pass schedule defaults (RSI Gen-4) */
-#define CC98_DEF_INLINE_O2     16
+#define CC98_DEF_INLINE_O2     10
 #define CC98_DEF_INLINE_O3     64
-#define CC98_DEF_INLINE_BUDGET 4
-#define CC98_DEF_IFCONV_MAX    2
+#define CC98_DEF_INLINE_BUDGET 3
+#define CC98_DEF_IFCONV_MAX    1
 #define CC98_DEF_LOOP_SHIFT    1
-#define CC98_DEF_CALL_MULT     2
+#define CC98_DEF_CALL_MULT     1
 #define CC98_DEF_SCORE_MODE    2
 #define CC98_DEF_TRE_O2        0
 #define CC98_DEF_EARLY_SCCP    0
@@ -459,6 +460,7 @@ struct AstObj {
   bool is_function;
   bool is_definition;
   bool is_static;
+  bool is_inline;
   bool is_extern;
   bool is_string_lit;
   int align;
@@ -562,8 +564,10 @@ typedef enum {
 struct IrOperand {
   IrOpKind kind;
   int vreg;
-  int64_t imm;
-  const char *global_name;
+  union {
+    int64_t imm;
+    const char *global_name;
+  };
 };
 
 struct PhiIn {
@@ -654,6 +658,7 @@ struct IrFunc {
   bool is_decl;
   bool is_variadic;
   bool is_static;
+  bool is_inline;
 
   IrParam *params;
   int nparams;
@@ -705,6 +710,7 @@ struct IrModule {
   IrString *strings_tail;
   IrFunc *funcs_head;
   IrFunc *funcs_tail;
+  StrMap func_map;
 };
 
 struct PassRec {
@@ -786,7 +792,8 @@ struct RegAlloc {
   int nintervals;
 };
 
-RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp);
+RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp, const bool *skip_vreg,
+                      const bool *is_remat);
 void regalloc_dump(const IrFunc *fn, const RegAlloc *ra, const char *const *reg_names);
 uint32_t regalloc_call_mask(const RegAlloc *ra, const IrInst *call_inst);
 

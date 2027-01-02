@@ -59,7 +59,8 @@ static int ctz32_u(uint32_t x) {
   return n;
 }
 
-RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp) {
+RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp, const bool *skip_vreg,
+                      const bool *is_remat) {
   RegAlloc res;
   memset(&res, 0, sizeof(res));
   int nv = fn->next_vreg;
@@ -75,6 +76,11 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp) {
   int *bb_start = (int *)arena_alloc((size_t)nblocks * sizeof(int));
   int *bb_end = (int *)arena_alloc((size_t)nblocks * sizeof(int));
   bool *is_alloca = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  if (skip_vreg) {
+    for (int v = 0; v < nv; ++v) {
+      if (skip_vreg[v]) is_alloca[v] = true;
+    }
+  }
 
   int cur_pos = 0;
   int bi = 0;
@@ -147,11 +153,23 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp) {
     ranges[v].hint = -1;
     ranges[v].fp_kinds = 3u;
   }
+  int *abi_hint = (int *)arena_alloc((size_t)nv * sizeof(int));
+  for (int v = 0; v < nv; ++v) abi_hint[v] = -1;
+  int gp_p = 0;
   for (int i = 0; i < fn->nparams; ++i) {
-    int pv = fn->params[i].vreg;
-    if (pv >= 0 && pv < nv) {
+    const IrParam *p = &fn->params[i];
+    int pv = p->vreg;
+    if (pv >= 0 && pv < nv && !is_alloca[pv]) {
       range_add_span(&ranges[pv], 0, 0);
       ranges[pv].fp_kinds = 0u;
+    }
+    if (p->on_stack || p->is_float) continue;
+    int gi = gp_p++;
+    if (num_caller == 6 && num_callee == 5 && pv >= 0 && pv < nv) {
+      if (gi == 0) abi_hint[pv] = 5;      /* %rdi */
+      else if (gi == 1) abi_hint[pv] = 4; /* %rsi */
+      else if (gi == 4) abi_hint[pv] = 2; /* %r8  */
+      else if (gi == 5) abi_hint[pv] = 3; /* %r9  */
     }
   }
 
@@ -304,6 +322,7 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp) {
     else if (tune->score_mode == 2) sc = (ref * ref) / (len + 8.0);
     else if (tune->score_mode == 3) sc = (ref * ref * ref) / len;
     else if (tune->score_mode == 4) sc = ref;
+    if (is_remat && is_remat[v]) sc *= 0.25;
     scores[v] = sc;
     ranges[v].iv.spill_cost = scores[v];
     order[norder++] = v;
@@ -353,14 +372,17 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp) {
     }
     if (free_m & fp_mask) free_m &= fp_mask;
     if (r->iv.crosses_call) {
-      if ((free_m & ~caller_mask) || r->references <= r->call_cost) free_m &= ~caller_mask;
+      if ((free_m & ~caller_mask) || (is_remat && is_remat[v]) || r->references <= r->call_cost)
+        free_m &= ~caller_mask;
     }
     if (!free_m) {
       res.is_spilled[v] = true;
       continue;
     }
     int reg = ctz32_u(free_m);
-    if (r->hint >= 0 && r->hint < nv && res.reg_of[r->hint] >= 0) {
+    if (abi_hint[v] >= 0 && (free_m & (1u << abi_hint[v]))) {
+      reg = abi_hint[v];
+    } else if (r->hint >= 0 && r->hint < nv && res.reg_of[r->hint] >= 0) {
       int hr = res.reg_of[r->hint];
       if (free_m & (1u << hr)) reg = hr;
     }
