@@ -82,7 +82,9 @@ class Mem2RegPass : public Pass {
     DomTree dom;
     dom.build(fn);
 
-    // 3. Collect defining blocks for each promotable alloca
+    // 3. Seed live-in sets from loads that precede the first local store.
+    // A block can be both a definition and a live-in block (e.g. ++x).
+    std::unordered_map<int, std::unordered_set<ir::BasicBlock*>> liveIn;
     std::unordered_map<int, std::unordered_set<ir::BasicBlock*>> defBlocks;
     for (auto& bb : fn.blocks) {
       if (!dom.isReachable(bb.get())) continue;
@@ -90,6 +92,11 @@ class Mem2RegPass : public Pass {
         if (inst->op == ir::Opcode::Store && inst->args[1].isVReg() &&
             promotable.count(inst->args[1].vreg)) {
           defBlocks[inst->args[1].vreg].insert(bb.get());
+        } else if (inst->op == ir::Opcode::Load && inst->args[0].isVReg()) {
+          int id = inst->args[0].vreg;
+          if (promotable.count(id) && !defBlocks[id].count(bb.get())) {
+            liveIn[id].insert(bb.get());
+          }
         }
       }
     }
@@ -98,15 +105,31 @@ class Mem2RegPass : public Pass {
     // Map: phi Inst* -> which alloca vreg it represents
     std::unordered_map<ir::Inst*, int> phiToAlloca;
     for (int allocaId : promotable) {
+      // Work backwards until a definition kills the incoming value.
+      // Defining blocks that also read the old value are already seeds.
+      auto& live = liveIn[allocaId];
+      auto& defs = defBlocks[allocaId];
+      if (live.empty() || defs.empty()) continue;
+      std::vector<ir::BasicBlock*> pending(live.begin(), live.end());
+      while (!pending.empty()) {
+        ir::BasicBlock* b = pending.back();
+        pending.pop_back();
+        for (ir::BasicBlock* pred : b->preds) {
+          if (dom.isReachable(pred) && !defs.count(pred) && live.insert(pred).second) {
+            pending.push_back(pred);
+          }
+        }
+      }
+
       std::unordered_set<ir::BasicBlock*> hasPhi;
       std::queue<ir::BasicBlock*> worklist;
-      for (ir::BasicBlock* db : defBlocks[allocaId]) worklist.push(db);
+      for (ir::BasicBlock* db : defs) worklist.push(db);
 
       while (!worklist.empty()) {
         ir::BasicBlock* x = worklist.front();
         worklist.pop();
         for (ir::BasicBlock* y : dom.df[x]) {
-          if (hasPhi.insert(y).second) {
+          if (live.count(y) && hasPhi.insert(y).second) {
             auto phi = std::make_unique<ir::Inst>();
             phi->op = ir::Opcode::Phi;
             phi->type = ir::IRType::I64;
@@ -114,7 +137,7 @@ class Mem2RegPass : public Pass {
             ir::Inst* raw = phi.get();
             y->insts.insert(y->insts.begin(), std::move(phi));
             phiToAlloca[raw] = allocaId;
-            if (!defBlocks[allocaId].count(y)) {
+            if (!defs.count(y)) {
               worklist.push(y);
             }
           }
