@@ -168,5 +168,22 @@
     "gcc_ref_dyn_insns": 2326879035,
     "gcc_ref_cycles": 2785734672,
     "gcc_ref_wall_ms": 936.81
+  },
+  {
+    "gen": "Gen-10",
+    "desc": "Cross-block GEP sink & 8B load SROA, cold-call RA, call-site inliner & loop trace layout, demanded-32b/idivl & SSE2 int32 vec",
+    "boot_opt": "-O2",
+    "sha256": "8c516c1a68521e4669d349f546192b68a92d5914ce0d136e245204f029f29f4e",
+    "src_loc": 21136,
+    "text_bytes": 427627,
+    "obj_bytes": 714888,
+    "static_insns": 101042,
+    "self_dyn_insns": 4338744922,
+    "self_cycles": 2544758880,
+    "self_wall_ms": 586.69,
+    "gcc_ref_text_bytes": 387534,
+    "gcc_ref_dyn_insns": 3220164437,
+    "gcc_ref_cycles": 2146794708,
+    "gcc_ref_wall_ms": 484.57
   }
 ]

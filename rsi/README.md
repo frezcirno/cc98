@@ -13,7 +13,7 @@
    - Tunes `TuneConfig` (`CC98_TUNE_*` / `CC98_DEF_*` in `src/cc98.h`) via coordinate descent followed by multi-knob evolutionary mutations, evaluating each candidate $\theta$ at its **true self-compiled operating point** (compiling `cand_cc` under policy $\theta$, then measuring `cand_cc` self-compiling `src/*.c` under policy $\theta$).
    - Minimizes composite loss $J(\theta) = 0.85 \cdot \frac{I(\theta)}{I(\theta_0)} + 0.15 \cdot \frac{S(\theta)}{S(\theta_0)}$, logging all trials in [autotune_log.json](autotune_log.json) and patching winning defaults back into `src/cc98.h` (`--apply`).
 
-## Multi-Generation Lineage (`Gen-0` → `Gen-9`)
+## Multi-Generation Lineage (`Gen-0` → `Gen-10`)
 
 | Generation | `.text` (KB) | Static Insns | Dynamic Insns (`perf :u`) | vs `Gen-0` Insns | vs `gcc -O2` Insns | Summary |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -26,7 +26,8 @@
 | **Gen-6** | 396.0 KB | 99,640 | 3,284,714,957 | -36.7% | 1.64x | Zero-block `memset`/`memcpy`/`strlen`/`select` lowering, `GlobalDCE`, header `Load-LICM`, and fast `tok_eq` |
 | **Gen-7** | 365.9 KB | 94,110 | 3,117,925,349 | -39.9% | 1.62x | 16B 2-reg `IrOperand` + wide-store `SROA`, spill rematerialization, ABI param hints, and hash-cached `StrMap`/`func_map` |
 | **Gen-8** | 360.0 KB | 92,851 | 3,058,816,981 | -41.1% | 1.61x | 2-reg struct-return inlining + Wave-2 evolutionary auto-tuned `CALL_MULT=1` & inline budget |
-| **Gen-9** | **370.7 KB** (`1.08x` gcc) | **95,305** | **3,490,674,171** | **-32.8%** | **1.50x** | Greatest-fixpoint narrow bit-width pruning & `sext`/`zext` fusion, 64-bit magic `div`/`rem`, direct param/ret & post-SSA loop/jump opt |
+| **Gen-9** | 370.7 KB | 95,305 | 3,490,674,171 | -32.8% | 1.50x | Greatest-fixpoint narrow bit-width pruning & `sext`/`zext` fusion, 64-bit magic `div`/`rem`, direct param/ret & post-SSA loop/jump opt |
+| **Gen-10** | **417.6 KB** (`1.10x` gcc) | **101,042** | **4,338,744,922** | **-16.4%** | **1.35x** | Cross-block GEP sink & 8B load `SROA`, cold-call RA, call-site inliner & loop trace layout, demanded-32b/`idivl` & baseline SSE2 `int32` vectorization |
 
 ## Usage
 

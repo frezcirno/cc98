@@ -538,7 +538,18 @@ typedef enum {
   IR_CALLRET2,
   IR_VASTART,
   IR_PHI,
-  IR_COPY
+  IR_COPY,
+  IR_VZERO128,
+  IR_VBCAST32,
+  IR_VLOAD128,
+  IR_VSTORE128,
+  IR_VADD32,
+  IR_VSUB32,
+  IR_VMUL32,
+  IR_VPAND128,
+  IR_VPOR128,
+  IR_VPXOR128,
+  IR_VPSLLD_IMM
 } IrOp;
 
 typedef enum {
@@ -711,7 +722,10 @@ struct IrModule {
   IrFunc *funcs_head;
   IrFunc *funcs_tail;
   StrMap func_map;
+  bool is_rv64;
 };
+
+bool ir_op_is_vec(IrOp op);
 
 struct PassRec {
   const char *name;

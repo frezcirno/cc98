@@ -489,6 +489,17 @@ static void rv_emit_inst(RVCtx *c, const IrInst *in, const IrBlock *next_bb, Str
       break;
     }
     case IR_PHI:
+    case IR_VZERO128:
+    case IR_VBCAST32:
+    case IR_VLOAD128:
+    case IR_VSTORE128:
+    case IR_VADD32:
+    case IR_VSUB32:
+    case IR_VMUL32:
+    case IR_VPAND128:
+    case IR_VPOR128:
+    case IR_VPXOR128:
+    case IR_VPSLLD_IMM:
       break;
   }
 }

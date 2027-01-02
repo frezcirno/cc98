@@ -469,6 +469,7 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
     if (strcmp(mnem, "ret") == 0) { bb_put1(b, 0xc3); return true; }
     if (strcmp(mnem, "leave") == 0) { bb_put1(b, 0xc9); return true; }
     if (strcmp(mnem, "cqto") == 0) { bb_put1(b, 0x48); bb_put1(b, 0x99); return true; }
+    if (strcmp(mnem, "cltd") == 0) { bb_put1(b, 0x99); return true; }
     if (strcmp(mnem, "nop") == 0) { bb_put1(b, 0x90); return true; }
     return false;
   }
@@ -484,6 +485,13 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
     if (strcmp(mnem, "popq") == 0 && a->kind == OPND_REG) {
       if (a->reg >= 8) bb_put1(b, 0x41);
       bb_put1(b, (uint8_t)(0x58 + (a->reg & 7)));
+      return true;
+    }
+    if ((strcmp(mnem, "idivl") == 0 || strcmp(mnem, "divl") == 0) && a->kind == OPND_REG) {
+      int subop = strcmp(mnem, "divl") == 0 ? 6 : 7;
+      emit_rex(b, false, 0, 0, a->reg, false);
+      bb_put1(b, 0xf7);
+      emit_modrm_rr(b, subop, a->reg);
       return true;
     }
     if ((strcmp(mnem, "negq") == 0 || strcmp(mnem, "notq") == 0 || strcmp(mnem, "mulq") == 0 ||
@@ -570,6 +578,24 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
       bb_put4(b, (uint32_t)(int32_t)ops[0].imm);
     }
     return true;
+  }
+  if (nops == 3) {
+    /* pshufd $imm8, xmm/m128, xmm */
+    if (strcmp(mnem, "pshufd") == 0 && ops[0].kind == OPND_IMM &&
+        (ops[1].kind == OPND_XMM || ops[1].kind == OPND_MEM) && ops[2].kind == OPND_XMM) {
+      bb_put1(b, 0x66);
+      int r = ops[2].reg;
+      int idx = (ops[1].kind == OPND_MEM && ops[1].idx_reg >= 0) ? ops[1].idx_reg : 0;
+      int rm = (ops[1].kind == OPND_MEM) ? (ops[1].base_reg >= 0 ? ops[1].base_reg : 0) : ops[1].reg;
+      emit_rex(b, false, r, idx, rm, false);
+      bb_put1(b, 0x0f);
+      bb_put1(b, 0x70);
+      if (ops[1].kind == OPND_MEM) emit_modrm_mem(ctx, b, r, &ops[1], 1);
+      else emit_modrm_rr(b, r, ops[1].reg);
+      bb_put1(b, (uint8_t)(ops[0].imm & 0xff));
+      return true;
+    }
+    return false;
   }
   if (nops != 2) return false;
 
@@ -901,9 +927,10 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
     }
   }
 
-  /* testq reg, reg */
-  if (strcmp(mnem, "testq") == 0 && src->kind == OPND_REG && dst->kind == OPND_REG) {
-    emit_rex(b, true, src->reg, 0, dst->reg, false);
+  /* testq / testl reg, reg */
+  if ((strcmp(mnem, "testq") == 0 || strcmp(mnem, "testl") == 0) && src->kind == OPND_REG &&
+      dst->kind == OPND_REG) {
+    emit_rex(b, mnem[4] == 'q', src->reg, 0, dst->reg, false);
     bb_put1(b, 0x85);
     emit_modrm_rr(b, src->reg, dst->reg);
     return true;
@@ -945,7 +972,7 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
     return true;
   }
 
-  /* SSE / SSE2 scalar FP instructions */
+  /* SSE / SSE2 scalar FP & 128-bit integer vector instructions */
   if (strcmp(mnem, "movsd") == 0 || strcmp(mnem, "movss") == 0) {
     uint8_t pf = strcmp(mnem, "movsd") == 0 ? 0xf2 : 0xf3;
     if ((src->kind == OPND_XMM || src->kind == OPND_MEM) && dst->kind == OPND_XMM) {
@@ -957,6 +984,22 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
       emit_rex(b, false, src->reg, dst->idx_reg >= 0 ? dst->idx_reg : 0,
                dst->base_reg >= 0 ? dst->base_reg : 0, false);
       bb_put1(b, 0x0f); bb_put1(b, 0x11);
+      emit_modrm_mem(ctx, b, src->reg, dst, 0);
+      return true;
+    }
+    return false;
+  }
+  if (strcmp(mnem, "movdqu") == 0 || strcmp(mnem, "movdqa") == 0) {
+    uint8_t pf = strcmp(mnem, "movdqu") == 0 ? 0xf3 : 0x66;
+    if ((src->kind == OPND_XMM || src->kind == OPND_MEM) && dst->kind == OPND_XMM) {
+      emit_sse_op(ctx, b, pf, 0x6f, src, dst, false);
+      return true;
+    }
+    if (src->kind == OPND_XMM && dst->kind == OPND_MEM) {
+      bb_put1(b, pf);
+      emit_rex(b, false, src->reg, dst->idx_reg >= 0 ? dst->idx_reg : 0,
+               dst->base_reg >= 0 ? dst->base_reg : 0, false);
+      bb_put1(b, 0x0f); bb_put1(b, 0x7f);
       emit_modrm_mem(ctx, b, src->reg, dst, 0);
       return true;
     }
@@ -977,6 +1020,31 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
     if (strcmp(mnem, "ucomisd") == 0) { emit_sse_op(ctx, b, 0x66, 0x2e, src, dst, false); return true; }
     if (strcmp(mnem, "cvtss2sd") == 0) { emit_sse_op(ctx, b, 0xf3, 0x5a, src, dst, false); return true; }
     if (strcmp(mnem, "cvtsd2ss") == 0) { emit_sse_op(ctx, b, 0xf2, 0x5a, src, dst, false); return true; }
+    if (strcmp(mnem, "pxor") == 0) { emit_sse_op(ctx, b, 0x66, 0xef, src, dst, false); return true; }
+    if (strcmp(mnem, "por") == 0) { emit_sse_op(ctx, b, 0x66, 0xeb, src, dst, false); return true; }
+    if (strcmp(mnem, "pand") == 0) { emit_sse_op(ctx, b, 0x66, 0xdb, src, dst, false); return true; }
+    if (strcmp(mnem, "paddd") == 0) { emit_sse_op(ctx, b, 0x66, 0xfe, src, dst, false); return true; }
+    if (strcmp(mnem, "psubd") == 0) { emit_sse_op(ctx, b, 0x66, 0xfa, src, dst, false); return true; }
+    if (strcmp(mnem, "pmuludq") == 0) { emit_sse_op(ctx, b, 0x66, 0xf4, src, dst, false); return true; }
+    if (strcmp(mnem, "punpckldq") == 0) { emit_sse_op(ctx, b, 0x66, 0x62, src, dst, false); return true; }
+  }
+  if (src->kind == OPND_IMM && dst->kind == OPND_XMM) {
+    if (strcmp(mnem, "psrlq") == 0) {
+      bb_put1(b, 0x66);
+      emit_rex(b, false, 0, 0, dst->reg, false);
+      bb_put1(b, 0x0f); bb_put1(b, 0x73);
+      emit_modrm_rr(b, 2, dst->reg);
+      bb_put1(b, (uint8_t)(src->imm & 0xff));
+      return true;
+    }
+    if (strcmp(mnem, "pslld") == 0) {
+      bb_put1(b, 0x66);
+      emit_rex(b, false, 0, 0, dst->reg, false);
+      bb_put1(b, 0x0f); bb_put1(b, 0x72);
+      emit_modrm_rr(b, 6, dst->reg);
+      bb_put1(b, (uint8_t)(src->imm & 0xff));
+      return true;
+    }
   }
   if (strcmp(mnem, "cvtsi2sdq") == 0 && src->kind == OPND_REG && dst->kind == OPND_XMM) {
     emit_sse_op(ctx, b, 0xf2, 0x2a, src, dst, true);

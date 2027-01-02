@@ -326,6 +326,33 @@ static bool pass_licm_fn(IrFunc *fn, const StrMap *safe_calls, const StrMap *pur
                 ir_insert_before(preheader, preheader->tail, in);
                 hoisted = true;
                 any_changed = true;
+              } else if (in->op == IR_GEP && in->args[0].kind == OP_VREG &&
+                         in->args[0].vreg >= 0 && in->args[0].vreg < nv &&
+                         loop_def[in->args[0].vreg] &&
+                         !(in->args[1].kind == OP_VREG && in->args[1].vreg >= 0 &&
+                           in->args[1].vreg < nv && loop_def[in->args[1].vreg])) {
+                /* 2D strided GEP reassociation: `gep(gep(inv_base, var_idx, s1), inv_idx, s2)`
+                 * -> hoist `col = gep(inv_base, inv_idx, s2)` to preheader, keep `gep(col, var_idx, s1)` */
+                IrInst *g1 = def_of[in->args[0].vreg];
+                if (g1 && g1->op == IR_GEP &&
+                    !(g1->args[0].kind == OP_VREG && g1->args[0].vreg >= 0 &&
+                      g1->args[0].vreg < nv && loop_def[g1->args[0].vreg]) &&
+                    (g1->args[1].kind == OP_VREG && g1->args[1].vreg >= 0 &&
+                     g1->args[1].vreg < nv && loop_def[g1->args[1].vreg])) {
+                  IrInst *col = ir_inst_new(IR_GEP);
+                  col->type = IRT_PTR;
+                  col->result = ir_alloc_vreg(fn);
+                  col->nargs = 2;
+                  col->args[0] = g1->args[0];
+                  col->args[1] = in->args[1];
+                  col->gep_stride = in->gep_stride;
+                  ir_insert_before(preheader, preheader->tail, col);
+                  in->args[0] = op_vreg(col->result);
+                  in->args[1] = g1->args[1];
+                  in->gep_stride = g1->gep_stride;
+                  hoisted = true;
+                  any_changed = true;
+                }
               }
             }
             in = nxt;
@@ -844,7 +871,7 @@ static bool pass_loop_unroll(IrFunc *fn) {
         } else {
           if (in->op == IR_CALL || in->op == IR_CALLRET2 || in->op == IR_ALLOCA ||
               in->op == IR_DYNALLOCA || in->op == IR_VASTART || ir_inst_is_term(in->op) ||
-              nbody >= 16) {
+              nbody >= 20) {
             ok = false;
             break;
           }
@@ -858,20 +885,18 @@ static bool pass_loop_unroll(IrFunc *fn) {
     }
     if (!ok || nphis == 0 || nbody == 0) continue;
 
-    /* Check outside uses only occur in exit_bb Phis (and never cmp->result) */
+    /* Ensure cmp->result is never used anywhere other than term */
     for (IrBlock *ob = fn->blocks_head; ob && ok; ob = ob->next) {
       if (ob == L) continue;
       for (IrInst *in = ob->head; in && ok; in = in->next) {
         for (int i = 0; i < in->nargs; ++i) {
           IrOperand a = ir_inst_arg(in, i);
-          if (a.kind == OP_VREG && a.vreg < orig_nv && def_in_L[a.vreg]) ok = false;
+          if (a.kind == OP_VREG && a.vreg == cmp->result) ok = false;
         }
         if (in->op == IR_PHI) {
           for (int i = 0; i < in->nphi; ++i) {
             IrOperand a = in->phi_in[i].val;
-            if (a.kind == OP_VREG && a.vreg < orig_nv && def_in_L[a.vreg]) {
-              if (ob != exit_bb || in->phi_in[i].block != L || a.vreg == cmp->result) ok = false;
-            }
+            if (a.kind == OP_VREG && a.vreg == cmp->result) ok = false;
           }
         }
       }
@@ -1019,10 +1044,19 @@ static bool pass_loop_unroll(IrFunc *fn) {
       env_v = nx_v;
     }
 
-    for (IrInst *ep = exit_bb->head; ep && ep->op == IR_PHI; ep = ep->next) {
-      for (int k = 0; k < ep->nphi; ++k) {
-        if (ep->phi_in[k].block == L) {
-          ep->phi_in[k].val = remap_unroll_op(ep->phi_in[k].val, last_m, last_v, map_cap);
+    /* Remap all uses of vregs defined in L across all outside blocks to final unrolled iteration */
+    for (IrBlock *ob = fn->blocks_head; ob; ob = ob->next) {
+      if (ob == L) continue;
+      for (IrInst *in = ob->head; in; in = in->next) {
+        for (int i = 0; i < in->nargs; ++i) {
+          IrOperand a = ir_inst_arg(in, i);
+          IrOperand na = remap_unroll_op(a, last_m, last_v, map_cap);
+          if (!op_same(a, na)) ir_inst_set_arg(in, i, na);
+        }
+        if (in->op == IR_PHI) {
+          for (int k = 0; k < in->nphi; ++k) {
+            in->phi_in[k].val = remap_unroll_op(in->phi_in[k].val, last_m, last_v, map_cap);
+          }
         }
       }
     }
@@ -1047,6 +1081,621 @@ static bool pass_loop_unroll(IrFunc *fn) {
     }
     any_changed = true;
   }
+  return any_changed;
+}
+
+/* =========================================================================
+ * 3b. Baseline SSE2 4-Lane int32 Auto-Vectorizer (2D Outer-j Reduction & 1D Loops)
+ * ========================================================================= */
+static void vec_collect_alias_info(IrFunc *fn, int nv, IrInst **def_of, bool *is_alloca_v,
+                                   bool *alloca_esc) {
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      if (in->result >= 0 && in->result < nv) {
+        def_of[in->result] = in;
+        if (in->op == IR_ALLOCA) is_alloca_v[in->result] = true;
+      }
+    }
+  }
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      if (in->op == IR_GEP) continue;
+      for (int i = 0; i < in->nargs; ++i) {
+        IrOperand a = ir_inst_arg(in, i);
+        bool ok_ptr = ((in->op == IR_LOAD || in->op == IR_VLOAD128) && i == 0) ||
+                      ((in->op == IR_STORE || in->op == IR_VSTORE128) && i == 1);
+        if (!ok_ptr && a.kind == OP_VREG && a.vreg >= 0 && a.vreg < nv) {
+          IrOperand base;
+          int64_t dummy_o;
+          bool dummy_h;
+          licm_decompose_ptr(a, def_of, nv, &base, &dummy_o, &dummy_h);
+          if (base.kind == OP_VREG && base.vreg >= 0 && base.vreg < nv && is_alloca_v[base.vreg])
+            alloca_esc[base.vreg] = true;
+        }
+      }
+      if (in->op == IR_PHI) {
+        for (int i = 0; i < in->nphi; ++i) {
+          IrOperand a = in->phi_in[i].val;
+          if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < nv) {
+            IrOperand base;
+            int64_t dummy_o;
+            bool dummy_h;
+            licm_decompose_ptr(a, def_of, nv, &base, &dummy_o, &dummy_h);
+            if (base.kind == OP_VREG && base.vreg >= 0 && base.vreg < nv && is_alloca_v[base.vreg])
+              alloca_esc[base.vreg] = true;
+          }
+        }
+      }
+    }
+  }
+}
+
+static bool vec_op_is_inv(IrOperand op, int nv, const bool *def_set) {
+  return !(op.kind == OP_VREG && op.vreg >= 0 && op.vreg < nv && def_set[op.vreg]);
+}
+
+static IrOperand vec_get_or_emit_bcast(IrFunc *fn, IrBlock *pre, IrOperand sc, IrOperand *bc_keys,
+                                       int *bc_vals, int *nbc) {
+  for (int i = 0; i < *nbc; ++i) {
+    if (op_same(bc_keys[i], sc)) return op_vreg(bc_vals[i]);
+  }
+  IrInst *bc = ir_inst_new(IR_VBCAST32);
+  bc->type = IRT_I64;
+  bc->result = ir_alloc_vreg(fn);
+  bc->nargs = 1;
+  bc->args[0] = sc;
+  ir_insert_before(pre, pre->tail, bc);
+  if (*nbc < 16) {
+    bc_keys[*nbc] = sc;
+    bc_vals[*nbc] = bc->result;
+    (*nbc)++;
+  }
+  return op_vreg(bc->result);
+}
+
+static bool pass_sse2_vectorize(IrFunc *fn) {
+  if (!fn->blocks_head || !fn->blocks_head->next || fn->next_vreg <= 0) return false;
+  bool has_store32 = false;
+  for (IrBlock *bb = fn->blocks_head; bb && !has_store32; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      if (in->op == IR_STORE && !in->mem_volatile && !in->mem_float32 && in->mem_width == 4) {
+        has_store32 = true;
+        break;
+      }
+    }
+  }
+  if (!has_store32) return false;
+  ir_rebuild_cfg(fn);
+  bool any_changed = false;
+
+  int nv = fn->next_vreg;
+  IrInst **def_of = (IrInst **)arena_alloc((size_t)(nv + 64) * sizeof(IrInst *));
+  bool *is_alloca_v = (bool *)arena_alloc((size_t)(nv + 64) * sizeof(bool));
+  bool *alloca_esc = (bool *)arena_alloc((size_t)(nv + 64) * sizeof(bool));
+  vec_collect_alias_info(fn, nv, def_of, is_alloca_v, alloca_esc);
+
+  /* 1. Outer-loop (`j-k`) 2D int32 dot-product / matrix reduction (`j += 4` across 4 columns) */
+  for (IrBlock *j_hdr = fn->blocks_head; j_hdr; j_hdr = j_hdr->next) {
+    if (j_hdr->npreds != 2 || !j_hdr->tail || j_hdr->tail->op != IR_BR) continue;
+    IrBlock *k_body = j_hdr->tail->target_true;
+    if (!k_body || k_body == j_hdr || k_body->npreds != 2 || !k_body->tail ||
+        k_body->tail->op != IR_CONDBR)
+      continue;
+    if (k_body->tail->target_true != k_body) continue;
+    IrBlock *j_lat = k_body->tail->target_false;
+    if (!j_lat || j_lat == j_hdr || j_lat == k_body || j_lat->npreds != 1 ||
+        j_lat->preds[0] != k_body || !j_lat->tail || j_lat->tail->op != IR_CONDBR)
+      continue;
+    if (j_lat->tail->target_true != j_hdr) continue;
+    IrBlock *j_exit = j_lat->tail->target_false;
+    if (!j_exit || j_exit == j_hdr || j_exit == k_body || j_exit == j_lat) continue;
+
+    IrBlock *j_pre = (j_hdr->preds[0] == j_lat) ? j_hdr->preds[1] : j_hdr->preds[0];
+    if (!j_pre || j_pre == j_hdr || j_pre == k_body || j_pre == j_lat || !j_pre->tail ||
+        j_pre->tail->op != IR_BR || j_pre->tail->target_true != j_hdr)
+      continue;
+
+    /* j_hdr must have exactly 1 Phi (`j_phi`) and only GEPs before `br k_body` */
+    if (!j_hdr->head || j_hdr->head->op != IR_PHI) continue;
+    IrInst *j_phi = j_hdr->head;
+    if (j_phi->nphi != 2 || (j_phi->next && j_phi->next->op == IR_PHI)) continue;
+    bool j_hdr_ok = true;
+    for (IrInst *in = j_phi->next; in != j_hdr->tail; in = in->next) {
+      if (in->op != IR_GEP) {
+        j_hdr_ok = false;
+        break;
+      }
+    }
+    if (!j_hdr_ok) continue;
+
+    IrOperand j_init = op_none(), j_back = op_none();
+    for (int i = 0; i < 2; ++i) {
+      if (j_phi->phi_in[i].block == j_pre) j_init = j_phi->phi_in[i].val;
+      else if (j_phi->phi_in[i].block == j_lat) j_back = j_phi->phi_in[i].val;
+    }
+    if (j_init.kind != OP_IMM || j_init.imm != 0 || j_back.kind != OP_VREG) continue;
+
+    /* Mark all vregs defined inside {j_hdr, k_body, j_lat} and verify zero outside uses */
+    int cur_nv = fn->next_vreg;
+    bool *in_jloop = (bool *)arena_alloc((size_t)(cur_nv + 1) * sizeof(bool));
+    IrBlock *jbbs[3] = {j_hdr, k_body, j_lat};
+    for (int bi = 0; bi < 3; ++bi) {
+      for (IrInst *in = jbbs[bi]->head; in; in = in->next) {
+        if (in->result >= 0 && in->result < cur_nv) in_jloop[in->result] = true;
+      }
+    }
+    bool outside_use = false;
+    for (IrBlock *ob = fn->blocks_head; ob && !outside_use; ob = ob->next) {
+      if (ob == j_hdr || ob == k_body || ob == j_lat) continue;
+      for (IrInst *in = ob->head; in; in = in->next) {
+        for (int i = 0; i < in->nargs; ++i) {
+          IrOperand a = ir_inst_arg(in, i);
+          if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < cur_nv && in_jloop[a.vreg])
+            outside_use = true;
+        }
+        if (in->op == IR_PHI) {
+          for (int i = 0; i < in->nphi; ++i) {
+            IrOperand a = in->phi_in[i].val;
+            if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < cur_nv && in_jloop[a.vreg])
+              outside_use = true;
+          }
+        }
+      }
+    }
+    if (outside_use) continue;
+
+    /* Match `j_lat`: gep(rowC, j, 4), store.4(s_next, gepC), j_next = add(j, 1), j_cmp, condbr */
+    if (!j_lat->head || j_lat->head->op == IR_PHI || !j_lat->tail->prev) continue;
+    IrInst *j_cmp = j_lat->tail->prev;
+    if (j_cmp->op != IR_ICMP || ir_inst_arg(j_lat->tail, 0).kind != OP_VREG ||
+        ir_inst_arg(j_lat->tail, 0).vreg != j_cmp->result)
+      continue;
+    if (ir_inst_arg(j_cmp, 0).kind != OP_VREG || ir_inst_arg(j_cmp, 0).vreg != j_back.vreg ||
+        ir_inst_arg(j_cmp, 1).kind != OP_IMM)
+      continue;
+    int64_t j_bound = ir_inst_arg(j_cmp, 1).imm;
+    int64_t j_trips = -1;
+    if (j_cmp->pred == ICMP_LT || j_cmp->pred == ICMP_NE) j_trips = j_bound;
+    else if (j_cmp->pred == ICMP_LE) j_trips = j_bound + 1;
+    if (j_trips < 4 || (j_trips % 4) != 0) continue;
+
+    IrInst *j_gep = NULL, *j_st = NULL, *j_add = NULL;
+    bool j_lat_ok = true;
+    for (IrInst *in = j_lat->head; in != j_cmp; in = in->next) {
+      if (in->op == IR_GEP && !j_gep) j_gep = in;
+      else if (in->op == IR_STORE && !j_st) j_st = in;
+      else if (in->op == IR_ADD && !j_add) j_add = in;
+      else {
+        j_lat_ok = false;
+        break;
+      }
+    }
+    if (!j_lat_ok || !j_gep || !j_st || !j_add) continue;
+    if (j_add->result != j_back.vreg || ir_inst_arg(j_add, 0).kind != OP_VREG ||
+        ir_inst_arg(j_add, 0).vreg != j_phi->result || ir_inst_arg(j_add, 1).kind != OP_IMM ||
+        ir_inst_arg(j_add, 1).imm != 1)
+      continue;
+    if (j_gep->gep_stride != 4 || !vec_op_is_inv(ir_inst_arg(j_gep, 0), cur_nv, in_jloop) ||
+        ir_inst_arg(j_gep, 1).kind != OP_VREG || ir_inst_arg(j_gep, 1).vreg != j_phi->result)
+      continue;
+    if (j_st->mem_volatile || j_st->mem_float32 || j_st->mem_width != 4 ||
+        ir_inst_arg(j_st, 1).kind != OP_VREG || ir_inst_arg(j_st, 1).vreg != j_gep->result ||
+        ir_inst_arg(j_st, 0).kind != OP_VREG)
+      continue;
+    int s_next_v = ir_inst_arg(j_st, 0).vreg;
+
+    /* Match `k_body`: 2 Phis (`k_phi`, `s_phi`), dot-product `s += load32(A_ik) * load32(B_kj)` */
+    IrInst *p0 = k_body->head;
+    IrInst *p1 = p0 ? p0->next : NULL;
+    if (!p0 || !p1 || p0->op != IR_PHI || p1->op != IR_PHI || p0->nphi != 2 || p1->nphi != 2 ||
+        (p1->next && p1->next->op == IR_PHI) || !k_body->tail->prev)
+      continue;
+    IrInst *k_cmp = k_body->tail->prev;
+    if (k_cmp->op != IR_ICMP || ir_inst_arg(k_body->tail, 0).kind != OP_VREG ||
+        ir_inst_arg(k_body->tail, 0).vreg != k_cmp->result ||
+        ir_inst_arg(k_cmp, 0).kind != OP_VREG)
+      continue;
+    if (k_cmp->pred != ICMP_LT && k_cmp->pred != ICMP_LE && k_cmp->pred != ICMP_NE) continue;
+    if (!vec_op_is_inv(ir_inst_arg(k_cmp, 1), cur_nv, in_jloop)) continue;
+    int k_next_v = ir_inst_arg(k_cmp, 0).vreg;
+
+    IrInst *k_phi = NULL, *s_phi = NULL;
+    IrInst *ps[2] = {p0, p1};
+    for (int pi = 0; pi < 2; ++pi) {
+      IrOperand ki = op_none(), kb = op_none();
+      for (int i = 0; i < 2; ++i) {
+        if (ps[pi]->phi_in[i].block == j_hdr) ki = ps[pi]->phi_in[i].val;
+        else if (ps[pi]->phi_in[i].block == k_body) kb = ps[pi]->phi_in[i].val;
+      }
+      if (ki.kind == OP_IMM && ki.imm == 0 && kb.kind == OP_VREG && kb.vreg == k_next_v)
+        k_phi = ps[pi];
+      else if (ki.kind == OP_IMM && ki.imm == 0 && kb.kind == OP_VREG && kb.vreg == s_next_v)
+        s_phi = ps[pi];
+    }
+    if (!k_phi || !s_phi || k_phi == s_phi) continue;
+
+    IrInst *k_add = NULL, *s_add = NULL;
+    int k_loads = 0, k_insts = 0;
+    bool k_clean = true;
+    for (IrInst *in = p1->next; in != k_cmp; in = in->next) {
+      k_insts++;
+      if (opt_is_side_effecting(in->op) || in->op == IR_ALLOCA || ir_op_is_vec(in->op)) {
+        k_clean = false;
+        break;
+      }
+      if (in->op == IR_LOAD) {
+        if (in->mem_volatile || in->mem_float32 || in->mem_width != 4) {
+          k_clean = false;
+          break;
+        }
+        k_loads++;
+      }
+      if (in->result == k_next_v) k_add = in;
+      if (in->result == s_next_v) s_add = in;
+    }
+    if (!k_clean || k_loads != 2 || k_insts > 14 || !k_add || !s_add) continue;
+    if (k_add->op != IR_ADD || ir_inst_arg(k_add, 0).kind != OP_VREG ||
+        ir_inst_arg(k_add, 0).vreg != k_phi->result || ir_inst_arg(k_add, 1).kind != OP_IMM ||
+        ir_inst_arg(k_add, 1).imm != 1)
+      continue;
+    if (s_add->op != IR_ADD) continue;
+    IrOperand sa0 = ir_inst_arg(s_add, 0), sa1 = ir_inst_arg(s_add, 1);
+    int prod_v = -1;
+    if (sa0.kind == OP_VREG && sa0.vreg == s_phi->result && sa1.kind == OP_VREG) prod_v = sa1.vreg;
+    else if (sa1.kind == OP_VREG && sa1.vreg == s_phi->result && sa0.kind == OP_VREG) prod_v = sa0.vreg;
+    if (prod_v < 0 || prod_v >= nv || !def_of[prod_v] || def_of[prod_v]->parent != k_body ||
+        def_of[prod_v]->op != IR_MUL)
+      continue;
+
+    IrInst *mul_in = def_of[prod_v];
+    if (ir_inst_arg(mul_in, 0).kind != OP_VREG || ir_inst_arg(mul_in, 1).kind != OP_VREG) continue;
+    int lv0 = ir_inst_arg(mul_in, 0).vreg, lv1 = ir_inst_arg(mul_in, 1).vreg;
+    if (lv0 < 0 || lv0 >= nv || lv1 < 0 || lv1 >= nv || !def_of[lv0] || !def_of[lv1]) continue;
+    IrInst *cand_ld[2] = {def_of[lv0], def_of[lv1]};
+    if (cand_ld[0]->op != IR_LOAD || cand_ld[1]->op != IR_LOAD ||
+        cand_ld[0]->parent != k_body || cand_ld[1]->parent != k_body)
+      continue;
+
+    /* Try pairing (ldA = j-invariant address, ldB = stride-4 in j + strideB in k) */
+    IrInst *ldA = NULL, *gepA = NULL;
+    IrOperand baseB = op_none();
+    int strideB = 0;
+    for (int swap = 0; swap < 2; ++swap) {
+      IrInst *la = cand_ld[swap], *lb = cand_ld[1 - swap];
+      if (ir_inst_arg(la, 0).kind != OP_VREG || ir_inst_arg(lb, 0).kind != OP_VREG) continue;
+      int pa_v = ir_inst_arg(la, 0).vreg, pb_v = ir_inst_arg(lb, 0).vreg;
+      if (pa_v < 0 || pa_v >= nv || pb_v < 0 || pb_v >= nv || !def_of[pa_v] || !def_of[pb_v])
+        continue;
+      IrInst *ga = def_of[pa_v], *gb = def_of[pb_v];
+      if (ga->op != IR_GEP || ga->parent != k_body ||
+          !vec_op_is_inv(ir_inst_arg(ga, 0), cur_nv, in_jloop) ||
+          ir_inst_arg(ga, 1).kind != OP_VREG || ir_inst_arg(ga, 1).vreg != k_phi->result)
+        continue;
+      if (gb->op != IR_GEP || gb->parent != k_body || ir_inst_arg(gb, 0).kind != OP_VREG ||
+          ir_inst_arg(gb, 1).kind != OP_VREG)
+        continue;
+      int gb0_v = ir_inst_arg(gb, 0).vreg;
+      if (gb0_v < 0 || gb0_v >= nv || !def_of[gb0_v] || def_of[gb0_v]->op != IR_GEP) continue;
+      IrInst *gb_inner = def_of[gb0_v];
+      /* Form 1 (reassociated by LICM): gb = gep(colB, k, strideB), colB = gep(baseB, j, 4) */
+      if (ir_inst_arg(gb, 1).vreg == k_phi->result && gb_inner->gep_stride == 4 &&
+          (gb_inner->parent == j_hdr || gb_inner->parent == k_body) &&
+          vec_op_is_inv(ir_inst_arg(gb_inner, 0), cur_nv, in_jloop) &&
+          ir_inst_arg(gb_inner, 1).kind == OP_VREG &&
+          ir_inst_arg(gb_inner, 1).vreg == j_phi->result && gb->gep_stride > 0) {
+        ldA = la;
+        gepA = ga;
+        baseB = ir_inst_arg(gb_inner, 0);
+        strideB = gb->gep_stride;
+        break;
+      }
+      /* Form 2 (unreassociated): gb = gep(rowB_k, j, 4), rowB_k = gep(baseB, k, strideB) */
+      if (gb->gep_stride == 4 && ir_inst_arg(gb, 1).vreg == j_phi->result &&
+          gb_inner->parent == k_body &&
+          vec_op_is_inv(ir_inst_arg(gb_inner, 0), cur_nv, in_jloop) &&
+          ir_inst_arg(gb_inner, 1).kind == OP_VREG &&
+          ir_inst_arg(gb_inner, 1).vreg == k_phi->result && gb_inner->gep_stride > 0) {
+        ldA = la;
+        gepA = ga;
+        baseB = ir_inst_arg(gb_inner, 0);
+        strideB = gb_inner->gep_stride;
+        break;
+      }
+    }
+    if (!ldA || !gepA || strideB <= 0) continue;
+
+    /* Prove output matrix C does not alias input matrices A or B */
+    IrOperand rootC, rootA, rootB;
+    int64_t d_o;
+    bool d_h;
+    licm_decompose_ptr(ir_inst_arg(j_gep, 0), def_of, nv, &rootC, &d_o, &d_h);
+    licm_decompose_ptr(ir_inst_arg(gepA, 0), def_of, nv, &rootA, &d_o, &d_h);
+    licm_decompose_ptr(baseB, def_of, nv, &rootB, &d_o, &d_h);
+    if (!licm_no_alias(rootC, 0, false, 16, rootA, 0, false, 4, is_alloca_v, alloca_esc, nv) ||
+        !licm_no_alias(rootC, 0, false, 16, rootB, 0, false, 16, is_alloca_v, alloca_esc, nv))
+      continue;
+
+    /* Emit vectorized 4-lane SSE2 reduction across `j += 4`! */
+    IrInst *vz = ir_inst_new(IR_VZERO128);
+    vz->type = IRT_I64;
+    vz->result = ir_alloc_vreg(fn);
+    ir_insert_before(j_hdr, j_hdr->tail, vz);
+
+    IrInst *colB = ir_inst_new(IR_GEP);
+    colB->type = IRT_PTR;
+    colB->result = ir_alloc_vreg(fn);
+    colB->nargs = 2;
+    colB->args[0] = baseB;
+    colB->args[1] = op_vreg(j_phi->result);
+    colB->gep_stride = 4;
+    ir_insert_before(j_hdr, j_hdr->tail, colB);
+
+    IrInst *orig_term = k_body->tail;
+    IrInst *vbA = ir_inst_new(IR_VBCAST32);
+    vbA->type = IRT_I64;
+    vbA->result = ir_alloc_vreg(fn);
+    vbA->nargs = 1;
+    vbA->args[0] = op_vreg(ldA->result);
+
+    IrInst *pB = ir_inst_new(IR_GEP);
+    pB->type = IRT_PTR;
+    pB->result = ir_alloc_vreg(fn);
+    pB->nargs = 2;
+    pB->args[0] = op_vreg(colB->result);
+    pB->args[1] = op_vreg(k_phi->result);
+    pB->gep_stride = strideB;
+
+    IrInst *vvB = ir_inst_new(IR_VLOAD128);
+    vvB->type = IRT_I64;
+    vvB->result = ir_alloc_vreg(fn);
+    vvB->nargs = 1;
+    vvB->args[0] = op_vreg(pB->result);
+
+    IrInst *vprod = ir_inst_new(IR_VMUL32);
+    vprod->type = IRT_I64;
+    vprod->result = ir_alloc_vreg(fn);
+    vprod->nargs = 2;
+    vprod->args[0] = op_vreg(vbA->result);
+    vprod->args[1] = op_vreg(vvB->result);
+
+    IrInst *vs_add = ir_inst_new(IR_VADD32);
+    vs_add->type = IRT_I64;
+    vs_add->result = ir_alloc_vreg(fn);
+    vs_add->nargs = 2;
+    vs_add->args[0] = op_vreg(s_phi->result);
+    vs_add->args[1] = op_vreg(vprod->result);
+
+    for (int i = 0; i < 2; ++i) {
+      if (s_phi->phi_in[i].block == j_hdr) s_phi->phi_in[i].val = op_vreg(vz->result);
+      else if (s_phi->phi_in[i].block == k_body) s_phi->phi_in[i].val = op_vreg(vs_add->result);
+    }
+
+    k_body->head = k_body->tail = NULL;
+    ir_append_inst(k_body, k_phi);
+    ir_append_inst(k_body, s_phi);
+    ir_append_inst(k_body, gepA);
+    ir_append_inst(k_body, ldA);
+    ir_append_inst(k_body, vbA);
+    ir_append_inst(k_body, pB);
+    ir_append_inst(k_body, vvB);
+    ir_append_inst(k_body, vprod);
+    ir_append_inst(k_body, vs_add);
+    ir_append_inst(k_body, k_add);
+    ir_append_inst(k_body, k_cmp);
+    ir_append_inst(k_body, orig_term);
+
+    j_st->op = IR_VSTORE128;
+    j_st->args[0] = op_vreg(vs_add->result);
+    j_add->args[1] = op_imm(4);
+    any_changed = true;
+  }
+
+  /* 2. Single-block rotated 1D int32 data-parallel elementwise array loops (`i += 4`) */
+  for (IrBlock *L = fn->blocks_head; L; L = L->next) {
+    if (L->npreds != 2 || !L->tail || L->tail->op != IR_CONDBR || !L->tail->prev) continue;
+    IrBlock *pre = NULL;
+    bool self_edge = false;
+    for (int i = 0; i < 2; ++i) {
+      if (L->preds[i] == L) self_edge = true;
+      else pre = L->preds[i];
+    }
+    if (!self_edge || !pre || !pre->tail || pre->tail->op != IR_BR || pre->tail->target_true != L)
+      continue;
+    if (L->tail->target_true != L || L->tail->target_false == L) continue;
+    if (!L->head || L->head->op != IR_PHI || (L->head->next && L->head->next->op == IR_PHI))
+      continue;
+
+    IrInst *iv_phi = L->head;
+    IrInst *cmp = L->tail->prev;
+    if (iv_phi->nphi != 2 || cmp->op != IR_ICMP || ir_inst_arg(L->tail, 0).kind != OP_VREG ||
+        ir_inst_arg(L->tail, 0).vreg != cmp->result)
+      continue;
+    IrOperand iv_init = op_none(), iv_back = op_none();
+    for (int i = 0; i < 2; ++i) {
+      if (iv_phi->phi_in[i].block == pre) iv_init = iv_phi->phi_in[i].val;
+      else if (iv_phi->phi_in[i].block == L) iv_back = iv_phi->phi_in[i].val;
+    }
+    if (iv_init.kind != OP_IMM || iv_init.imm != 0 || iv_back.kind != OP_VREG) continue;
+    if (ir_inst_arg(cmp, 0).kind != OP_VREG || ir_inst_arg(cmp, 0).vreg != iv_back.vreg ||
+        ir_inst_arg(cmp, 1).kind != OP_IMM)
+      continue;
+    int64_t bound = ir_inst_arg(cmp, 1).imm;
+    int64_t trips = -1;
+    if (cmp->pred == ICMP_LT || cmp->pred == ICMP_NE) trips = bound;
+    else if (cmp->pred == ICMP_LE) trips = bound + 1;
+    if (trips < 8 || (trips % 4) != 0) continue;
+
+    int cur_nv = fn->next_vreg;
+    bool *def_in_L = (bool *)arena_alloc((size_t)(cur_nv + 1) * sizeof(bool));
+    int *uses_in_L = (int *)arena_alloc((size_t)(cur_nv + 1) * sizeof(int));
+    for (IrInst *in = L->head; in; in = in->next) {
+      if (in->result >= 0 && in->result < cur_nv) def_in_L[in->result] = true;
+      for (int i = 0; i < in->nargs; ++i) {
+        IrOperand a = ir_inst_arg(in, i);
+        if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < cur_nv) uses_in_L[a.vreg]++;
+      }
+    }
+    bool outside = false;
+    for (IrBlock *ob = fn->blocks_head; ob && !outside; ob = ob->next) {
+      if (ob == L) continue;
+      for (IrInst *in = ob->head; in; in = in->next) {
+        for (int i = 0; i < in->nargs; ++i) {
+          IrOperand a = ir_inst_arg(in, i);
+          if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < cur_nv && def_in_L[a.vreg])
+            outside = true;
+        }
+        if (in->op == IR_PHI) {
+          for (int i = 0; i < in->nphi; ++i) {
+            IrOperand a = in->phi_in[i].val;
+            if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < cur_nv && def_in_L[a.vreg])
+              outside = true;
+          }
+        }
+      }
+    }
+    if (outside) continue;
+
+    bool *is_addr_gep = (bool *)arena_alloc((size_t)(cur_nv + 1) * sizeof(bool));
+    bool *is_vec_val = (bool *)arena_alloc((size_t)(cur_nv + 1) * sizeof(bool));
+    IrOperand *gep_base = (IrOperand *)arena_alloc((size_t)(cur_nv + 1) * sizeof(IrOperand));
+    IrOperand st_bases[4], ld_bases[8];
+    int nst = 0, nld = 0, nvec_ops = 0;
+    IrInst *iv_add = NULL;
+    bool ok = true;
+
+    for (IrInst *in = iv_phi->next; in != cmp; in = in->next) {
+      if (in->result == iv_back.vreg) {
+        if (in->op != IR_ADD || ir_inst_arg(in, 0).kind != OP_VREG ||
+            ir_inst_arg(in, 0).vreg != iv_phi->result || ir_inst_arg(in, 1).kind != OP_IMM ||
+            ir_inst_arg(in, 1).imm != 1 || uses_in_L[in->result] != 1) {
+          ok = false;
+          break;
+        }
+        iv_add = in;
+        continue;
+      }
+      if (in->op == IR_GEP) {
+        if (in->gep_stride != 4 || !vec_op_is_inv(ir_inst_arg(in, 0), cur_nv, def_in_L) ||
+            ir_inst_arg(in, 1).kind != OP_VREG || ir_inst_arg(in, 1).vreg != iv_phi->result) {
+          ok = false;
+          break;
+        }
+        is_addr_gep[in->result] = true;
+        gep_base[in->result] = ir_inst_arg(in, 0);
+        continue;
+      }
+      if (in->op == IR_LOAD) {
+        IrOperand p = ir_inst_arg(in, 0);
+        if (in->mem_volatile || in->mem_float32 || in->mem_width != 4 || p.kind != OP_VREG ||
+            p.vreg < 0 || p.vreg >= cur_nv || !is_addr_gep[p.vreg] || nld >= 8) {
+          ok = false;
+          break;
+        }
+        ld_bases[nld++] = gep_base[p.vreg];
+        is_vec_val[in->result] = true;
+        nvec_ops++;
+        continue;
+      }
+      if (in->op == IR_STORE) {
+        IrOperand v = ir_inst_arg(in, 0), p = ir_inst_arg(in, 1);
+        bool v_ok = vec_op_is_inv(v, cur_nv, def_in_L) ||
+                    (v.kind == OP_VREG && v.vreg >= 0 && v.vreg < cur_nv && is_vec_val[v.vreg]);
+        if (in->mem_volatile || in->mem_float32 || in->mem_width != 4 || !v_ok ||
+            p.kind != OP_VREG || p.vreg < 0 || p.vreg >= cur_nv || !is_addr_gep[p.vreg] ||
+            nst >= 4) {
+          ok = false;
+          break;
+        }
+        st_bases[nst++] = gep_base[p.vreg];
+        nvec_ops++;
+        continue;
+      }
+      if (in->op == IR_ADD || in->op == IR_SUB || in->op == IR_MUL || in->op == IR_AND ||
+          in->op == IR_OR || in->op == IR_XOR) {
+        IrOperand a0 = ir_inst_arg(in, 0), a1 = ir_inst_arg(in, 1);
+        bool ok0 = vec_op_is_inv(a0, cur_nv, def_in_L) ||
+                   (a0.kind == OP_VREG && a0.vreg >= 0 && a0.vreg < cur_nv && is_vec_val[a0.vreg]);
+        bool ok1 = vec_op_is_inv(a1, cur_nv, def_in_L) ||
+                   (a1.kind == OP_VREG && a1.vreg >= 0 && a1.vreg < cur_nv && is_vec_val[a1.vreg]);
+        if (!ok0 || !ok1) {
+          ok = false;
+          break;
+        }
+        is_vec_val[in->result] = true;
+        nvec_ops++;
+        continue;
+      }
+      if (in->op == IR_SHL) {
+        IrOperand a0 = ir_inst_arg(in, 0), a1 = ir_inst_arg(in, 1);
+        if (a0.kind != OP_VREG || a0.vreg < 0 || a0.vreg >= cur_nv || !is_vec_val[a0.vreg] ||
+            a1.kind != OP_IMM || a1.imm < 0 || a1.imm > 31) {
+          ok = false;
+          break;
+        }
+        is_vec_val[in->result] = true;
+        nvec_ops++;
+        continue;
+      }
+      ok = false;
+      break;
+    }
+    if (!ok || !iv_add || nst == 0 || nvec_ops > 10) continue;
+
+    /* Alias safety: distinct stores must not alias; store vs load must be disjoint or identical base */
+    for (int i = 0; i < nst && ok; ++i) {
+      IrOperand rs;
+      int64_t d_o;
+      bool d_h;
+      licm_decompose_ptr(st_bases[i], def_of, nv, &rs, &d_o, &d_h);
+      for (int j = i + 1; j < nst && ok; ++j) {
+        IrOperand rs2;
+        licm_decompose_ptr(st_bases[j], def_of, nv, &rs2, &d_o, &d_h);
+        if (!licm_no_alias(rs, 0, false, 16, rs2, 0, false, 16, is_alloca_v, alloca_esc, nv))
+          ok = false;
+      }
+      for (int j = 0; j < nld && ok; ++j) {
+        if (op_same(st_bases[i], ld_bases[j])) continue;
+        IrOperand rl;
+        licm_decompose_ptr(ld_bases[j], def_of, nv, &rl, &d_o, &d_h);
+        if (!licm_no_alias(rs, 0, false, 16, rl, 0, false, 16, is_alloca_v, alloca_esc, nv))
+          ok = false;
+      }
+    }
+    if (!ok) continue;
+
+    IrOperand bc_keys[16];
+    int bc_vals[16];
+    int nbc = 0;
+    for (IrInst *in = iv_phi->next; in != cmp; in = in->next) {
+      if (in == iv_add || in->op == IR_GEP) continue;
+      if (in->op == IR_LOAD) {
+        in->op = IR_VLOAD128;
+      } else if (in->op == IR_STORE) {
+        if (vec_op_is_inv(in->args[0], cur_nv, def_in_L)) {
+          in->args[0] = vec_get_or_emit_bcast(fn, pre, in->args[0], bc_keys, bc_vals, &nbc);
+        }
+        in->op = IR_VSTORE128;
+      } else if (in->op == IR_SHL) {
+        in->op = IR_VPSLLD_IMM;
+      } else {
+        for (int k = 0; k < 2; ++k) {
+          if (vec_op_is_inv(in->args[k], cur_nv, def_in_L)) {
+            in->args[k] = vec_get_or_emit_bcast(fn, pre, in->args[k], bc_keys, bc_vals, &nbc);
+          }
+        }
+        if (in->op == IR_ADD) in->op = IR_VADD32;
+        else if (in->op == IR_SUB) in->op = IR_VSUB32;
+        else if (in->op == IR_MUL) in->op = IR_VMUL32;
+        else if (in->op == IR_AND) in->op = IR_VPAND128;
+        else if (in->op == IR_OR) in->op = IR_VPOR128;
+        else if (in->op == IR_XOR) in->op = IR_VPXOR128;
+      }
+    }
+    iv_add->args[1] = op_imm(4);
+    any_changed = true;
+  }
+
+  if (any_changed) pass_const_fold_dce(fn);
   return any_changed;
 }
 
@@ -1215,6 +1864,9 @@ bool run_opt_pipeline(IrModule *mod, int opt_level, bool print_after_all, bool p
     }
     FN_STEP("const-fold-dce", pass_const_fold_dce);
     FN_STEP("simplify-cfg", pass_simplify_cfg);
+    if (!mod->is_rv64) {
+      FN_STEP("vectorize", pass_sse2_vectorize);
+    }
   }
 
   if (opt_level >= 3) {
@@ -1227,6 +1879,9 @@ bool run_opt_pipeline(IrModule *mod, int opt_level, bool print_after_all, bool p
     FN_STEP("simplify-cfg", pass_simplify_cfg);
     FN_STEP("loop-rotate", pass_loop_rotate);
     FN_STEP("ivsr", pass_ivsr);
+    if (!mod->is_rv64) {
+      FN_STEP("vectorize", pass_sse2_vectorize);
+    }
     FN_STEP("loop-unroll", pass_loop_unroll);
     FN_STEP("gvn", pass_gvn);
     FN_STEP("if-convert", pass_if_convert);
@@ -1255,6 +1910,7 @@ static void pass_post_ssa_loop_opt(IrFunc *fn) {
   int total_calls = 0;
   int init_cap = nv + 128;
   bool *is_alloca_v = (bool *)arena_alloc((size_t)init_cap * sizeof(bool));
+  bool *is_vec_v = (bool *)arena_alloc((size_t)init_cap * sizeof(bool));
   int *total_refs = (int *)arena_alloc((size_t)init_cap * sizeof(int));
   for (int i = 0; i < fn->nparams; ++i) {
     int pv = fn->params[i].vreg;
@@ -1266,6 +1922,15 @@ static void pass_post_ssa_loop_opt(IrFunc *fn) {
       if (in->result >= 0 && in->result < init_cap) {
         total_refs[in->result]++;
         if (in->op == IR_ALLOCA) is_alloca_v[in->result] = true;
+        if (ir_op_is_vec(in->op)) is_vec_v[in->result] = true;
+      }
+      if (ir_op_is_vec(in->op)) {
+        for (int i = 0; i < in->nargs; ++i) {
+          IrOperand a = in->args[i];
+          if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < init_cap && in->op != IR_VLOAD128 &&
+              in->op != IR_VBCAST32 && !(in->op == IR_VSTORE128 && i == 1))
+            is_vec_v[a.vreg] = true;
+        }
       }
       if (in->call_args) {
         for (int i = 0; i < in->nargs; ++i) {
@@ -1406,7 +2071,8 @@ static void pass_post_ssa_loop_opt(IrFunc *fn) {
       while (nsplit < 3) {
         int best_v = -1, best_u = 1;
         for (int v = 0; v < nv; ++v) {
-          if (loop_def[v] || is_alloca_v[v] || total_refs[v] <= loop_uses[v]) continue;
+          if (loop_def[v] || is_alloca_v[v] || is_vec_v[v] || total_refs[v] <= loop_uses[v])
+            continue;
           if (loop_uses[v] > best_u) {
             best_u = loop_uses[v];
             best_v = v;

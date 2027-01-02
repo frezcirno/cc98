@@ -346,6 +346,7 @@ struct AllocaSroa {
   int nfields;
   int fcap;
   IntVec wide_store_offs;
+  IntVec wide_load_offs;
 };
 
 static void sroa_record_access(AllocaSroa *as, int off, int width, bool fp32) {
@@ -416,8 +417,14 @@ bool pass_sroa(IrFunc *fn) {
       if (in->op == IR_LOAD && !in->mem_volatile) {
         IrOperand p = ir_inst_arg(in, 0);
         if (p.kind == OP_VREG && deriv_base[p.vreg] >= 0) {
-          sroa_record_access(&info[deriv_base[p.vreg]], deriv_off[p.vreg], in->mem_width,
-                             in->mem_float32);
+          AllocaSroa *as = &info[deriv_base[p.vreg]];
+          int off = deriv_off[p.vreg];
+          if (in->mem_width == 8 && !in->mem_float32 && off >= 0 && off + 8 <= as->total_bytes &&
+              (off & 7) == 0) {
+            ivec_push(&as->wide_load_offs, off);
+          } else {
+            sroa_record_access(as, off, in->mem_width, in->mem_float32);
+          }
           continue;
         }
       }
@@ -468,6 +475,39 @@ bool pass_sroa(IrFunc *fn) {
       }
       if (!has_sub && !as->bad) sroa_record_access(as, c_off, 8, false);
     }
+    for (int wi = 0; wi < as->wide_load_offs.len && !as->bad; ++wi) {
+      int c_off = (int)as->wide_load_offs.items[wi];
+      bool has_sub = false;
+      bool exact8 = false;
+      uint8_t cov = 0;
+      for (int i = 0; i < as->nfields; ++i) {
+        int fo = as->fields[i].off, fw = as->fields[i].width;
+        if (fo == c_off && fw == 8 && !as->fields[i].fp32) {
+          exact8 = true;
+          break;
+        }
+        if (fo < c_off + 8 && fo + fw > c_off) {
+          has_sub = true;
+          if (fo < c_off || fo + fw > c_off + 8 || as->fields[i].fp32 ||
+              !(fw == 1 || fw == 2 || fw == 4)) {
+            as->bad = true;
+            break;
+          }
+          uint8_t fm = (uint8_t)(((1u << fw) - 1u) << (fo - c_off));
+          if (cov & fm) {
+            as->bad = true;
+            break;
+          }
+          cov |= fm;
+        }
+      }
+      if (exact8) continue;
+      if (!has_sub && !as->bad) {
+        sroa_record_access(as, c_off, 8, false);
+      } else if (has_sub && cov != 0xffu) {
+        as->bad = true;
+      }
+    }
     if (as->bad || as->nfields == 0) continue;
     if (as->nfields == 1 && as->fields[0].off == 0 && as->fields[0].width == 8 &&
         as->total_bytes == 8)
@@ -513,11 +553,61 @@ bool pass_sroa(IrFunc *fn) {
         int pv = in->args[0].vreg;
         int base = deriv_base[pv];
         if (base >= 0 && info[base].nfields > 0 && info[base].fields[0].new_vreg >= 0) {
+          AllocaSroa *as = &info[base];
           int off = deriv_off[pv];
-          for (int i = 0; i < info[base].nfields; ++i) {
-            if (info[base].fields[i].off == off) {
-              in->args[0] = op_vreg(info[base].fields[i].new_vreg);
+          bool exact = false;
+          for (int i = 0; i < as->nfields; ++i) {
+            if (as->fields[i].off == off && as->fields[i].width == in->mem_width) {
+              in->args[0] = op_vreg(as->fields[i].new_vreg);
+              exact = true;
               break;
+            }
+          }
+          if (!exact && in->mem_width == 8 && !in->mem_float32) {
+            IrOperand acc = op_none();
+            for (int i = 0; i < as->nfields; ++i) {
+              int fo = as->fields[i].off, fw = as->fields[i].width;
+              if (fo >= off && fo + fw <= off + 8) {
+                IrInst *ld = ir_inst_new(IR_LOAD);
+                ld->type = IRT_I64;
+                ld->result = ir_alloc_vreg(fn);
+                ld->nargs = 1;
+                ld->args[0] = op_vreg(as->fields[i].new_vreg);
+                ld->mem_width = fw;
+                ld->mem_unsigned = true;
+                ir_insert_before(bb, in, ld);
+                IrOperand part = op_vreg(ld->result);
+                int shift = (fo - off) * 8;
+                if (shift > 0) {
+                  IrInst *sh = ir_inst_new(IR_SHL);
+                  sh->type = IRT_I64;
+                  sh->result = ir_alloc_vreg(fn);
+                  sh->nargs = 2;
+                  sh->args[0] = part;
+                  sh->args[1] = op_imm(shift);
+                  ir_insert_before(bb, in, sh);
+                  part = op_vreg(sh->result);
+                }
+                if (acc.kind == OP_NONE) {
+                  acc = part;
+                } else {
+                  IrInst *ori = ir_inst_new(IR_OR);
+                  ori->type = IRT_I64;
+                  ori->result = ir_alloc_vreg(fn);
+                  ori->nargs = 2;
+                  ori->args[0] = acc;
+                  ori->args[1] = part;
+                  ir_insert_before(bb, in, ori);
+                  acc = op_vreg(ori->result);
+                }
+              }
+            }
+            if (acc.kind != OP_NONE) {
+              in->op = IR_COPY;
+              in->nargs = 1;
+              in->args[0] = acc;
+              in->mem_width = 0;
+              in->mem_unsigned = false;
             }
           }
         }
@@ -893,8 +983,8 @@ bool pass_mem2reg(IrFunc *fn) {
  * 4. ConstFoldDCE, SCCP, MemOpt, GVN & IfConvert
  * ========================================================================= */
 bool opt_is_side_effecting(IrOp op) {
-  return op == IR_VASTART || op == IR_DYNALLOCA || op == IR_STORE || op == IR_CALL ||
-         op == IR_BR || op == IR_CONDBR || op == IR_SWITCH || op == IR_RET;
+  return op == IR_VASTART || op == IR_DYNALLOCA || op == IR_STORE || op == IR_VSTORE128 ||
+         op == IR_CALL || op == IR_BR || op == IR_CONDBR || op == IR_SWITCH || op == IR_RET;
 }
 
 IrOperand opt_try_fold_inst(const IrInst *in) {
@@ -1392,6 +1482,95 @@ static void compute_known_bits(const IrFunc *fn, int nv, const int *ndefs, IrIns
   }
 }
 
+/* Backward greatest-fixpoint demanded-bits analysis: marks single-def SSA vregs whose upper 32
+ * bits (`[32..63]`) are never observed along any execution path in `fn`. */
+static void compute_only_low32(const IrFunc *fn, int nv, const int *ndefs, bool *only_low32) {
+  for (int v = 0; v <= nv; ++v) {
+    only_low32[v] = (v < nv && ndefs[v] == 1);
+  }
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+      for (IrInst *in = bb->tail; in; in = in->prev) {
+        bool res_low32 = (in->result >= 0 && in->result < nv && only_low32[in->result]);
+#define NEED64(opnd)                                                                  \
+  do {                                                                                \
+    IrOperand _o = (opnd);                                                            \
+    if (_o.kind == OP_VREG && _o.vreg >= 0 && _o.vreg < nv && only_low32[_o.vreg]) {  \
+      only_low32[_o.vreg] = false;                                                    \
+      changed = true;                                                                 \
+    }                                                                                 \
+  } while (0)
+
+        switch (in->op) {
+          case IR_STORE:
+            NEED64(in->args[1]);
+            if (in->mem_volatile || in->mem_float32 || in->mem_width > 4) NEED64(in->args[0]);
+            break;
+          case IR_VBCAST32:
+            /* Broadcasts only the low 32 bits of args[0] */
+            break;
+          case IR_AND:
+            if (in->args[1].kind == OP_IMM && in->args[1].imm >= 0 &&
+                in->args[1].imm <= 0xffffffffLL) {
+              /* Mask clears bits [32..63], so args[0] only needs low 32 bits */
+            } else if (!res_low32) {
+              NEED64(in->args[0]);
+              NEED64(in->args[1]);
+            }
+            break;
+          case IR_SHL:
+            if (in->args[1].kind == OP_IMM && (in->args[1].imm & 63) >= 32) {
+              /* Shift >= 32 discards upper 32 bits of args[0] */
+            } else if (in->args[1].kind == OP_IMM && res_low32) {
+              /* Low 32 bits of `x << k` only depend on low 32 bits of `x` */
+            } else {
+              NEED64(in->args[0]);
+              NEED64(in->args[1]);
+            }
+            break;
+          case IR_ADD:
+          case IR_SUB:
+          case IR_MUL:
+          case IR_OR:
+          case IR_XOR:
+            if (!res_low32) {
+              NEED64(in->args[0]);
+              NEED64(in->args[1]);
+            }
+            break;
+          case IR_NEG:
+          case IR_NOT:
+          case IR_COPY:
+            if (!res_low32) NEED64(in->args[0]);
+            break;
+          case IR_SELECT:
+            NEED64(in->args[0]);
+            if (!res_low32) {
+              NEED64(in->args[1]);
+              NEED64(in->args[2]);
+            }
+            break;
+          case IR_PHI:
+            if (!res_low32) {
+              for (int k = 0; k < in->nphi; ++k) NEED64(in->phi_in[k].val);
+            }
+            break;
+          default:
+            if (in->call_args) {
+              for (int i = 0; i < in->nargs; ++i) NEED64(in->call_args[i]);
+            } else {
+              for (int i = 0; i < in->nargs; ++i) NEED64(in->args[i]);
+            }
+            break;
+        }
+#undef NEED64
+      }
+    }
+  }
+}
+
 /* Strip an outer narrow extension (`ashr/lshr(shl(u, k), k)` or `and(u, mask)`) when only the low
  * `req_bits` of `op` are demanded by the consumer. */
 static IrOperand strip_low_bits_ext(IrOperand op, int req_bits, int nv, const int *ndefs,
@@ -1516,7 +1695,9 @@ bool pass_const_fold_dce(IrFunc *fn) {
     int *pre_uses = (int *)arena_alloc((size_t)(nv + 1) * sizeof(int));
     uint8_t *sbits = (uint8_t *)arena_alloc((size_t)(nv + 1) * sizeof(uint8_t));
     uint8_t *ubits = (uint8_t *)arena_alloc((size_t)(nv + 1) * sizeof(uint8_t));
+    bool *only_low32 = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
     bool has_narrow_cand = false;
+    bool has_low32_cand = false;
 
     for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
       for (IrInst *in = bb->head; in; in = in->next) {
@@ -1527,6 +1708,10 @@ bool pass_const_fold_dce(IrFunc *fn) {
         if ((in->op == IR_ASHR && in->args[1].kind == OP_IMM) ||
             (in->op == IR_AND && in->args[1].kind == OP_IMM && in->args[1].imm > 0)) {
           has_narrow_cand = true;
+          if ((in->op == IR_ASHR && (in->args[1].imm & 63) == 32) ||
+              (in->op == IR_AND && in->args[1].imm == 0xffffffffLL)) {
+            has_low32_cand = true;
+          }
         }
         if (in->call_args) {
           for (int i = 0; i < in->nargs; ++i) {
@@ -1549,10 +1734,14 @@ bool pass_const_fold_dce(IrFunc *fn) {
     }
     if (need_bits && has_narrow_cand) {
       compute_known_bits(fn, nv, ndefs, def_inst, sbits, ubits);
+      if (has_low32_cand) compute_only_low32(fn, nv, ndefs, only_low32);
     } else {
       for (int v = 0; v <= nv; ++v) sbits[v] = ubits[v] = 64;
     }
     need_bits = false;
+
+    bool used_known_bits = false;
+    bool used_only_low32 = false;
 
     for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
       for (IrInst *in = bb->head; in; in = in->next) {
@@ -1591,7 +1780,10 @@ bool pass_const_fold_dce(IrFunc *fn) {
           iter = true;
         }
 
-        /* Redundant narrow sign/zero-extension pruning & demanded-low-bits operand stripping */
+        /* Redundant narrow sign/zero-extension pruning & demanded-low-bits operand stripping.
+         * Note: forward `sbits`/`ubits` pruning relies on clean upper bits while backward
+         * `only_low32` pruning leaves dirty upper bits, so never fire both in the same sweep
+         * without recomputing dataflow in the next iteration. */
         if (in->op == IR_ASHR && in->args[0].kind == OP_VREG && in->args[1].kind == OP_IMM) {
           int k = (int)(in->args[1].imm & 63);
           int sv = in->args[0].vreg;
@@ -1602,16 +1794,26 @@ bool pass_const_fold_dce(IrFunc *fn) {
               int bits = 64 - k;
               IrOperand src = sh->args[0];
               while (src.kind == OP_VREG && src.vreg < nv && has_rep[src.vreg]) src = reps[src.vreg];
-              if (op_sbits_of(src, nv, sbits) <= bits) {
+              if (!used_only_low32 && op_sbits_of(src, nv, sbits) <= bits) {
                 has_rep[in->result] = true;
                 reps[in->result] = src;
+                used_known_bits = true;
+                iter = true;
+                need_bits = true;
+                continue;
+              }
+              if (!used_known_bits && k == 32 && in->result >= 0 && in->result < nv &&
+                  only_low32[in->result]) {
+                has_rep[in->result] = true;
+                reps[in->result] = src;
+                used_only_low32 = true;
                 iter = true;
                 need_bits = true;
                 continue;
               }
               if (src.kind == OP_VREG && src.vreg >= 0 && src.vreg < nv && ndefs[src.vreg] == 1) {
                 IrInst *alu = def_inst[src.vreg];
-                if (k == 32) {
+                if (!used_only_low32 && k == 32) {
                   if (!cfg_ready) {
                     ir_rebuild_cfg(fn);
                     cfg_ready = true;
@@ -1619,6 +1821,7 @@ bool pass_const_fold_dce(IrFunc *fn) {
                   if (is_bounded_i32_iv_sext(in, alu, nv, ndefs, def_inst, sbits)) {
                     has_rep[in->result] = true;
                     reps[in->result] = src;
+                    used_known_bits = true;
                     iter = true;
                     need_bits = true;
                     continue;
@@ -1641,10 +1844,21 @@ bool pass_const_fold_dce(IrFunc *fn) {
         } else if (in->op == IR_AND && in->args[1].kind == OP_IMM && in->args[1].imm > 0) {
           int64_t m = in->args[1].imm;
           int mb = imm_ubits(m);
-          if ((m & (m + 1)) == 0 && op_ubits_of(in->args[0], nv, ubits) <= mb) {
+          if (!used_only_low32 && (m & (m + 1)) == 0 && op_ubits_of(in->args[0], nv, ubits) <= mb) {
             has_rep[in->result] = true;
             reps[in->result] = in->args[0];
+            used_known_bits = true;
             iter = true;
+            need_bits = true;
+            continue;
+          }
+          if (!used_known_bits && m == 0xffffffffLL && in->result >= 0 && in->result < nv &&
+              only_low32[in->result]) {
+            has_rep[in->result] = true;
+            reps[in->result] = in->args[0];
+            used_only_low32 = true;
+            iter = true;
+            need_bits = true;
             continue;
           }
           if (mb >= 1 && mb <= 32) {
@@ -2386,11 +2600,15 @@ bool pass_if_convert(IrFunc *fn) {
     bool ok = true;
     int cnt1 = 0, cnt2 = 0;
     for (IrInst *in = arm1->head; in && in != arm1->tail; in = in->next) {
-      if (in->op == IR_PHI || !is_safe_speculate(in) || ++cnt1 > max_arm) { ok = false; break; }
+      if (in->op == IR_PHI || !is_safe_speculate(in)) { ok = false; break; }
+      if ((in->op == IR_SHL || in->op == IR_ASHR) && in->args[1].kind == OP_IMM) continue;
+      if (++cnt1 > max_arm) { ok = false; break; }
     }
     if (arm2 && ok) {
       for (IrInst *in = arm2->head; in && in != arm2->tail; in = in->next) {
-        if (in->op == IR_PHI || !is_safe_speculate(in) || ++cnt2 > max_arm) { ok = false; break; }
+        if (in->op == IR_PHI || !is_safe_speculate(in)) { ok = false; break; }
+        if ((in->op == IR_SHL || in->op == IR_ASHR) && in->args[1].kind == OP_IMM) continue;
+        if (++cnt2 > max_arm) { ok = false; break; }
       }
     }
     if (!ok) continue;
@@ -2611,8 +2829,16 @@ bool pass_tre(IrFunc *fn) {
   return true;
 }
 
-static bool can_inline_callee(const IrFunc *caller, const IrFunc *callee, int nargs, int max_insts,
-                              bool is_self, bool *out_is_hinted) {
+static int count_func_insts(const IrFunc *fn) {
+  int cnt = 0;
+  for (const IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (const IrInst *in = bb->head; in; in = in->next) cnt++;
+  }
+  return cnt;
+}
+
+static bool can_inline_callee(const IrFunc *caller, const IrFunc *callee, int nargs, int eff_max,
+                              bool is_self, int *out_cnt, bool *out_trivial_leaf) {
   if (!callee || callee->is_decl || callee->is_variadic) return false;
   if (is_self && callee->ret2 != 0) return false;
   if (!is_self && strcmp(callee->name, caller->name) == 0) return false;
@@ -2620,7 +2846,7 @@ static bool can_inline_callee(const IrFunc *caller, const IrFunc *callee, int na
   if (strncmp(callee->name, "diag_", 5) == 0 || strncmp(callee->name, "print_usage", 11) == 0)
     return false;
   if (!callee->blocks_head || callee->nparams != nargs) return false;
-  int eff_max = (!is_self && callee->is_inline && max_insts < 48) ? 48 : max_insts;
+  int lim = (!is_self && callee->is_inline && eff_max < 48) ? 48 : eff_max;
   int cnt = 0;
   for (const IrBlock *bb = callee->blocks_head; bb; bb = bb->next) {
     for (const IrInst *in = bb->head; in; in = in->next) {
@@ -2632,8 +2858,9 @@ static bool can_inline_callee(const IrFunc *caller, const IrFunc *callee, int na
       cnt++;
     }
   }
-  if (out_is_hinted) *out_is_hinted = callee->is_inline || ( !callee->blocks_head->next && cnt <= 8 );
-  return cnt <= eff_max;
+  if (out_cnt) *out_cnt = cnt;
+  if (out_trivial_leaf) *out_trivial_leaf = (!callee->blocks_head->next && cnt <= 10);
+  return cnt <= lim;
 }
 
 static IrFunc *clone_func_snapshot(const IrFunc *src) {
@@ -2879,6 +3106,41 @@ static void inline_one_call(IrFunc *caller, IrBlock *call_bb, IrInst *call_in, c
 
 bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unrolls) {
   bool any_changed = false;
+
+  /* Pre-count module-wide direct calls and address-taken functions for single-caller static inlining */
+  StrMap call_cnt_map, addr_taken_map;
+  strmap_init(&call_cnt_map);
+  strmap_init(&addr_taken_map);
+  for (IrGlobal *g = mod->globals_head; g; g = g->next) {
+    for (int i = 0; i < g->nitems; ++i) {
+      if (g->items[i].kind == DATA_SYM && g->items[i].sym)
+        strmap_put(&addr_taken_map, g->items[i].sym, (void *)1);
+    }
+  }
+  for (IrFunc *fn = mod->funcs_head; fn; fn = fn->next) {
+    if (fn->is_decl) continue;
+    for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+      for (IrInst *in = bb->head; in; in = in->next) {
+        if (in->op == IR_CALL && !in->indirect && in->callee) {
+          intptr_t cur = (intptr_t)strmap_get(&call_cnt_map, in->callee);
+          strmap_put(&call_cnt_map, in->callee, (void *)(cur + 1));
+        }
+        for (int i = 0; i < in->nargs; ++i) {
+          IrOperand a = ir_inst_arg(in, i);
+          if (a.kind == OP_GLOBAL && a.global_name && a.global_name[0] != '.')
+            strmap_put(&addr_taken_map, a.global_name, (void *)1);
+        }
+        if (in->op == IR_PHI) {
+          for (int i = 0; i < in->nphi; ++i) {
+            IrOperand a = in->phi_in[i].val;
+            if (a.kind == OP_GLOBAL && a.global_name && a.global_name[0] != '.')
+              strmap_put(&addr_taken_map, a.global_name, (void *)1);
+          }
+        }
+      }
+    }
+  }
+
   for (IrFunc *caller = mod->funcs_head; caller; caller = caller->next) {
     if (caller->is_decl) continue;
 
@@ -2892,7 +3154,8 @@ bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unr
             self_calls++;
         }
       }
-      if (self_calls > 0 && can_inline_callee(caller, caller, caller->nparams, 32, true, NULL)) {
+      if (self_calls > 0 &&
+          can_inline_callee(caller, caller, caller->nparams, 32, true, NULL, NULL)) {
         for (int u = 0; u < max_self_unrolls; ++u) {
           ir_rebuild_cfg(caller);
           IrFunc *snap = clone_func_snapshot(caller);
@@ -2914,17 +3177,102 @@ bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unr
       }
     }
 
+    int caller_insts = count_func_insts(caller);
     int budget = get_tune_config()->inline_budget;
+    int leaf_budget = 24;
+    int single_budget = 8;
+
+    /* Identify blocks inside natural loops of `caller` once per caller */
+    bool *in_loop_bb = NULL;
+    int loop_nb = 0;
+    if (caller->blocks_head && caller->blocks_head->next) {
+      DomInfo cdom;
+      dom_build(caller, &cdom);
+      loop_nb = cdom.nblocks;
+      in_loop_bb = (bool *)arena_alloc((size_t)(loop_nb + 1) * sizeof(bool));
+      int *lq = (int *)arena_alloc((size_t)(loop_nb + 1) * sizeof(int));
+      for (int ti = 0; ti < cdom.nrpo; ++ti) {
+        IrBlock *t = cdom.rpo[ti];
+        for (int si = 0; si < t->nsuccs; ++si) {
+          IrBlock *h = t->succs[si];
+          if (!dom_dominates(&cdom, h->id, t->id)) continue;
+          int qh = 0, qt = 0;
+          in_loop_bb[h->id] = true;
+          if (!in_loop_bb[t->id]) {
+            in_loop_bb[t->id] = true;
+            lq[qt++] = t->id;
+          }
+          while (qh < qt) {
+            IrBlock *cur = cdom.bbarr[lq[qh++]];
+            for (int pi = 0; pi < cur->npreds; ++pi) {
+              IrBlock *p = cur->preds[pi];
+              if (cdom.rpo_num[p->id] >= 0 && !in_loop_bb[p->id]) {
+                in_loop_bb[p->id] = true;
+                lq[qt++] = p->id;
+              }
+            }
+          }
+        }
+      }
+    }
+
     bool changed = true;
-    while (changed && budget-- > 0) {
+    while (changed) {
       changed = false;
+
       for (IrBlock *bb = caller->blocks_head; bb && !changed; bb = bb->next) {
+        bool hot_site = (in_loop_bb && bb->id >= 0 && bb->id < loop_nb && in_loop_bb[bb->id]);
         for (IrInst *in = bb->head; in; in = in->next) {
           if (in->op != IR_CALL || in->indirect || !in->callee) continue;
           IrFunc *callee = ir_find_func(mod, in->callee);
-          if (!can_inline_callee(caller, callee, in->nargs, max_insts, false, NULL)) continue;
+          if (!callee || callee->is_decl) continue;
+          intptr_t ccnt = (intptr_t)strmap_get(&call_cnt_map, callee->name);
+          bool single_static = callee->is_static && ccnt == 1 &&
+                               !strmap_has(&addr_taken_map, callee->name);
+
+          int eff_max = max_insts;
+          if (single_static && caller_insts < 550) {
+            eff_max = 64;
+          } else if (hot_site && caller_insts < 550) {
+            int hot_lim = (callee->is_static && ccnt <= 5) ? 36 : 24;
+            if (eff_max < hot_lim) eff_max = hot_lim;
+          }
+
+          int callee_cnt = 0;
+          bool trivial_leaf = false;
+          if (!can_inline_callee(caller, callee, in->nargs, eff_max, false, &callee_cnt,
+                                 &trivial_leaf))
+            continue;
+
+          if (single_static) {
+            if (single_budget <= 0 || caller_insts + callee_cnt > 620) continue;
+            single_budget--;
+            strmap_put(&call_cnt_map, callee->name, (void *)0);
+          } else if (trivial_leaf || callee->is_inline) {
+            if (leaf_budget <= 0) continue;
+            leaf_budget--;
+          } else {
+            if (budget <= 0) {
+              if (!(hot_site && leaf_budget > 0 && callee_cnt <= 40)) continue;
+              leaf_budget -= 4;
+            } else {
+              budget--;
+            }
+          }
+
+          for (const IrBlock *cbb = callee->blocks_head; cbb; cbb = cbb->next) {
+            for (const IrInst *cin = cbb->head; cin; cin = cin->next) {
+              if (cin->op == IR_CALL && !cin->indirect && cin->callee) {
+                intptr_t sc = (intptr_t)strmap_get(&call_cnt_map, cin->callee);
+                strmap_put(&call_cnt_map, cin->callee, (void *)(sc + 1));
+              }
+            }
+          }
+          strmap_put(&call_cnt_map, callee->name, (void *)(ccnt > 0 ? (ccnt - 1) : 0));
+
           ir_rebuild_cfg(callee);
           inline_one_call(caller, bb, in, callee);
+          caller_insts += callee_cnt;
           changed = true;
           any_changed = true;
           break;
@@ -3485,18 +3833,52 @@ void pass_thread_jumps(IrFunc *fn) {
   ir_rebuild_cfg(fn);
 }
 
-/* BlockLayout: sink short cold return/abort blocks to the end of the function */
+/* BlockLayout: Loop-depth-aware greedy trace layout maximizing fallthrough edges and sinking
+ * cold return/abort blocks to the end of the function. */
 void pass_block_layout(IrFunc *fn) {
   if (!fn->blocks_head || !fn->blocks_head->next) return;
-  IrBlock hot_h, cold_h;
-  hot_h.next = NULL; cold_h.next = NULL;
-  IrBlock *ht = &hot_h, *ct = &cold_h;
+  DomInfo dom;
+  dom_build(fn, &dom);
+  int nb = dom.nblocks;
+  if (nb <= 2) return;
 
-  for (IrBlock *bb = fn->blocks_head; bb;) {
-    IrBlock *nxt = bb->next;
-    bb->next = NULL;
-    bool is_cold = false;
-    if (bb != fn->blocks_head && bb->tail && bb->tail->op == IR_RET) {
+  int *loop_depth = (int *)arena_alloc((size_t)(nb + 1) * sizeof(int));
+  bool *is_cold = (bool *)arena_alloc((size_t)(nb + 1) * sizeof(bool));
+  bool *placed = (bool *)arena_alloc((size_t)(nb + 1) * sizeof(bool));
+  bool *in_l = (bool *)arena_alloc((size_t)(nb + 1) * sizeof(bool));
+  int *lq = (int *)arena_alloc((size_t)(nb + 1) * sizeof(int));
+
+  for (int ti = 0; ti < dom.nrpo; ++ti) {
+    IrBlock *t = dom.rpo[ti];
+    for (int si = 0; si < t->nsuccs; ++si) {
+      IrBlock *h = t->succs[si];
+      if (!dom_dominates(&dom, h->id, t->id)) continue;
+      memset(in_l, 0, (size_t)nb * sizeof(bool));
+      int qh = 0, qt = 0;
+      in_l[h->id] = true;
+      if (!in_l[t->id]) {
+        in_l[t->id] = true;
+        lq[qt++] = t->id;
+      }
+      while (qh < qt) {
+        IrBlock *cur = dom.bbarr[lq[qh++]];
+        for (int pi = 0; pi < cur->npreds; ++pi) {
+          IrBlock *p = cur->preds[pi];
+          if (dom.rpo_num[p->id] >= 0 && !in_l[p->id]) {
+            in_l[p->id] = true;
+            lq[qt++] = p->id;
+          }
+        }
+      }
+      for (int b = 0; b < nb; ++b) {
+        if (in_l[b]) loop_depth[b]++;
+      }
+    }
+  }
+
+  IrBlock *entry = fn->blocks_head;
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    if (bb != entry && bb->tail && bb->tail->op == IR_RET) {
       int cnt = 0;
       bool abort_call = false;
       for (IrInst *in = bb->head; in; in = in->next) {
@@ -3505,14 +3887,89 @@ void pass_block_layout(IrFunc *fn) {
             (strcmp(in->callee, "abort") == 0 || strcmp(in->callee, "exit") == 0))
           abort_call = true;
       }
-      if (abort_call || (cnt <= 2 && bb->npreds == 1)) is_cold = true;
+      if (abort_call || (cnt <= 2 && bb->npreds == 1)) is_cold[bb->id] = true;
     }
-    if (is_cold) { ct->next = bb; ct = bb; }
-    else { ht->next = bb; ht = bb; }
-    bb = nxt;
   }
-  ht->next = cold_h.next;
-  fn->blocks_head = hot_h.next;
-  fn->blocks_tail = cold_h.next ? ct : ht;
+
+  IrBlock **order = (IrBlock **)arena_alloc((size_t)(nb + 1) * sizeof(IrBlock *));
+  int nord = 0;
+  IrBlock *cur = entry;
+  placed[cur->id] = true;
+  order[nord++] = cur;
+
+  while (nord < dom.nrpo) {
+    /* 1. Try extending fallthrough trace from `cur` */
+    IrBlock *best = NULL;
+    int best_score = -1000000;
+    int cur_d = loop_depth[cur->id];
+    IrInst *term = cur->tail;
+    if (term && (term->op == IR_BR || term->op == IR_CONDBR)) {
+      IrBlock *cands[2] = {term->target_false, term->target_true};
+      int ncand = (term->op == IR_CONDBR) ? 2 : 1;
+      if (ncand == 1) cands[0] = term->target_true;
+      for (int ci = 0; ci < ncand; ++ci) {
+        IrBlock *s = cands[ci];
+        if (!s || placed[s->id] || is_cold[s->id] || dom.rpo_num[s->id] < 0) continue;
+        int sd = loop_depth[s->id];
+        int sc = sd * 100;
+        if (sd >= cur_d) sc += 500;
+        if (s->npreds == 1) sc += 40;
+        if (dom.rpo_num[s->id] > dom.rpo_num[cur->id]) sc += 20;
+        if (ci == 0) sc += 5; /* slightly prefer target_false fallthrough on CondBr */
+        if (sc > best_score) {
+          best_score = sc;
+          best = s;
+        }
+      }
+    }
+
+    /* 2. If trace ended, pick unplaced non-cold block keeping active inner loops contiguous */
+    if (!best) {
+      int best_rpo_sc = -1000000;
+      for (int ri = 0; ri < dom.nrpo; ++ri) {
+        IrBlock *b = dom.rpo[ri];
+        if (placed[b->id] || is_cold[b->id]) continue;
+        bool has_placed_pred = false;
+        bool all_fwd_placed = true;
+        for (int pi = 0; pi < b->npreds; ++pi) {
+          IrBlock *p = b->preds[pi];
+          if (placed[p->id]) has_placed_pred = true;
+          else if (dom.rpo_num[p->id] >= 0 && dom.rpo_num[p->id] < dom.rpo_num[b->id])
+            all_fwd_placed = false;
+        }
+        int sc = loop_depth[b->id] * 200 + (has_placed_pred ? 100 : 0) +
+                 (all_fwd_placed ? 50 : 0) - ri;
+        if (sc > best_rpo_sc) {
+          best_rpo_sc = sc;
+          best = b;
+        }
+      }
+    }
+    if (!best) break;
+    placed[best->id] = true;
+    order[nord++] = best;
+    cur = best;
+  }
+
+  /* Append cold & any remaining blocks */
+  for (int ri = 0; ri < dom.nrpo; ++ri) {
+    IrBlock *b = dom.rpo[ri];
+    if (!placed[b->id]) {
+      placed[b->id] = true;
+      order[nord++] = b;
+    }
+  }
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    if (!placed[bb->id]) {
+      placed[bb->id] = true;
+      order[nord++] = bb;
+    }
+  }
+
+  for (int i = 0; i < nord; ++i) {
+    order[i]->next = (i + 1 < nord) ? order[i + 1] : NULL;
+  }
+  fn->blocks_head = order[0];
+  fn->blocks_tail = order[nord - 1];
   ir_rebuild_cfg(fn);
 }

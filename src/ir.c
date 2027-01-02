@@ -97,6 +97,10 @@ bool ir_inst_is_term(IrOp op) {
   return op == IR_BR || op == IR_CONDBR || op == IR_SWITCH || op == IR_RET;
 }
 
+bool ir_op_is_vec(IrOp op) {
+  return op >= IR_VZERO128 && op <= IR_VPSLLD_IMM;
+}
+
 bool ir_block_terminated(const IrBlock *bb) {
   return bb && bb->tail && ir_inst_is_term(bb->tail->op);
 }
@@ -282,6 +286,17 @@ static const char *op_name(IrOp op) {
     case IR_VASTART: return "va_start";
     case IR_PHI: return "phi";
     case IR_COPY: return "copy";
+    case IR_VZERO128: return "vzero128";
+    case IR_VBCAST32: return "vbcast32";
+    case IR_VLOAD128: return "vload128";
+    case IR_VSTORE128: return "vstore128";
+    case IR_VADD32: return "vadd32";
+    case IR_VSUB32: return "vsub32";
+    case IR_VMUL32: return "vmul32";
+    case IR_VPAND128: return "vpand128";
+    case IR_VPOR128: return "vpor128";
+    case IR_VPXOR128: return "vpxor128";
+    case IR_VPSLLD_IMM: return "vpslld";
   }
   return "unk";
 }

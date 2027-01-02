@@ -20,6 +20,7 @@ struct VRegRange {
   bool has_fp_op;
   double references;
   double call_cost;
+  double call_saves;
   int length;
 };
 
@@ -76,6 +77,7 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp, co
   int *bb_start = (int *)arena_alloc((size_t)nblocks * sizeof(int));
   int *bb_end = (int *)arena_alloc((size_t)nblocks * sizeof(int));
   bool *is_alloca = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  bool *is_vec = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
   if (skip_vreg) {
     for (int v = 0; v < nv; ++v) {
       if (skip_vreg[v]) is_alloca[v] = true;
@@ -84,14 +86,46 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp, co
 
   int cur_pos = 0;
   int bi = 0;
+  bool any_vec = false;
   for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next, ++bi) {
     bbarr[bi] = bb;
     bb_start[bi] = cur_pos;
     for (IrInst *in = bb->head; in; in = in->next) {
       in->uid = cur_pos++;
       if (in->op == IR_ALLOCA && in->result >= 0) is_alloca[in->result] = true;
+      if (ir_op_is_vec(in->op)) {
+        any_vec = true;
+        if (in->result >= 0 && in->result < nv) is_vec[in->result] = true;
+        if (in->op == IR_VSTORE128 || in->op == IR_VPSLLD_IMM) {
+          if (in->args[0].kind == OP_VREG && in->args[0].vreg >= 0 && in->args[0].vreg < nv)
+            is_vec[in->args[0].vreg] = true;
+        } else if (in->op >= IR_VADD32 && in->op <= IR_VPXOR128) {
+          for (int k = 0; k < 2; ++k) {
+            if (in->args[k].kind == OP_VREG && in->args[k].vreg >= 0 && in->args[k].vreg < nv)
+              is_vec[in->args[k].vreg] = true;
+          }
+        }
+      }
     }
     bb_end[bi] = cur_pos > bb_start[bi] ? cur_pos - 1 : cur_pos;
+  }
+  if (any_vec) {
+    bool vchg = true;
+    while (vchg) {
+      vchg = false;
+      for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+        for (IrInst *in = bb->head; in; in = in->next) {
+          if (in->op == IR_COPY && in->result >= 0 && in->result < nv &&
+              in->args[0].kind == OP_VREG && in->args[0].vreg >= 0 && in->args[0].vreg < nv) {
+            int dv = in->result, sv = in->args[0].vreg;
+            if (is_vec[dv] != is_vec[sv]) {
+              is_vec[dv] = is_vec[sv] = true;
+              vchg = true;
+            }
+          }
+        }
+      }
+    }
   }
 
   /* Dense bitsets for backward liveness */
@@ -256,10 +290,15 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp, co
 
       if (in->op == IR_CALL) {
         total_calls++;
+        double save_freq = (clamped > 0) ? (double)weight
+                           : (b == 0)    ? 1.5
+                           : (bbarr[b]->npreds == 1) ? 0.35
+                                                     : 0.75;
         for (int k = 0; k < nact; ++k) {
           int lv = active_list[k];
           range_add_call(&ranges[lv], in);
           ranges[lv].call_cost += tune->call_mult * weight;
+          ranges[lv].call_saves += save_freq;
         }
       }
 
@@ -365,15 +404,32 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp, co
     res.intervals[oi] = r->iv;
 
     bool prefer_fp = (num_fp > 0 && r->fp_kinds != 0u && r->has_fp_op && !r->iv.crosses_call);
-    uint32_t free_m = prefer_fp ? (gpr_mask | fp_mask) : gpr_mask;
+    uint32_t free_m = is_vec[v] ? (r->iv.crosses_call ? 0u : fp_mask)
+                                : (prefer_fp ? (gpr_mask | fp_mask) : gpr_mask);
     for (int s = 0; s < r->nspans && free_m; ++s) {
       int a = r->spans[s].first, b = r->spans[s].last;
       for (int k = a; k <= b && free_m; ++k) free_m &= ~occupied[k];
     }
     if (free_m & fp_mask) free_m &= fp_mask;
     if (r->iv.crosses_call) {
-      if ((free_m & ~caller_mask) || (is_remat && is_remat[v]) || r->references <= r->call_cost)
+      uint32_t open_callee = free_m & ~caller_mask & res.used_callee_mask;
+      uint32_t new_callee = free_m & ~caller_mask & ~res.used_callee_mask;
+      uint32_t free_caller = free_m & caller_mask;
+      if (is_remat && is_remat[v]) {
         free_m &= ~caller_mask;
+      } else if (open_callee != 0) {
+        free_m = open_callee;
+      } else if (new_callee != 0 && free_caller != 0) {
+        double caller_dyn = 2.0 * r->call_saves;
+        double callee_dyn =
+            2.0 + ((abi_hint[v] >= 0 && (free_caller & (1u << abi_hint[v]))) ? 1.0 : 0.0);
+        if (caller_dyn < callee_dyn && r->ncalls <= 3) free_m = free_caller;
+        else free_m = new_callee;
+      } else if (new_callee != 0) {
+        free_m = new_callee;
+      } else if (r->references <= r->call_cost) {
+        free_m = 0;
+      }
     }
     if (!free_m) {
       res.is_spilled[v] = true;

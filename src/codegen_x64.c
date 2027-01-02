@@ -20,6 +20,11 @@ struct X64Ctx {
   int *spill_off;
   const IrInst **remat;
   bool *not_i64_min;
+  bool *fits_s32;
+  bool *nonneg_s32;
+  bool *only_low32;
+  bool *is_vec;
+  bool *is_bcast;
   int call_save_off[X64_NUM_CALLER];
   int saved_regs[X64_NUM_CALLEE];
   int nsaved_regs;
@@ -348,7 +353,40 @@ static const char *sub_reg_name(const char *r, int w) {
   return r;
 }
 
+static const char *vec_op_reg(const X64Ctx *c, IrOperand val, const char *scratch, StrBuf *os) {
+  if (val.kind == OP_VREG) {
+    const char *fp = fp_of_vreg(c, val.vreg);
+    if (fp) return fp;
+    if (c->spill_off[val.vreg] != 0) {
+      sb_printf(os, "  movdqu -%d(%%rbp), %s\n", c->spill_off[val.vreg], scratch);
+      return scratch;
+    }
+  }
+  sb_printf(os, "  pxor %s, %s\n", scratch, scratch);
+  return scratch;
+}
+
+static void store_vec_vreg(const X64Ctx *c, int v, const char *src_xmm, StrBuf *os) {
+  if (v < 0 || v >= c->ra.nvregs) return;
+  const char *fp = fp_of_vreg(c, v);
+  if (fp) {
+    if (strcmp(fp, src_xmm) != 0) sb_printf(os, "  movdqa %s, %s\n", src_xmm, fp);
+  } else if (c->spill_off[v] != 0) {
+    sb_printf(os, "  movdqu %s, -%d(%%rbp)\n", src_xmm, c->spill_off[v]);
+  }
+}
+
 static void emit_load_from(const X64Ctx *c, const char *addr, const IrInst *ld, StrBuf *os) {
+  if (ld->op == IR_VLOAD128) {
+    const char *fp = fp_of_vreg(c, ld->result);
+    if (fp) {
+      sb_printf(os, "  movdqu %s, %s\n", addr, fp);
+    } else {
+      sb_printf(os, "  movdqu %s, %%xmm0\n", addr);
+      store_vec_vreg(c, ld->result, "%xmm0", os);
+    }
+    return;
+  }
   const char *fp = fp_of_vreg(c, ld->result);
   if (fp) {
     sb_printf(os, "  %s %s, %s\n", ld->mem_float32 ? "movss" : "movsd", addr, fp);
@@ -378,6 +416,11 @@ static void emit_load_from(const X64Ctx *c, const char *addr, const IrInst *ld, 
 
 static void emit_store_to(const X64Ctx *c, const char *addr, const IrInst *st, StrBuf *os) {
   IrOperand val = ir_inst_arg(st, 0);
+  if (st->op == IR_VSTORE128) {
+    const char *vx = vec_op_reg(c, val, "%xmm0", os);
+    sb_printf(os, "  movdqu %s, %s\n", vx, addr);
+    return;
+  }
   if (val.kind == OP_VREG) {
     const char *fp = fp_of_vreg(c, val.vreg);
     if (fp) {
@@ -745,12 +788,40 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
         }
         break;
       }
-      /* Guard INT64_MIN / -1 so hardware idivq never traps with SIGFPE */
+      /* Fast 32-bit hardware `cltd; idivl` when dividend is in [0, INT32_MAX] & divisor fits s32 */
+      bool can_idiv32 =
+          ((a0.kind == OP_IMM && a0.imm >= 0 && a0.imm <= 2147483647LL) ||
+           (a0.kind == OP_VREG && a0.vreg >= 0 && c->nonneg_s32 && c->nonneg_s32[a0.vreg])) &&
+          ((a1.kind == OP_IMM && a1.imm >= -2147483648LL && a1.imm <= 2147483647LL) ||
+           (a1.kind == OP_VREG && a1.vreg >= 0 && c->fits_s32 && c->fits_s32[a1.vreg]));
       const char *dr = gpr_of_op(c, a1);
       if (!dr) {
         load_op(c, a1, "%rcx", os);
         dr = "%rcx";
       }
+      if (can_idiv32) {
+        const char *sr0 = gpr_of_op(c, a0);
+        if (sr0) sb_printf(os, "  movl %s, %%eax\n", sub_reg_name(sr0, 4));
+        else load_op(c, a0, "%rax", os);
+        sb_printf(os, "  cltd\n  idivl %s\n", sub_reg_name(dr, 4));
+        if (in->op == IR_SREM) {
+          /* a0 >= 0 => remainder in [0, INT32_MAX], already zero-extended in %rdx */
+          store_vreg(c, in->result, "%rdx", os);
+        } else {
+          const char *dp = gpr_of_vreg(c, in->result);
+          const char *dst = dp ? dp : "%rax";
+          if (c->only_low32 && in->result >= 0 && c->only_low32[in->result]) {
+            if (strcmp(dst, "%rax") != 0)
+              sb_printf(os, "  movl %%eax, %s\n", sub_reg_name(dst, 4));
+          } else {
+            sb_printf(os, "  movslq %%eax, %s\n", dst);
+          }
+          if (!dp) store_vreg(c, in->result, dst, os);
+        }
+        break;
+      }
+
+      /* Guard INT64_MIN / -1 so hardware idivq never traps with SIGFPE */
       load_op(c, a0, "%rax", os);
       bool safe_dividend = (a0.kind == OP_IMM && a0.imm != INT64_MIN) ||
                            (a0.kind == OP_VREG && a0.vreg >= 0 && c->not_i64_min &&
@@ -1143,6 +1214,17 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
       break;
     }
     case IR_COPY: {
+      if (in->result >= 0 && c->is_vec && c->is_vec[in->result]) {
+        const char *sx = vec_op_reg(c, a0, "%xmm0", os);
+        store_vec_vreg(c, in->result, sx, os);
+        break;
+      }
+      const char *dfp = fp_of_vreg(c, in->result);
+      const char *sfp = (a0.kind == OP_VREG) ? fp_of_vreg(c, a0.vreg) : NULL;
+      if (dfp && sfp) {
+        if (strcmp(dfp, sfp) != 0) sb_printf(os, "  movsd %s, %s\n", sfp, dfp);
+        break;
+      }
       const char *dp = phys_of_vreg(c, in->result);
       if (dp && strncmp(dp, "%xmm", 4) != 0) {
         load_op(c, a0, dp, os);
@@ -1416,6 +1498,117 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
     }
     case IR_PHI:
       break;
+    case IR_VZERO128: {
+      const char *fp = fp_of_vreg(c, in->result);
+      const char *dst = fp ? fp : "%xmm0";
+      sb_printf(os, "  pxor %s, %s\n", dst, dst);
+      if (!fp) store_vec_vreg(c, in->result, dst, os);
+      break;
+    }
+    case IR_VBCAST32: {
+      const char *fp = fp_of_vreg(c, in->result);
+      const char *dst = fp ? fp : "%xmm0";
+      if (a0.kind == OP_IMM && a0.imm == 0) {
+        sb_printf(os, "  pxor %s, %s\n", dst, dst);
+      } else {
+        const char *sr = gpr_of_op(c, a0);
+        if (!sr) {
+          load_op(c, a0, "%rax", os);
+          sr = "%rax";
+        }
+        sb_printf(os, "  movd %s, %s\n  pshufd $0, %s, %s\n", sub_reg_name(sr, 4), dst, dst, dst);
+      }
+      if (!fp) store_vec_vreg(c, in->result, dst, os);
+      break;
+    }
+    case IR_VLOAD128: {
+      char *addr = format_ptr_mem(c, NULL, a0, "%rcx", "%rdx", os);
+      emit_load_from(c, addr, in, os);
+      break;
+    }
+    case IR_VSTORE128: {
+      char *addr = format_ptr_mem(c, NULL, a1, "%rcx", "%rdx", os);
+      emit_store_to(c, addr, in, os);
+      break;
+    }
+    case IR_VADD32:
+    case IR_VSUB32:
+    case IR_VPAND128:
+    case IR_VPOR128:
+    case IR_VPXOR128: {
+      const char *mnem = (in->op == IR_VADD32)     ? "paddd"
+                         : (in->op == IR_VSUB32)   ? "psubd"
+                         : (in->op == IR_VPAND128) ? "pand"
+                         : (in->op == IR_VPOR128)  ? "por"
+                                                   : "pxor";
+      bool comm = (in->op != IR_VSUB32);
+      const char *dfp = fp_of_vreg(c, in->result);
+      const char *v0 = vec_op_reg(c, a0, "%xmm0", os);
+      const char *v1 = vec_op_reg(c, a1, "%xmm1", os);
+      if (dfp) {
+        if (comm && strcmp(v1, dfp) == 0 && strcmp(v0, dfp) != 0) {
+          sb_printf(os, "  %s %s, %s\n", mnem, v0, dfp);
+        } else if (strcmp(v1, dfp) == 0 && strcmp(v0, dfp) != 0) {
+          sb_printf(os, "  movdqa %s, %%xmm0\n  %s %s, %%xmm0\n  movdqa %%xmm0, %s\n", v0, mnem,
+                    dfp, dfp);
+        } else {
+          if (strcmp(v0, dfp) != 0) sb_printf(os, "  movdqa %s, %s\n", v0, dfp);
+          sb_printf(os, "  %s %s, %s\n", mnem, v1, dfp);
+        }
+      } else {
+        if (strcmp(v0, "%xmm0") != 0) sb_printf(os, "  movdqa %s, %%xmm0\n", v0);
+        sb_printf(os, "  %s %s, %%xmm0\n", mnem, v1);
+        store_vec_vreg(c, in->result, "%xmm0", os);
+      }
+      break;
+    }
+    case IR_VPSLLD_IMM: {
+      int sh = (int)(a1.imm & 31);
+      const char *dfp = fp_of_vreg(c, in->result);
+      const char *dst = dfp ? dfp : "%xmm0";
+      const char *v0 = vec_op_reg(c, a0, "%xmm0", os);
+      if (strcmp(v0, dst) != 0) sb_printf(os, "  movdqa %s, %s\n", v0, dst);
+      if (sh > 0) sb_printf(os, "  pslld $%d, %s\n", sh, dst);
+      if (!dfp) store_vec_vreg(c, in->result, dst, os);
+      break;
+    }
+    case IR_VMUL32: {
+      /* Baseline SSE2 4-lane int32 multiply (`pmuludq` + `psrlq $32` + `pshufd $8` + `punpckldq`) */
+      const char *dfp = fp_of_vreg(c, in->result);
+      const char *dst = dfp ? dfp : "%xmm0";
+      const char *f0 = (a0.kind == OP_VREG) ? fp_of_vreg(c, a0.vreg) : NULL;
+      const char *f1 = (a1.kind == OP_VREG) ? fp_of_vreg(c, a1.vreg) : NULL;
+      bool bc0 = (a0.kind == OP_VREG && a0.vreg >= 0 && c->is_bcast && c->is_bcast[a0.vreg]);
+      bool bc1 = (a1.kind == OP_VREG && a1.vreg >= 0 && c->is_bcast && c->is_bcast[a1.vreg]);
+      if (f0 && f1 && (bc0 || bc1)) {
+        const char *va = bc0 ? f0 : f1;
+        const char *vb = bc0 ? f1 : f0;
+        sb_printf(os,
+                  "  movdqa %s, %%xmm1\n  psrlq $32, %%xmm1\n  pmuludq %s, %%xmm1\n"
+                  "  pshufd $8, %%xmm1, %%xmm1\n  movdqa %s, %%xmm0\n  pmuludq %s, %%xmm0\n"
+                  "  pshufd $8, %%xmm0, %s\n  punpckldq %%xmm1, %s\n",
+                  vb, va, vb, va, dst, dst);
+      } else {
+        const char *v0 = vec_op_reg(c, a0, "%xmm0", os);
+        if (strcmp(v0, "%xmm0") != 0) sb_printf(os, "  movdqa %s, %%xmm0\n", v0);
+        const char *v1 = vec_op_reg(c, a1, "%xmm1", os);
+        if (strcmp(v1, "%xmm1") != 0) sb_printf(os, "  movdqa %s, %%xmm1\n", v1);
+        sb_puts(os,
+                "  psrlq $32, %xmm0\n  psrlq $32, %xmm1\n  pmuludq %xmm1, %xmm0\n"
+                "  pshufd $8, %xmm0, %xmm0\n");
+        const char *v0b = vec_op_reg(c, a0, "%xmm1", os);
+        if (strcmp(v0b, "%xmm1") != 0) sb_printf(os, "  movdqa %s, %%xmm1\n", v0b);
+        if (f1) {
+          sb_printf(os, "  pmuludq %s, %%xmm1\n", f1);
+        } else if (dfp) {
+          const char *v1b = vec_op_reg(c, a1, dfp, os);
+          sb_printf(os, "  pmuludq %s, %%xmm1\n", v1b);
+        }
+        sb_printf(os, "  pshufd $8, %%xmm1, %s\n  punpckldq %%xmm0, %s\n", dst, dst);
+      }
+      if (!dfp) store_vec_vreg(c, in->result, dst, os);
+      break;
+    }
   }
 }
 
@@ -1465,10 +1658,13 @@ enum {
   FUSE_GEP_LOAD_ICMP_IMM_SET,
   FUSE_LOAD64_ALU,
   FUSE_GEP_LOAD64_ALU,
+  FUSE_LOAD32_ALU_LOW,
+  FUSE_GEP_LOAD32_ALU_LOW,
   FUSE_LOAD32_ALU_SEXT,
   FUSE_GEP_LOAD32_ALU_SEXT,
   FUSE_LOAD64_ICMP_REG_BR,
   FUSE_GEP_LOAD64_ICMP_REG_BR,
+  FUSE_REM_ZERO_BR,
   FUSE_SEXT
 };
 
@@ -1550,6 +1746,22 @@ static bool can_fuse_load64_alu(const IrInst *ld, const IrInst *alu) {
   return false;
 }
 
+static bool can_fuse_load32_alu_low(const IrInst *ld, const IrInst *alu, const bool *only_low32) {
+  if (!only_low32 || !ld || !alu || ld->op != IR_LOAD || ld->mem_volatile || ld->mem_float32 ||
+      ld->mem_width != 4 || ld->result < 0 || alu->result < 0 || !only_low32[alu->result])
+    return false;
+  if (alu->op == IR_ADD || alu->op == IR_AND || alu->op == IR_OR || alu->op == IR_XOR) {
+    IrOperand a0 = ir_inst_arg(alu, 0), a1 = ir_inst_arg(alu, 1);
+    return (a0.kind == OP_VREG && a0.vreg == ld->result) ||
+           (a1.kind == OP_VREG && a1.vreg == ld->result);
+  }
+  if (alu->op == IR_SUB) {
+    IrOperand a1 = ir_inst_arg(alu, 1);
+    return (a1.kind == OP_VREG && a1.vreg == ld->result);
+  }
+  return false;
+}
+
 static bool can_fuse_load32_alu_sext(const IrInst *ld, const IrInst *alu, const int *uses) {
   if (!ld || !alu || ld->op != IR_LOAD || ld->mem_volatile || ld->mem_float32 ||
       ld->mem_width != 4 || ld->result < 0)
@@ -1608,6 +1820,7 @@ static void sink_addr_geps_x64(IrFunc *fn) {
 
   int *ndefs = (int *)arena_alloc((size_t)nv * sizeof(int));
   int *uses = (int *)arena_alloc((size_t)nv * sizeof(int));
+  bool *is_param_v = (bool *)arena_alloc((size_t)nv * sizeof(bool));
   bool *is_alloca_v = (bool *)arena_alloc((size_t)nv * sizeof(bool));
   bool *bad_use = (bool *)arena_alloc((size_t)nv * sizeof(bool));
   IrInst **def_in = (IrInst **)arena_alloc((size_t)nv * sizeof(IrInst *));
@@ -1615,7 +1828,10 @@ static void sink_addr_geps_x64(IrFunc *fn) {
   bool *cross_bb = (bool *)arena_alloc((size_t)nv * sizeof(bool));
 
   for (int i = 0; i < fn->nparams; ++i) {
-    if (fn->params[i].vreg >= 0 && fn->params[i].vreg < nv) ndefs[fn->params[i].vreg]++;
+    if (fn->params[i].vreg >= 0 && fn->params[i].vreg < nv) {
+      ndefs[fn->params[i].vreg]++;
+      is_param_v[fn->params[i].vreg] = true;
+    }
   }
   for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
     for (IrInst *in = bb->head; in; in = in->next) {
@@ -1636,8 +1852,8 @@ static void sink_addr_geps_x64(IrFunc *fn) {
         int v = a.vreg;
         uses[v]++;
         if (def_bb[v] != bb) cross_bb[v] = true;
-        bool ok_addr = (in->op == IR_LOAD && i == 0) ||
-                       (in->op == IR_STORE && i == 1 &&
+        bool ok_addr = ((in->op == IR_LOAD || in->op == IR_VLOAD128) && i == 0) ||
+                       ((in->op == IR_STORE || in->op == IR_VSTORE128) && i == 1 &&
                         !(ir_inst_arg(in, 0).kind == OP_VREG && ir_inst_arg(in, 0).vreg == v));
         if (!ok_addr) bad_use[v] = true;
       }
@@ -1661,10 +1877,10 @@ static void sink_addr_geps_x64(IrFunc *fn) {
     if (!is_fusable_gep_stride(g->gep_stride)) continue;
     /* Already adjacent to its single user? */
     if (uses[v] == 1 && g->next &&
-        ((g->next->op == IR_LOAD && ir_inst_arg(g->next, 0).kind == OP_VREG &&
-          ir_inst_arg(g->next, 0).vreg == v) ||
-         (g->next->op == IR_STORE && ir_inst_arg(g->next, 1).kind == OP_VREG &&
-          ir_inst_arg(g->next, 1).vreg == v))) {
+        (((g->next->op == IR_LOAD || g->next->op == IR_VLOAD128) &&
+          ir_inst_arg(g->next, 0).kind == OP_VREG && ir_inst_arg(g->next, 0).vreg == v) ||
+         ((g->next->op == IR_STORE || g->next->op == IR_VSTORE128) &&
+          ir_inst_arg(g->next, 1).kind == OP_VREG && ir_inst_arg(g->next, 1).vreg == v))) {
       continue;
     }
 
@@ -1677,9 +1893,14 @@ static void sink_addr_geps_x64(IrFunc *fn) {
         do_sink[v] = true;
         any = true;
       } else if (b_op.kind == OP_VREG && b_op.vreg >= 0 && b_op.vreg < nv &&
-                 ndefs[b_op.vreg] <= 1 && !cross_bb[v] && uses[v] <= 4) {
-        do_sink[v] = true;
-        any = true;
+                 ndefs[b_op.vreg] <= 1) {
+        bool immut_base = (ndefs[b_op.vreg] == 1) &&
+                          (is_param_v[b_op.vreg] ||
+                           (def_bb[b_op.vreg] == fn->blocks_head && fn->blocks_head->npreds == 0));
+        if ((immut_base && uses[v] <= 32) || (!cross_bb[v] && uses[v] <= 6)) {
+          do_sink[v] = true;
+          any = true;
+        }
       }
     } else if (i_op.kind == OP_VREG && i_op.vreg >= 0 && i_op.vreg < nv &&
                !is_alloca_v[i_op.vreg] && ndefs[i_op.vreg] <= 1 && uses[v] == 1 && !cross_bb[v]) {
@@ -1694,7 +1915,7 @@ static void sink_addr_geps_x64(IrFunc *fn) {
 
   for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
     for (IrInst *in = bb->head; in; in = in->next) {
-      if (in->op == IR_LOAD) {
+      if (in->op == IR_LOAD || in->op == IR_VLOAD128) {
         IrOperand p = ir_inst_arg(in, 0);
         if (p.kind == OP_VREG && p.vreg >= 0 && p.vreg < nv && do_sink[p.vreg]) {
           IrInst *src_g = def_in[p.vreg];
@@ -1708,7 +1929,7 @@ static void sink_addr_geps_x64(IrFunc *fn) {
           ir_insert_before(bb, in, cg);
           ir_inst_set_arg(in, 0, op_vreg(cg->result));
         }
-      } else if (in->op == IR_STORE) {
+      } else if (in->op == IR_STORE || in->op == IR_VSTORE128) {
         IrOperand p = ir_inst_arg(in, 1);
         if (p.kind == OP_VREG && p.vreg >= 0 && p.vreg < nv && do_sink[p.vreg]) {
           IrInst *src_g = def_in[p.vreg];
@@ -1751,6 +1972,121 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
       for (int i = 0; i < in->nargs; ++i) {
         IrOperand a = ir_inst_arg(in, i);
         if (a.kind == OP_VREG && a.vreg >= 0 && a.vreg < fn->next_vreg) uses[a.vreg]++;
+      }
+    }
+  }
+
+  /* Precompute post-SSA narrow value & demanded-low32 properties before fusion & regalloc */
+  int nv = fn->next_vreg;
+  int *ndefs = (int *)arena_alloc((size_t)(nv + 1) * sizeof(int));
+  bool *is_param_v = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  bool *is_alloca_v = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  IrInst **def_in = (IrInst **)arena_alloc((size_t)(nv + 1) * sizeof(IrInst *));
+  IrInst **def_in2 = (IrInst **)arena_alloc((size_t)(nv + 1) * sizeof(IrInst *));
+  for (int i = 0; i < fn->nparams; ++i) {
+    if (fn->params[i].vreg >= 0 && fn->params[i].vreg < nv) is_param_v[fn->params[i].vreg] = true;
+  }
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      if (in->result >= 0 && in->result < nv) {
+        int cnd = ndefs[in->result]++;
+        if (cnd == 0) def_in[in->result] = in;
+        else if (cnd == 1) def_in2[in->result] = in;
+        if (in->op == IR_ALLOCA) is_alloca_v[in->result] = true;
+      }
+    }
+  }
+
+  c->is_vec = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  c->is_bcast = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  bool any_vec = false;
+  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+    for (IrInst *in = bb->head; in; in = in->next) {
+      if (!ir_op_is_vec(in->op)) continue;
+      any_vec = true;
+      if (in->result >= 0 && in->result < nv) {
+        c->is_vec[in->result] = true;
+        if (in->op == IR_VBCAST32 && ndefs[in->result] == 1) c->is_bcast[in->result] = true;
+      }
+      if (in->op == IR_VSTORE128 || in->op == IR_VPSLLD_IMM) {
+        if (in->args[0].kind == OP_VREG && in->args[0].vreg >= 0 && in->args[0].vreg < nv)
+          c->is_vec[in->args[0].vreg] = true;
+      } else if (in->op >= IR_VADD32 && in->op <= IR_VPXOR128) {
+        for (int k = 0; k < 2; ++k) {
+          if (in->args[k].kind == OP_VREG && in->args[k].vreg >= 0 && in->args[k].vreg < nv)
+            c->is_vec[in->args[k].vreg] = true;
+        }
+      }
+    }
+  }
+  if (any_vec) {
+    bool vchg = true;
+    while (vchg) {
+      vchg = false;
+      for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+        for (IrInst *in = bb->head; in; in = in->next) {
+          if (in->op == IR_COPY && in->result >= 0 && in->result < nv &&
+              in->args[0].kind == OP_VREG && in->args[0].vreg >= 0 && in->args[0].vreg < nv) {
+            int dv = in->result, sv = in->args[0].vreg;
+            if (c->is_vec[dv] != c->is_vec[sv]) {
+              c->is_vec[dv] = c->is_vec[sv] = true;
+              vchg = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  c->only_low32 = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  if (allow_sink) {
+    for (int v = 0; v < nv; ++v) {
+      c->only_low32[v] =
+          (!is_param_v[v] && !is_alloca_v[v] && !c->is_vec[v] && ndefs[v] >= 1 && uses[v] >= 1);
+    }
+    bool chg32 = true;
+    while (chg32) {
+      chg32 = false;
+      for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+        for (IrInst *in = bb->tail; in; in = in->prev) {
+          bool r32 = (in->result >= 0 && in->result < nv && c->only_low32[in->result]);
+#define X64_NEED64(opnd)                                                                  \
+  do {                                                                                    \
+    IrOperand _o = (opnd);                                                                \
+    if (_o.kind == OP_VREG && _o.vreg >= 0 && _o.vreg < nv && c->only_low32[_o.vreg]) {   \
+      c->only_low32[_o.vreg] = false;                                                     \
+      chg32 = true;                                                                       \
+    }                                                                                     \
+  } while (0)
+          if (in->op == IR_STORE) {
+            X64_NEED64(in->args[1]);
+            if (in->mem_volatile || in->mem_float32 || in->mem_width > 4) X64_NEED64(in->args[0]);
+          } else if (in->op == IR_VBCAST32) {
+          } else if (in->op == IR_AND && in->args[1].kind == OP_IMM && in->args[1].imm >= 0 &&
+                     in->args[1].imm <= 0xffffffffLL) {
+          } else if (in->op == IR_SHL && in->args[1].kind == OP_IMM &&
+                     ((in->args[1].imm & 63) >= 32 || r32)) {
+          } else if (in->op == IR_ADD || in->op == IR_SUB || in->op == IR_MUL || in->op == IR_OR ||
+                     in->op == IR_XOR) {
+            if (!r32) {
+              X64_NEED64(in->args[0]);
+              X64_NEED64(in->args[1]);
+            }
+          } else if (in->op == IR_NEG || in->op == IR_NOT || in->op == IR_COPY) {
+            if (!r32) X64_NEED64(in->args[0]);
+          } else if (in->op == IR_SELECT) {
+            X64_NEED64(in->args[0]);
+            if (!r32) {
+              X64_NEED64(in->args[1]);
+              X64_NEED64(in->args[2]);
+            }
+          } else if (in->call_args) {
+            for (int i = 0; i < in->nargs; ++i) X64_NEED64(in->call_args[i]);
+          } else {
+            for (int i = 0; i < in->nargs; ++i) X64_NEED64(in->args[i]);
+          }
+#undef X64_NEED64
+        }
       }
     }
   }
@@ -1840,6 +2176,13 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
             in = ld->next;
             continue;
           }
+          if (can_fuse_load32_alu_low(ld, ld->next, c->only_low32)) {
+            fuse_tag[in->uid] = FUSE_GEP_LOAD32_ALU_LOW;
+            fuse_tag[ld->uid] = fuse_tag[ld->next->uid] = FUSE_SKIP;
+            skip_vreg[in->result] = skip_vreg[ld->result] = true;
+            in = ld->next;
+            continue;
+          }
           if (can_fuse_load32_alu_sext(ld, ld->next, uses)) {
             IrInst *alu = ld->next, *sh = alu->next, *as = sh->next;
             fuse_tag[in->uid] = FUSE_GEP_LOAD32_ALU_SEXT;
@@ -1870,6 +2213,13 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
           in = in->next;
           continue;
         }
+        if (can_fuse_load32_alu_low(in, in->next, c->only_low32)) {
+          fuse_tag[in->uid] = FUSE_LOAD32_ALU_LOW;
+          fuse_tag[in->next->uid] = FUSE_SKIP;
+          skip_vreg[in->result] = true;
+          in = in->next;
+          continue;
+        }
         if (can_fuse_load32_alu_sext(in, in->next, uses)) {
           IrInst *alu = in->next, *sh = alu->next, *as = sh->next;
           fuse_tag[in->uid] = FUSE_LOAD32_ALU_SEXT;
@@ -1877,6 +2227,35 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
           skip_vreg[in->result] = skip_vreg[alu->result] = skip_vreg[sh->result] = true;
           in = as;
           continue;
+        }
+      }
+
+      /* 2/3-inst: SREM/UREM(var) + [ICmp(eq/ne, 0)] + CondBr -> test %rdx/%edx directly */
+      if ((in->op == IR_SREM || in->op == IR_UREM) && ir_inst_arg(in, 1).kind != OP_IMM &&
+          in->result >= 0 && uses[in->result] == 1 && in->next) {
+        if (in->next == bb->tail && in->next->op == IR_CONDBR &&
+            ir_inst_arg(in->next, 0).kind == OP_VREG &&
+            ir_inst_arg(in->next, 0).vreg == in->result) {
+          fuse_tag[in->uid] = FUSE_REM_ZERO_BR;
+          fuse_tag[in->next->uid] = FUSE_SKIP;
+          skip_vreg[in->result] = true;
+          in = in->next;
+          continue;
+        }
+        if (in->next->op == IR_ICMP) {
+          IrInst *cmp = in->next;
+          if ((cmp->pred == ICMP_EQ || cmp->pred == ICMP_NE) && cmp->result >= 0 &&
+              uses[cmp->result] == 1 && ir_inst_arg(cmp, 0).kind == OP_VREG &&
+              ir_inst_arg(cmp, 0).vreg == in->result && ir_inst_arg(cmp, 1).kind == OP_IMM &&
+              ir_inst_arg(cmp, 1).imm == 0 && cmp->next && cmp->next == bb->tail &&
+              cmp->next->op == IR_CONDBR && ir_inst_arg(cmp->next, 0).kind == OP_VREG &&
+              ir_inst_arg(cmp->next, 0).vreg == cmp->result) {
+            fuse_tag[in->uid] = FUSE_REM_ZERO_BR;
+            fuse_tag[cmp->uid] = fuse_tag[cmp->next->uid] = FUSE_SKIP;
+            skip_vreg[in->result] = skip_vreg[cmp->result] = true;
+            in = cmp->next;
+            continue;
+          }
         }
       }
 
@@ -1908,20 +2287,20 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
         }
       }
 
-      /* 2-inst: GEP + Load/Store */
+      /* 2-inst: GEP + Load/Store/VLoad128/VStore128 */
       if (in->op == IR_GEP && in->result >= 0 && uses[in->result] == 1 &&
           is_fusable_gep_stride(in->gep_stride) && in->next) {
         IrInst *nxt = in->next;
-        if (nxt->op == IR_LOAD && ir_inst_arg(nxt, 0).kind == OP_VREG &&
-            ir_inst_arg(nxt, 0).vreg == in->result) {
+        if ((nxt->op == IR_LOAD || nxt->op == IR_VLOAD128) &&
+            ir_inst_arg(nxt, 0).kind == OP_VREG && ir_inst_arg(nxt, 0).vreg == in->result) {
           fuse_tag[in->uid] = FUSE_GEP_LOAD;
           fuse_tag[nxt->uid] = FUSE_SKIP;
           skip_vreg[in->result] = true;
           in = nxt;
           continue;
         }
-        if (nxt->op == IR_STORE && ir_inst_arg(nxt, 1).kind == OP_VREG &&
-            ir_inst_arg(nxt, 1).vreg == in->result &&
+        if ((nxt->op == IR_STORE || nxt->op == IR_VSTORE128) &&
+            ir_inst_arg(nxt, 1).kind == OP_VREG && ir_inst_arg(nxt, 1).vreg == in->result &&
             !(ir_inst_arg(nxt, 0).kind == OP_VREG && ir_inst_arg(nxt, 0).vreg == in->result)) {
           fuse_tag[in->uid] = FUSE_GEP_STORE;
           fuse_tag[nxt->uid] = FUSE_SKIP;
@@ -1934,24 +2313,7 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
   }
 
   /* Identify single-def rematerializable vregs (constants, globals, and alloca+imm addresses) */
-  int nv = fn->next_vreg;
-  int *ndefs = (int *)arena_alloc((size_t)(nv + 1) * sizeof(int));
-  bool *is_param_v = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
-  bool *is_alloca_v = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
-  IrInst **def_in = (IrInst **)arena_alloc((size_t)(nv + 1) * sizeof(IrInst *));
   bool *is_remat = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
-  for (int i = 0; i < fn->nparams; ++i) {
-    if (fn->params[i].vreg >= 0 && fn->params[i].vreg < nv) is_param_v[fn->params[i].vreg] = true;
-  }
-  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
-    for (IrInst *in = bb->head; in; in = in->next) {
-      if (in->result >= 0 && in->result < nv) {
-        ndefs[in->result]++;
-        def_in[in->result] = in;
-        if (in->op == IR_ALLOCA) is_alloca_v[in->result] = true;
-      }
-    }
-  }
   if (allow_sink) {
     for (int v = 0; v < nv; ++v) {
       if (is_param_v[v] || ndefs[v] != 1 || skip_vreg[v] || !def_in[v]) continue;
@@ -1972,33 +2334,163 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
   }
 
   c->not_i64_min = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  c->fits_s32 = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  c->nonneg_s32 = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
+  bool *proven_iv_nn32 = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
   for (int i = 0; i < fn->nparams; ++i) {
     const IrParam *p = &fn->params[i];
     if (!p->is_float && !p->on_stack && p->ext_width > 0 && p->vreg >= 0 && p->vreg < nv &&
         ndefs[p->vreg] == 0) {
       c->not_i64_min[p->vreg] = true;
+      if (p->ext_width < 4 || (p->ext_width == 4 && !p->ext_unsigned)) c->fits_s32[p->vreg] = true;
+      if (p->ext_width < 4 && p->ext_unsigned) c->nonneg_s32[p->vreg] = true;
     }
   }
-  for (int pass = 0; pass < 2; ++pass) {
-    for (int v = 0; v < nv; ++v) {
-      if (is_param_v[v] || ndefs[v] != 1 || !def_in[v]) continue;
-      const IrInst *d = def_in[v];
-      if (d->op == IR_LOAD && !d->mem_volatile && !d->mem_float32 && d->mem_width < 8) {
-        c->not_i64_min[v] = true;
-      } else if (d->op == IR_ICMP || d->op == IR_FCMP || d->op == IR_LNOT) {
-        c->not_i64_min[v] = true;
-      } else if (d->op == IR_CALL && !d->ret_float && d->ret_ext >= 1 && d->ret_ext <= 6) {
-        c->not_i64_min[v] = true;
-      } else if ((d->op == IR_ASHR || d->op == IR_LSHR) && ir_inst_arg(d, 1).kind == OP_IMM &&
-                 (ir_inst_arg(d, 1).imm & 63) > 0) {
-        c->not_i64_min[v] = true;
-      } else if (d->op == IR_AND && ir_inst_arg(d, 1).kind == OP_IMM && ir_inst_arg(d, 1).imm >= 0) {
-        c->not_i64_min[v] = true;
-      } else if (d->op == IR_COPY) {
-        IrOperand s = ir_inst_arg(d, 0);
-        if ((s.kind == OP_IMM && s.imm != INT64_MIN) ||
-            (s.kind == OP_VREG && s.vreg >= 0 && s.vreg < nv && c->not_i64_min[s.vreg]))
-          c->not_i64_min[v] = true;
+  for (int v = 0; v < nv; ++v) {
+    if (is_param_v[v] || is_alloca_v[v] || c->is_vec[v] || ndefs[v] < 1) continue;
+    c->not_i64_min[v] = c->fits_s32[v] = c->nonneg_s32[v] = true;
+    if (ndefs[v] == 2 && def_in[v] && def_in2[v]) {
+      const IrInst *c1 = def_in[v], *c2 = def_in2[v];
+      if (c1->op != IR_COPY) { const IrInst *t = c1; c1 = c2; c2 = t; }
+      if (c1->op == IR_COPY && c1->args[0].kind == OP_IMM && c1->args[0].imm >= 0 &&
+          c2->op == IR_ADD && c2->args[0].kind == OP_VREG && c2->args[0].vreg == v &&
+          c2->args[1].kind == OP_IMM && c2->args[1].imm > 0 &&
+          c2->args[1].imm <= 1073741823LL &&
+          c1->args[0].imm <= 2147483647LL - c2->args[1].imm &&
+          c1->parent && c1->parent->tail && c1->parent->tail->op == IR_BR &&
+          c2->parent && c2->parent->tail && c2->parent->tail->op == IR_CONDBR &&
+          c2->next && c2->next->op == IR_ICMP && c2->next->next == c2->parent->tail &&
+          c2->parent->tail->args[0].kind == OP_VREG &&
+          c2->parent->tail->args[0].vreg == c2->next->result &&
+          c2->next->args[0].kind == OP_VREG && c2->next->args[0].vreg == v &&
+          c2->next->args[1].kind == OP_IMM) {
+        IrBlock *b_hdr = c1->parent->tail->target_true;
+        IrBlock *b_lat = c2->parent;
+        IrBlock *b_exit = b_lat->tail->target_false;
+        int64_t step = c2->args[1].imm, bound = c2->next->args[1].imm;
+        bool bound_ok = (c2->next->pred == ICMP_LT && bound <= 2147483647LL - step + 1) ||
+                        (c2->next->pred == ICMP_LE && bound <= 2147483647LL - step);
+        if (bound_ok && b_hdr && b_hdr->npreds == 2 && b_lat->tail->target_true == b_hdr &&
+            b_exit && b_exit != b_hdr) {
+          if (b_hdr == b_lat) {
+            proven_iv_nn32[v] = true;
+          } else if (fn->blocks_head != b_hdr && fn->nblocks <= 256) {
+            /* Verify `b_hdr` strictly dominates `b_lat` and `b_exit` cannot reach `b_lat`
+             * without passing through `b_hdr`. */
+            bool *vis = (bool *)arena_alloc((size_t)(fn->nblocks + 1) * sizeof(bool));
+            IrBlock **q = (IrBlock **)arena_alloc((size_t)(fn->nblocks + 1) * sizeof(IrBlock *));
+            int qh = 0, qt = 0;
+            vis[fn->blocks_head->id] = true;
+            q[qt++] = fn->blocks_head;
+            while (qh < qt) {
+              IrBlock *cur = q[qh++];
+              for (int si = 0; si < cur->nsuccs; ++si) {
+                IrBlock *s = cur->succs[si];
+                if (s != b_hdr && !vis[s->id]) {
+                  vis[s->id] = true;
+                  q[qt++] = s;
+                }
+              }
+            }
+            if (vis[c1->parent->id] && !vis[b_lat->id]) {
+              bool *vis2 = (bool *)arena_alloc((size_t)(fn->nblocks + 1) * sizeof(bool));
+              qh = qt = 0;
+              vis2[b_exit->id] = true;
+              q[qt++] = b_exit;
+              while (qh < qt) {
+                IrBlock *cur = q[qh++];
+                for (int si = 0; si < cur->nsuccs; ++si) {
+                  IrBlock *s = cur->succs[si];
+                  if (s != b_hdr && !vis2[s->id]) {
+                    vis2[s->id] = true;
+                    q[qt++] = s;
+                  }
+                }
+              }
+              if (!vis2[b_lat->id]) proven_iv_nn32[v] = true;
+            }
+          }
+        }
+      }
+    }
+  }
+  bool rng_chg = true;
+  while (rng_chg) {
+    rng_chg = false;
+    for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+      for (IrInst *d = bb->head; d; d = d->next) {
+        int v = d->result;
+        if (v < 0 || v >= nv || is_param_v[v] || is_alloca_v[v] || c->is_vec[v] ||
+            proven_iv_nn32[v])
+          continue;
+        if (!c->not_i64_min[v] && !c->fits_s32[v] && !c->nonneg_s32[v]) continue;
+        bool nm = false, fs = false, nn = false;
+        if (d->op == IR_LOAD && !d->mem_volatile && !d->mem_float32 && d->mem_width < 8) {
+          nm = true;
+          fs = (d->mem_width < 4 || !d->mem_unsigned);
+          nn = (d->mem_width < 4 && d->mem_unsigned);
+        } else if (d->op == IR_ICMP || d->op == IR_FCMP || d->op == IR_LNOT) {
+          nm = fs = nn = true;
+        } else if (d->op == IR_CALL && !d->ret_float && d->ret_ext >= 1 && d->ret_ext <= 6) {
+          nm = true;
+          fs = (d->ret_ext <= 5);
+          nn = (d->ret_ext == 2 || d->ret_ext == 4);
+        } else if (d->op == IR_ASHR && ir_inst_arg(d, 1).kind == OP_IMM) {
+          int64_t sh = ir_inst_arg(d, 1).imm & 63;
+          nm = (sh > 0);
+          if (sh >= 32) {
+            fs = true;
+            if (sh == 32 && d->args[0].kind == OP_VREG && d->args[0].vreg >= 0 &&
+                d->args[0].vreg < nv && ndefs[d->args[0].vreg] == 1) {
+              const IrInst *shl = def_in[d->args[0].vreg];
+              if (shl && shl->op == IR_SHL && shl->args[1].kind == OP_IMM &&
+                  (shl->args[1].imm & 63) == 32 && shl->args[0].kind == OP_VREG &&
+                  shl->args[0].vreg >= 0 && shl->args[0].vreg < nv &&
+                  c->nonneg_s32[shl->args[0].vreg]) {
+                nn = true;
+              }
+            }
+          }
+        } else if (d->op == IR_LSHR && ir_inst_arg(d, 1).kind == OP_IMM) {
+          int64_t sh = ir_inst_arg(d, 1).imm & 63;
+          nm = (sh > 0);
+          fs = nn = (sh >= 33);
+        } else if (d->op == IR_AND && ir_inst_arg(d, 1).kind == OP_IMM &&
+                   ir_inst_arg(d, 1).imm >= 0) {
+          nm = true;
+          fs = nn = (ir_inst_arg(d, 1).imm <= 2147483647LL);
+        } else if (d->op == IR_COPY) {
+          IrOperand s = ir_inst_arg(d, 0);
+          if (s.kind == OP_IMM) {
+            nm = (s.imm != INT64_MIN);
+            fs = (s.imm >= -2147483648LL && s.imm <= 2147483647LL);
+            nn = (s.imm >= 0 && s.imm <= 2147483647LL);
+          } else if (s.kind == OP_VREG && s.vreg >= 0 && s.vreg < nv) {
+            nm = c->not_i64_min[s.vreg];
+            fs = c->fits_s32[s.vreg];
+            nn = c->nonneg_s32[s.vreg];
+          }
+        } else if (d->op == IR_SELECT) {
+          IrOperand t = ir_inst_arg(d, 1), f = ir_inst_arg(d, 2);
+          bool t_nm = (t.kind == OP_IMM && t.imm != INT64_MIN) ||
+                      (t.kind == OP_VREG && t.vreg >= 0 && t.vreg < nv && c->not_i64_min[t.vreg]);
+          bool f_nm = (f.kind == OP_IMM && f.imm != INT64_MIN) ||
+                      (f.kind == OP_VREG && f.vreg >= 0 && f.vreg < nv && c->not_i64_min[f.vreg]);
+          bool t_fs = (t.kind == OP_IMM && t.imm >= -2147483648LL && t.imm <= 2147483647LL) ||
+                      (t.kind == OP_VREG && t.vreg >= 0 && t.vreg < nv && c->fits_s32[t.vreg]);
+          bool f_fs = (f.kind == OP_IMM && f.imm >= -2147483648LL && f.imm <= 2147483647LL) ||
+                      (f.kind == OP_VREG && f.vreg >= 0 && f.vreg < nv && c->fits_s32[f.vreg]);
+          bool t_nn = (t.kind == OP_IMM && t.imm >= 0 && t.imm <= 2147483647LL) ||
+                      (t.kind == OP_VREG && t.vreg >= 0 && t.vreg < nv && c->nonneg_s32[t.vreg]);
+          bool f_nn = (f.kind == OP_IMM && f.imm >= 0 && f.imm <= 2147483647LL) ||
+                      (f.kind == OP_VREG && f.vreg >= 0 && f.vreg < nv && c->nonneg_s32[f.vreg]);
+          nm = t_nm && f_nm;
+          fs = t_fs && f_fs;
+          nn = t_nn && f_nn;
+        }
+        if (c->not_i64_min[v] && !nm) { c->not_i64_min[v] = false; rng_chg = true; }
+        if (c->fits_s32[v] && !fs) { c->fits_s32[v] = false; rng_chg = true; }
+        if (c->nonneg_s32[v] && !nn) { c->nonneg_s32[v] = false; rng_chg = true; }
       }
     }
   }
@@ -2072,7 +2564,7 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
         }
       } else if (in->result >= 0 && !(allow_sink && skip_vreg[in->result]) &&
                  c->ra.reg_of[in->result] < 0 && c->spill_off[in->result] == 0) {
-        local_top += 8;
+        local_top += (c->is_vec && c->is_vec[in->result]) ? 16 : 8;
         c->spill_off[in->result] = local_top;
         any_spill = true;
       }
@@ -2313,6 +2805,29 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
         }
         continue;
       }
+      if (tag == FUSE_LOAD32_ALU_LOW || tag == FUSE_GEP_LOAD32_ALU_LOW) {
+        const IrInst *gep = (tag == FUSE_GEP_LOAD32_ALU_LOW) ? in : NULL;
+        const IrInst *ld = gep ? in->next : in;
+        const IrInst *alu = ld->next;
+        const char *mnem = (alu->op == IR_ADD)   ? "addl"
+                           : (alu->op == IR_SUB) ? "subl"
+                           : (alu->op == IR_AND) ? "andl"
+                           : (alu->op == IR_OR)  ? "orl"
+                                                 : "xorl";
+        IrOperand a0 = ir_inst_arg(alu, 0), a1 = ir_inst_arg(alu, 1);
+        IrOperand other = (a0.kind == OP_VREG && a0.vreg == ld->result) ? a1 : a0;
+        char *addr = format_ptr_mem(c, gep, ir_inst_arg(ld, 0), "%rcx", "%rdx", &fb);
+        const char *dp = gpr_of_vreg(c, alu->result);
+        if (dp && strstr(addr, dp) == NULL) {
+          load_op(c, other, dp, &fb);
+          sb_printf(&fb, "  %s %s, %s\n", mnem, addr, sub_reg_name(dp, 4));
+        } else {
+          load_op(c, other, "%rax", &fb);
+          sb_printf(&fb, "  %s %s, %%eax\n", mnem, addr);
+          store_vreg(c, alu->result, "%rax", &fb);
+        }
+        continue;
+      }
       if (tag == FUSE_LOAD32_ALU_SEXT || tag == FUSE_GEP_LOAD32_ALU_SEXT) {
         const IrInst *gep = (tag == FUSE_GEP_LOAD32_ALU_SEXT) ? in : NULL;
         const IrInst *ld = gep ? in->next : in;
@@ -2336,6 +2851,46 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, bool allow_sink, 
           sb_printf(&fb, "  %s %s, %%eax\n  movslq %%eax, %%rax\n", mnem, addr);
           store_vreg(c, as->result, "%rax", &fb);
         }
+        continue;
+      }
+      if (tag == FUSE_REM_ZERO_BR) {
+        const IrInst *br = (in->next->op == IR_CONDBR) ? in->next : in->next->next;
+        IrCmpPred pred = (in->next->op == IR_CONDBR) ? ICMP_NE : in->next->pred;
+        IrOperand a0 = ir_inst_arg(in, 0), a1 = ir_inst_arg(in, 1);
+        const char *dr = gpr_of_op(c, a1);
+        if (!dr) {
+          load_op(c, a1, "%rcx", &fb);
+          dr = "%rcx";
+        }
+        if (in->op == IR_UREM) {
+          load_op(c, a0, "%rax", &fb);
+          sb_printf(&fb, "  xorl %%edx, %%edx\n  divq %s\n  testq %%rdx, %%rdx\n", dr);
+        } else {
+          bool can_idiv32 =
+              ((a0.kind == OP_IMM && a0.imm >= 0 && a0.imm <= 2147483647LL) ||
+               (a0.kind == OP_VREG && a0.vreg >= 0 && c->nonneg_s32 && c->nonneg_s32[a0.vreg])) &&
+              ((a1.kind == OP_IMM && a1.imm >= -2147483648LL && a1.imm <= 2147483647LL) ||
+               (a1.kind == OP_VREG && a1.vreg >= 0 && c->fits_s32 && c->fits_s32[a1.vreg]));
+          if (can_idiv32) {
+            const char *sr0 = gpr_of_op(c, a0);
+            if (sr0) sb_printf(&fb, "  movl %s, %%eax\n", sub_reg_name(sr0, 4));
+            else load_op(c, a0, "%rax", &fb);
+            sb_printf(&fb, "  cltd\n  idivl %s\n  testl %%edx, %%edx\n", sub_reg_name(dr, 4));
+          } else {
+            load_op(c, a0, "%rax", &fb);
+            bool safe_dividend = (a0.kind == OP_IMM && a0.imm != INT64_MIN) ||
+                                 (a0.kind == OP_VREG && a0.vreg >= 0 && c->not_i64_min &&
+                                  c->not_i64_min[a0.vreg]);
+            if (safe_dividend) {
+              sb_printf(&fb, "  cqto\n  idivq %s\n  testq %%rdx, %%rdx\n", dr);
+            } else {
+              int id = c->div_lbl_id++;
+              sb_printf(&fb, "  xorl %%edx, %%edx\n  cmpq $-1, %s\n  je .Lsdiv_done_%d\n", dr, id);
+              sb_printf(&fb, "  cqto\n  idivq %s\n.Lsdiv_done_%d:\n  testq %%rdx, %%rdx\n", dr, id);
+            }
+          }
+        }
+        emit_condbr_cc(fn->name, pred, br, next_bb, &fb);
         continue;
       }
       if (tag == FUSE_SEXT) {

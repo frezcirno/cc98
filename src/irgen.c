@@ -1861,6 +1861,7 @@ IrModule *irgen_module(AstObj *tu, bool is_rv64) {
   GenCtx g;
   memset(&g, 0, sizeof(g));
   g.mod = ir_module_new();
+  g.mod->is_rv64 = is_rv64;
   g.rv64 = is_rv64;
 
   /* First pass: register function prototypes & global data */
