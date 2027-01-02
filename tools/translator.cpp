@@ -383,7 +383,7 @@ int main(int argc, char** argv) {
         auto rit = entry.ra.regOf.find(iv.vreg);
         std::string regStr = (rit != entry.ra.regOf.end()) ? entry.regNames[rit->second] : "SPILL";
         *out << "      {\"vreg\": " << iv.vreg << ", \"start\": " << iv.start
-             << ", \"end\": " << iv.end
+             << ", \"end\": " << iv.end << ", \"segments\": " << iv.segments
              << ", \"crossesCall\": " << (iv.crossesCall ? "true" : "false") << ", \"reg\": \""
              << cc98::ir::escapeJson(regStr) << "\"}"
              << (ii + 1 < entry.ra.intervals.size() ? "," : "") << "\n";

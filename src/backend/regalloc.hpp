@@ -1,6 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <set>
@@ -17,19 +20,24 @@ struct LiveInterval {
   int start = std::numeric_limits<int>::max();
   int end = -1;
   bool crossesCall = false;
+  int segments = 0;
 };
 
 struct RegAllocResult {
   std::vector<LiveInterval> intervals;
   std::unordered_map<int, int> regOf;  // vreg -> physical register index [0, numRegs)
   std::unordered_set<int> spilled;     // vregs spilled to stack
+  // A bit identifies a physical caller-save register that needs a local
+  // save/reload around this particular call.
+  std::unordered_map<const ir::Inst*, uint32_t> saveAtCall;
+  uint32_t callSaveMask = 0;
   std::set<int> usedRegs;              // all physical register indices used
   std::set<int> usedCalleeRegs;        // subset in [numCallerSaved, numRegs)
 };
 
-class LinearScanAllocator {
+class RegisterAllocator {
  public:
-  // Registers [0, numCallerSaved) are caller-saved (cannot hold values across Call).
+  // Registers [0, numCallerSaved) are caller-saved.
   // Registers [numCallerSaved, numCallerSaved + numCalleeSaved) are callee-saved.
   static RegAllocResult allocate(const ir::Function& fn, int numCallerSaved, int numCalleeSaved) {
     RegAllocResult res;
@@ -45,16 +53,12 @@ class LinearScanAllocator {
       }
     }
 
-    // 1. Sequential program points & Call positions
+    // 1. Number program points in layout order
     std::unordered_map<const ir::BasicBlock*, int> bbStart, bbEnd;
-    std::vector<std::pair<int, int>> calls;  // (pos, result vreg)
     int curPos = 0;
     for (const auto& bb : fn.blocks) {
       bbStart[bb.get()] = curPos;
-      for (const auto& inst : bb->insts) {
-        if (inst->op == ir::Opcode::Call) calls.push_back({curPos, inst->result});
-        ++curPos;
-      }
+      curPos += static_cast<int>(bb->insts.size());
       bbEnd[bb.get()] = curPos > bbStart[bb.get()] ? curPos - 1 : curPos;
     }
 
@@ -98,164 +102,133 @@ class LinearScanAllocator {
       }
     }
 
-    // 4. Build LiveIntervals
-    std::unordered_map<int, LiveInterval> intervalMap;
-    auto touch = [&](int vreg, int pos) {
-      if (vreg < 0 || allocaVRegs.count(vreg)) return;
-      auto& iv = intervalMap[vreg];
-      iv.vreg = vreg;
-      if (pos < iv.start) iv.start = pos;
-      if (pos > iv.end) iv.end = pos;
+    // 4. Work backwards within each block. A read and the following write
+    // occupy different slots, so an instruction may reuse its last input.
+    // Slot zero holds all incoming parameters until the prologue is done.
+    struct Range {
+      LiveInterval iv;
+      std::vector<std::pair<int, int>> spans;  // inclusive, block-local
+      std::vector<const ir::Inst*> calls;
+      int hint = -1;
+      double references = 0;
+      double callCost = 0;
+      int length = 0;
+
+      void add(int first, int last) {
+        spans.emplace_back(first, last);
+        length += last - first + 1;
+        iv.start = std::min(iv.start, (first + 1) / 2 - 1);
+        iv.end = std::max(iv.end, (last + 1) / 2 - 1);
+      }
     };
+    std::vector<Range> ranges(fn.nextVReg);
+    for (const auto& p : fn.params) ranges[p.vreg].add(0, 0);
 
-    for (const auto& p : fn.params) touch(p.vreg, -1);
-
+    // Approximate loop weight from layout back edges. This heuristic affects
+    // spill costs only. It never participates in liveness or correctness.
+    std::vector<int> depthDelta(curPos + 1);
     for (const auto& bb : fn.blocks) {
-      int bStart = bbStart[bb.get()];
-      int bEnd = bbEnd[bb.get()];
-      for (int v : liveIn[bb.get()]) touch(v, bStart);
-      for (int v : liveOut[bb.get()]) {
-        touch(v, bStart);
-        touch(v, bEnd);
-      }
-      int pos = bStart;
-      for (const auto& inst : bb->insts) {
-        for (const auto& arg : inst->args) {
-          if (arg.isVReg()) touch(arg.vreg, pos);
-        }
-        if (inst->result >= 0) touch(inst->result, pos);
-        ++pos;
-      }
-    }
-
-    for (auto& [vreg, iv] : intervalMap) {
-      for (const auto& [cp, callRes] : calls) {
-        // A vreg that is live-in to a block starting with a Call has iv.start == cp
-        // (and vreg != callRes); it still crosses that call if used after cp.
-        if ((iv.start < cp || (iv.start == cp && vreg != callRes)) && iv.end > cp) {
-          iv.crossesCall = true;
-          break;
+      for (auto* succ : bb->succs) {
+        if (bbStart[succ] <= bbStart[bb.get()]) {
+          ++depthDelta[bbStart[succ]];
+          --depthDelta[bbEnd[bb.get()] + 1];
         }
       }
-      res.intervals.push_back(iv);
     }
-
-    std::sort(res.intervals.begin(), res.intervals.end(),
-              [](const LiveInterval& a, const LiveInterval& b) {
-                if (a.start != b.start) return a.start < b.start;
-                return a.vreg < b.vreg;
-              });
-
-    // Collect Copy coalescing hints: Copy(dst, src) prefers same physical register
-    std::unordered_map<int, int> copyHint;
+    int depth = 0;
     for (const auto& bb : fn.blocks) {
-      for (const auto& inst : bb->insts) {
-        if (inst->op == ir::Opcode::Copy && inst->result >= 0 && !inst->args.empty() &&
-            inst->args[0].isVReg()) {
-          int dst = inst->result;
-          int src = inst->args[0].vreg;
-          if (!copyHint.count(dst)) copyHint[dst] = src;
-          if (!copyHint.count(src)) copyHint[src] = dst;
+      int start = bbStart[bb.get()], end = bbEnd[bb.get()];
+      depth += depthDelta[start];
+      const int weight = 1 << (2 * std::min(3, depth));
+      std::unordered_map<int, int> last;
+      for (int v : liveOut[bb.get()]) last[v] = 2 * end + 2;
+      int pos = end;
+      for (auto it = bb->insts.rbegin(); it != bb->insts.rend(); ++it, --pos) {
+        const auto& inst = **it;
+        int d = inst.result;
+        if (d >= 0 && !allocaVRegs.count(d)) {
+          auto live = last.find(d);
+          int write = 2 * pos + 2;
+          ranges[d].add(write, live == last.end() ? write : live->second);
+          ranges[d].references += weight;
+          if (live != last.end()) last.erase(live);
+        }
+        // At this point last excludes the call result and arguments dying
+        // here, even at block entry or when a coalesced vreg is redefined.
+        if (inst.op == ir::Opcode::Call) {
+          for (const auto& item : last) {
+            auto& range = ranges[item.first];
+            range.calls.push_back(&inst);
+            range.callCost += 2 * weight;
+          }
+        }
+        for (const auto& arg : inst.args) {
+          if (!arg.isVReg() || allocaVRegs.count(arg.vreg)) continue;
+          last.emplace(arg.vreg, 2 * pos + 1);
+          auto& src = ranges[arg.vreg];
+          src.references += weight;
+          if (inst.op == ir::Opcode::Copy && d >= 0) {
+            src.hint = d;
+            ranges[d].hint = arg.vreg;
+          }
         }
       }
+      for (const auto& [v, finish] : last) ranges[v].add(2 * start + 1, finish);
     }
 
-    // 5. Linear Scan with separate caller-saved and callee-saved free pools
-    std::vector<int> freeCaller, freeCallee;
-    for (int r = numCallerSaved - 1; r >= 0; --r) freeCaller.push_back(r);
-    for (int r = numRegs - 1; r >= numCallerSaved; --r) freeCallee.push_back(r);
-
-    struct ActiveEntry {
-      int vreg;
-      int end;
-      int reg;
-    };
-    std::vector<ActiveEntry> active;
-
-    auto sortActive = [&]() {
-      std::sort(active.begin(), active.end(),
-                [](const ActiveEntry& a, const ActiveEntry& b) { return a.end < b.end; });
-    };
-
-    auto recordReg = [&](int vreg, int reg) {
-      res.regOf[vreg] = reg;
+    // 5. Allocate high spill-cost values first. A single physical register
+    // covers all segments of a value, but unrelated values can fill holes.
+    // One mask per slot avoids building a quadratic interference matrix.
+    assert(numRegs > 0 && numRegs < 32);
+    const uint32_t all = (1u << numRegs) - 1;
+    const uint32_t caller = (1u << numCallerSaved) - 1;
+    std::vector<uint32_t> occupied(2 * curPos + 1);
+    std::vector<std::pair<double, int>> order;
+    for (int v = 0; v < fn.nextVReg; ++v) {
+      auto& range = ranges[v];
+      if (range.spans.empty()) continue;
+      range.iv.vreg = v;
+      range.iv.crossesCall = !range.calls.empty();
+      range.iv.segments = static_cast<int>(range.spans.size());
+      order.emplace_back(-range.references / std::sqrt(range.length), v);
+    }
+    std::sort(order.begin(), order.end());
+    for (const auto& [score, v] : order) {
+      const auto& range = ranges[v];
+      res.intervals.push_back(range.iv);
+      uint32_t free = all;
+      for (auto [first, last] : range.spans) {
+        for (int i = first; i <= last && free; ++i) free &= ~occupied[i];
+        if (!free) break;
+      }
+      if (range.iv.crossesCall) {
+        // Prefer callee-saved locations. Split around calls only if the
+        // estimated save/reload cost is lower than spilling every reference.
+        if ((free & ~caller) || range.references <= range.callCost) free &= ~caller;
+      }
+      if (!free) {
+        res.spilled.insert(v);
+        continue;
+      }
+      int reg = __builtin_ctz(free);
+      auto hint = res.regOf.find(range.hint);
+      if (hint != res.regOf.end() && (free & (1u << hint->second))) reg = hint->second;
+      uint32_t mask = 1u << reg;
+      for (auto [first, last] : range.spans) {
+        for (int i = first; i <= last; ++i) occupied[i] |= mask;
+      }
+      res.regOf[v] = reg;
       res.usedRegs.insert(reg);
-      if (reg >= numCallerSaved) res.usedCalleeRegs.insert(reg);
-    };
-
-    auto takeSpecific = [](std::vector<int>& pool, int targetReg) -> bool {
-      auto it = std::find(pool.begin(), pool.end(), targetReg);
-      if (it == pool.end()) return false;
-      pool.erase(it);
-      return true;
-    };
-
-    for (const auto& cur : res.intervals) {
-      // Expire old intervals (e.end <= cur.start allows in-place reuse of dying operand regs)
-      active.erase(
-          std::remove_if(active.begin(), active.end(),
-                         [&](const ActiveEntry& e) {
-                           if (e.end <= cur.start) {
-                             if (e.reg < numCallerSaved)
-                               freeCaller.push_back(e.reg);
-                             else
-                               freeCallee.push_back(e.reg);
-                             return true;
-                           }
-                           return false;
-                         }),
-          active.end());
-
-      int chosen = -1;
-      // Check Copy coalescing hint first
-      auto hIt = copyHint.find(cur.vreg);
-      if (hIt != copyHint.end()) {
-        auto rIt = res.regOf.find(hIt->second);
-        if (rIt != res.regOf.end()) {
-          int prefReg = rIt->second;
-          if (!cur.crossesCall && prefReg < numCallerSaved && takeSpecific(freeCaller, prefReg)) {
-            chosen = prefReg;
-          } else if (prefReg >= numCallerSaved && takeSpecific(freeCallee, prefReg)) {
-            chosen = prefReg;
-          }
-        }
-      }
-
-      if (chosen < 0 && !cur.crossesCall && !freeCaller.empty()) {
-        chosen = freeCaller.back();
-        freeCaller.pop_back();
-      } else if (chosen < 0 && !freeCallee.empty()) {
-        chosen = freeCallee.back();
-        freeCallee.pop_back();
-      }
-
-      if (chosen >= 0) {
-        recordReg(cur.vreg, chosen);
-        active.push_back({cur.vreg, cur.end, chosen});
-        sortActive();
-      } else {
-        // Find the farthest-ending compatible active victim to spill
-        int victimIdx = -1;
-        for (int i = static_cast<int>(active.size()) - 1; i >= 0; --i) {
-          if (cur.crossesCall && active[i].reg < numCallerSaved) continue;
-          if (active[i].end > cur.end) {
-            victimIdx = i;
-          }
-          break;
-        }
-        if (victimIdx >= 0) {
-          ActiveEntry victim = active[victimIdx];
-          active.erase(active.begin() + victimIdx);
-          res.regOf.erase(victim.vreg);
-          res.spilled.insert(victim.vreg);
-          recordReg(cur.vreg, victim.reg);
-          active.push_back({cur.vreg, cur.end, victim.reg});
-          sortActive();
-        } else {
-          res.spilled.insert(cur.vreg);
-        }
+      if (reg >= numCallerSaved) {
+        res.usedCalleeRegs.insert(reg);
+      } else if (range.iv.crossesCall) {
+        res.callSaveMask |= mask;
+        for (auto* call : range.calls) res.saveAtCall[call] |= mask;
       }
     }
+    std::sort(res.intervals.begin(), res.intervals.end(), [](const auto& a, const auto& b) {
+      return a.start != b.start ? a.start < b.start : a.vreg < b.vreg;
+    });
 
     return res;
   }
@@ -267,6 +240,7 @@ class LinearScanAllocator {
        << " callee-saved) ===\n";
     for (const auto& iv : res.intervals) {
       os << "  %" << iv.vreg << " [" << iv.start << ", " << iv.end << "]";
+      os << " (" << iv.segments << " segments)";
       if (iv.crossesCall) os << " (crosses-call)";
       auto it = res.regOf.find(iv.vreg);
       if (it != res.regOf.end()) {

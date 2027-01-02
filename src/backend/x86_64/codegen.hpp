@@ -17,20 +17,14 @@ namespace cc98::backend::x86_64 {
 
 class X86CodeGen {
  public:
-  static constexpr int kNumCallerSaved = 2;
+  // Outgoing arguments are shuffled in parallel, so argument registers
+  // are available between calls as well as in leaf functions.
+  static constexpr int kNumCallerSaved = 6;
   static constexpr int kNumCalleeSaved = 5;
   static constexpr int kNumAllocRegs = kNumCallerSaved + kNumCalleeSaved;
   static constexpr const char* kAllocRegs[kNumAllocRegs] = {
-      "%r10", "%r11",                         // caller-saved (non-arg)
-      "%rbx", "%r12", "%r13", "%r14", "%r15", // callee-saved
-  };
-
-  // Leaf functions have no calls, so %r8, %r9, %rsi, %rdi are also freely allocatable
-  static constexpr int kLeafNumCallerSaved = 6;
-  static constexpr int kLeafNumAllocRegs = kLeafNumCallerSaved + kNumCalleeSaved;
-  static constexpr const char* kLeafAllocRegs[kLeafNumAllocRegs] = {
-      "%r10", "%r11", "%r8", "%r9", "%rsi", "%rdi", // caller-saved
-      "%rbx", "%r12", "%r13", "%r14", "%r15",       // callee-saved
+      "%r10", "%r11", "%r8", "%r9", "%rsi", "%rdi",
+      "%rbx", "%r12", "%r13", "%r14", "%r15",
   };
 
   void setDumpRegAlloc(bool v) { dumpRegAlloc_ = v; }
@@ -180,6 +174,37 @@ class X86CodeGen {
     }
     return "e";
   }
+  static void emitParallelMoves(std::vector<std::pair<std::string, std::string>>& regMoves,
+                                std::ostream& os) {
+    // Sequentialize parallel register moves using %rax to break cycles
+    while (!regMoves.empty()) {
+      int ready = -1;
+      for (size_t i = 0; i < regMoves.size(); ++i) {
+        bool needed = false;
+        for (size_t j = 0; j < regMoves.size(); ++j) {
+          if (i != j && regMoves[j].second == regMoves[i].first) {
+            needed = true;
+            break;
+          }
+        }
+        if (!needed) {
+          ready = static_cast<int>(i);
+          break;
+        }
+      }
+      if (ready >= 0) {
+        os << "  movq " << regMoves[ready].second << ", " << regMoves[ready].first << "\n";
+        regMoves.erase(regMoves.begin() + ready);
+      } else {
+        std::string cycleDst = regMoves[0].first;
+        os << "  movq " << cycleDst << ", %rax\n";
+        for (auto& mv : regMoves) {
+          if (mv.second == cycleDst) mv.second = "%rax";
+        }
+      }
+    }
+  }
+
   void emitFunction(const ir::Function& fn, std::ostream& os) {
     bool hasCall = false;
     for (const auto& bb : fn.blocks) {
@@ -192,20 +217,11 @@ class X86CodeGen {
       if (hasCall) break;
     }
 
-    if (fn.isVariadic) hasCall = true;  // keep arg registers out of the allocation pool
-    int curNumRegs = 0;
-    if (!hasCall) {
-      activeRegNames_ = kLeafAllocRegs;
-      curNumRegs = kLeafNumAllocRegs;
-      ra_ = LinearScanAllocator::allocate(fn, kLeafNumCallerSaved, kNumCalleeSaved);
-    } else {
-      activeRegNames_ = kAllocRegs;
-      curNumRegs = kNumAllocRegs;
-      ra_ = LinearScanAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
-    }
+    int curNumRegs = kNumAllocRegs;
+    ra_ = RegisterAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
     allRegAlloc_.push_back({fn.name, ra_, activeRegNames_, curNumRegs});
     if (dumpRegAlloc_) {
-      LinearScanAllocator::dump(fn, ra_, activeRegNames_, std::cerr);
+      RegisterAllocator::dump(fn, ra_, activeRegNames_, std::cerr);
     }
 
     savedRegs_.assign(ra_.usedCalleeRegs.begin(), ra_.usedCalleeRegs.end());
@@ -226,6 +242,9 @@ class X86CodeGen {
     if (fn.isVariadic) vaSaveOff_ = allocBytes(176);
 
     // Reserve stack slots for Allocas and spilled vregs only
+    for (int i = 0; i < kNumCallerSaved; ++i) {
+      if (ra_.callSaveMask & (1u << i)) callSaveOff_[i] = allocBytes(8);
+    }
     for (const auto& p : fn.params) {
       if (!ra_.regOf.count(p.vreg) && !spillOffset_.count(p.vreg)) {
         spillOffset_[p.vreg] = allocBytes(8);
@@ -306,35 +325,9 @@ class X86CodeGen {
         }
       }
     }
-    // Sequentialize parallel register moves using %rax to break cycles
-    while (!regMoves.empty()) {
-      int ready = -1;
-      for (size_t i = 0; i < regMoves.size(); ++i) {
-        bool needed = false;
-        for (size_t j = 0; j < regMoves.size(); ++j) {
-          if (i != j && regMoves[j].second == regMoves[i].first) {
-            needed = true;
-            break;
-          }
-        }
-        if (!needed) {
-          ready = static_cast<int>(i);
-          break;
-        }
-      }
-      if (ready >= 0) {
-        os << "  movq " << regMoves[ready].second << ", " << regMoves[ready].first << "\n";
-        regMoves.erase(regMoves.begin() + ready);
-      } else {
-        std::string cycleDst = regMoves[0].first;
-        os << "  movq " << cycleDst << ", %rax\n";
-        for (auto& mv : regMoves) {
-          if (mv.second == cycleDst) mv.second = "%rax";
-        }
-      }
-    }
+    emitParallelMoves(regMoves, os);
     // Float parameters arrive in %xmm0-7: move them after the GPR parallel moves
-    // (leaf functions may allocate %rdi/%rsi/... which still hold incoming GPR args before)
+    // (functions may allocate %rdi/%rsi/... which still hold incoming GPR args before)
     {
       int fpIdx = 0;
       for (const auto& p : fn.params) {
@@ -1182,6 +1175,12 @@ class X86CodeGen {
         os << "  ret\n";
         break;
       case ir::Opcode::Call: {
+        auto saved = ra_.saveAtCall.find(&inst);
+        const uint32_t mask = saved == ra_.saveAtCall.end() ? 0 : saved->second;
+        for (uint32_t bits = mask; bits; bits &= bits - 1) {
+          int r = __builtin_ctz(bits);
+          os << "  movq " << kAllocRegs[r] << ", -" << callSaveOff_[r] << "(%rbp)\n";
+        }
         size_t first = inst.indirect ? 1 : 0;
         std::vector<size_t> gpArgs, fpArgs, stackArgs;
         for (size_t i = first; i < inst.args.size(); ++i) {
@@ -1208,12 +1207,22 @@ class X86CodeGen {
           loadOperand(inst.args[fpArgs[k]], "%rax", os);
           os << "  movq %rax, %xmm" << k << "\n";
         }
-        // Load GPR arguments directly into SysV ABI registers (disjoint from kAllocRegs!)
+        // Materialize non-register sources only after all outgoing register
+        // arguments (including the indirect call target) have been shuffled.
         static const char* argRegs[6] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
-        for (size_t k = 0; k < gpArgs.size(); ++k) {
-          loadOperand(inst.args[gpArgs[k]], argRegs[k], os);
-        }
-        if (inst.indirect) loadOperand(inst.args[0], "%r11", os);
+        std::vector<std::pair<std::string, std::string>> moves;
+        std::vector<std::pair<size_t, const char*>> deferred;
+        auto prepare = [&](size_t index, const char* dst) {
+          if (const char* src = physRegOf(inst.args[index])) {
+            if (std::string(src) != dst) moves.emplace_back(dst, src);
+          } else {
+            deferred.emplace_back(index, dst);
+          }
+        };
+        for (size_t k = 0; k < gpArgs.size(); ++k) prepare(gpArgs[k], argRegs[k]);
+        if (inst.indirect) prepare(0, "%r11");
+        emitParallelMoves(moves, os);
+        for (auto [index, dst] : deferred) loadOperand(inst.args[index], dst, os);
         // External / indirect (possibly variadic, e.g. printf) calls need %al = #vector regs
         if (inst.indirect || !definedFuncs_.count(inst.callee)) {
           if (fpArgs.empty())
@@ -1245,6 +1254,10 @@ class X86CodeGen {
           }
           storeVReg(inst.result, "%rax", os);
         }
+        for (uint32_t bits = mask; bits; bits &= bits - 1) {
+          int r = __builtin_ctz(bits);
+          os << "  movq -" << callSaveOff_[r] << "(%rbp), " << kAllocRegs[r] << "\n";
+        }
         break;
       }
       case ir::Opcode::Phi:
@@ -1257,6 +1270,7 @@ class X86CodeGen {
   bool frameless_ = false;
   const char* const* activeRegNames_ = kAllocRegs;
   RegAllocResult ra_;
+  int callSaveOff_[kNumCallerSaved] = {};
   std::vector<FuncRegAlloc> allRegAlloc_;
   std::vector<int> savedRegs_;
   int savedBytes_ = 0;

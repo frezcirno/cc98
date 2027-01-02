@@ -125,10 +125,10 @@ class RV64CodeGen {
   }
 
   void emitFunction(const ir::Function& fn, std::ostream& os) {
-    ra_ = LinearScanAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
+    ra_ = RegisterAllocator::allocate(fn, kNumCallerSaved, kNumCalleeSaved);
     allRegAlloc_.push_back({fn.name, ra_});
     if (dumpRegAlloc_) {
-      LinearScanAllocator::dump(fn, ra_, kAllocRegs, std::cerr);
+      RegisterAllocator::dump(fn, ra_, kAllocRegs, std::cerr);
     }
 
     savedRegs_.assign(ra_.usedCalleeRegs.begin(), ra_.usedCalleeRegs.end());
@@ -154,6 +154,9 @@ class RV64CodeGen {
       return localTop;
     };
 
+    for (int i = 0; i < kNumCallerSaved; ++i) {
+      if (ra_.callSaveMask & (1u << i)) callSaveOff_[i] = allocBytes(8);
+    }
     for (const auto& p : fn.params) {
       if (!ra_.regOf.count(p.vreg) && !spillOffset_.count(p.vreg)) {
         spillOffset_[p.vreg] = allocBytes(8);
@@ -619,6 +622,12 @@ class RV64CodeGen {
         os << "  ret\n";
         break;
       case ir::Opcode::Call: {
+        auto saved = ra_.saveAtCall.find(&inst);
+        const uint32_t mask = saved == ra_.saveAtCall.end() ? 0 : saved->second;
+        for (uint32_t bits = mask; bits; bits &= bits - 1) {
+          int r = __builtin_ctz(bits);
+          emitStoreFp(kAllocRegs[r], callSaveOff_[r], os);
+        }
         static const char* argRegs[8] = {"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"};
         static const char* fargRegs[8] = {"fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7"};
         size_t firstArg = inst.indirect ? 1 : 0;
@@ -675,6 +684,10 @@ class RV64CodeGen {
             }
           }
           storeVReg(inst.result, "a0", os);
+        }
+        for (uint32_t bits = mask; bits; bits &= bits - 1) {
+          int r = __builtin_ctz(bits);
+          emitLoadFp(kAllocRegs[r], callSaveOff_[r], os);
         }
         break;
       }
@@ -794,6 +807,7 @@ class RV64CodeGen {
   bool dumpRegAlloc_ = false;
   bool frameless_ = false;
   RegAllocResult ra_;
+  int callSaveOff_[kNumCallerSaved] = {};
   std::vector<std::pair<std::string, RegAllocResult>> allRegAlloc_;
   std::vector<int> savedRegs_;
   int frameSize_ = 0;
