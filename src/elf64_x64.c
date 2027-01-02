@@ -135,6 +135,7 @@ struct AsmSym {
 
 typedef enum {
   FIX_REL32_BR = 1,   /* jmp / jcc target in .text (resolved locally if same section) */
+  FIX_SHORT_BR,       /* relaxed 2-byte rel8 jmp/jcc (already patched during relaxation) */
   FIX_PLT32_CALL,     /* call target */
   FIX_RIP_PC32,       /* sym+addend(%rip) -> disp32 at offset, r_addend = addend - next_disp */
   FIX_ABS64,          /* .quad sym+addend in .data/.rodata */
@@ -145,6 +146,7 @@ typedef struct Fixup Fixup;
 struct Fixup {
   FixKind kind;
   int sec;
+  int br_cc;          /* -1 for jmp, 0..15 for j<cc> */
   size_t patch_off;
   int next_rip_delta; /* bytes from patch_off to end of instruction (usually 4; >4 if imm follows!) */
   const char *sym;
@@ -156,6 +158,7 @@ typedef struct AsmCtx AsmCtx;
 struct AsmCtx {
   ByteBuf secs[6]; /* [1]=text, [2]=data, [3]=rodata, [4]=bss (len only), [5]=note */
   int cur_sec;
+  bool has_mid_text_align;
   StrMap sym_map;  /* name -> AsmSym* */
   PtrVec syms;     /* AsmSym* in creation order */
   PtrVec fixups;   /* Fixup* */
@@ -513,6 +516,7 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
         size_t patch = b->len;
         bb_put4(b, 0);
         add_fixup(ctx, FIX_REL32_BR, ctx->cur_sec, patch, 4, a->sym, NULL, 0);
+        ((Fixup *)ctx->fixups.items[ctx->fixups.len - 1])->br_cc = -1;
         return true;
       }
       return false;
@@ -525,6 +529,7 @@ static bool encode_instruction(AsmCtx *ctx, const char *mnem, AsmOpnd *ops, int 
       size_t patch = b->len;
       bb_put4(b, 0);
       add_fixup(ctx, FIX_REL32_BR, ctx->cur_sec, patch, 4, a->sym, NULL, 0);
+      ((Fixup *)ctx->fixups.items[ctx->fixups.len - 1])->br_cc = cc;
       return true;
     }
     if (strcmp(mnem, "call") == 0) {
@@ -1045,6 +1050,8 @@ bool assemble_x86_64_elf64(const char *asm_text, const char *out_obj_path) {
           if (al > ctx.secs[SEC_BSS].max_align) ctx.secs[SEC_BSS].max_align = al;
           if (al > 1) ctx.secs[SEC_BSS].len = (ctx.secs[SEC_BSS].len + al - 1) & ~(al - 1);
         } else {
+          if (ctx.cur_sec == SEC_TEXT && ctx.secs[SEC_TEXT].len > 0 && al > 1)
+            ctx.has_mid_text_align = true;
           bb_pad(&ctx.secs[ctx.cur_sec], al, ctx.cur_sec == SEC_TEXT ? 0x90 : 0x00);
         }
         continue;
@@ -1194,6 +1201,128 @@ bool assemble_x86_64_elf64(const char *asm_text, const char *out_obj_path) {
     if (f->sym_sub) get_or_create_sym(&ctx, f->sym_sub);
   }
 
+  /* Monotone fixed-point short-branch relaxation in .text (rel32 -> 2-byte rel8 jmp/jcc) */
+  if (!ctx.has_mid_text_align && ctx.secs[SEC_TEXT].len > 0) {
+    typedef struct {
+      Fixup *fix;
+      AsmSym *target;
+      size_t inst_off;
+      size_t end_off;
+      int tgt_ub;
+      int long_len;
+      int saved;
+    } BrCand;
+    BrCand *brs = (BrCand *)arena_alloc((size_t)(ctx.fixups.len + 1) * sizeof(BrCand));
+    int nbrs = 0;
+    for (int i = 0; i < ctx.fixups.len; ++i) {
+      Fixup *f = (Fixup *)ctx.fixups.items[i];
+      if (f->kind != FIX_REL32_BR || f->sec != SEC_TEXT) continue;
+      AsmSym *tgt = get_or_create_sym(&ctx, f->sym);
+      if (tgt->sec != SEC_TEXT || tgt->is_global) continue;
+      int llen = (f->br_cc < 0) ? 5 : 6;
+      brs[nbrs].fix = f;
+      brs[nbrs].target = tgt;
+      brs[nbrs].inst_off = f->patch_off - (size_t)(llen - 4);
+      brs[nbrs].end_off = f->patch_off + 4;
+      brs[nbrs].tgt_ub = 0;
+      brs[nbrs].long_len = llen;
+      brs[nbrs].saved = 0;
+      nbrs++;
+    }
+    if (nbrs > 0) {
+      int *pend = (int *)arena_alloc((size_t)nbrs * sizeof(int));
+      int npend = 0;
+      for (int k = 0; k < nbrs; ++k) {
+        size_t toff = brs[k].target->offset;
+        int lo = 0, hi = nbrs;
+        while (lo < hi) {
+          int mid = (lo + hi) >> 1;
+          if (brs[mid].end_off <= toff) lo = mid + 1;
+          else hi = mid;
+        }
+        brs[k].tgt_ub = lo;
+        pend[npend++] = k;
+      }
+      size_t *pref = (size_t *)arena_alloc((size_t)(nbrs + 1) * sizeof(size_t));
+      bool changed = true;
+      while (changed && npend > 0) {
+        changed = false;
+        pref[0] = 0;
+        for (int k = 0; k < nbrs; ++k) pref[k + 1] = pref[k] + (size_t)brs[k].saved;
+        int next_npend = 0;
+        for (int pi = 0; pi < npend; ++pi) {
+          int k = pend[pi];
+          size_t cur_inst = brs[k].inst_off - pref[k];
+          size_t toff = brs[k].target->offset;
+          size_t cur_tgt = toff - pref[brs[k].tgt_ub];
+          int64_t rel = (toff <= brs[k].inst_off)
+                            ? ((int64_t)cur_tgt - (int64_t)(cur_inst + 2))
+                            : ((int64_t)cur_tgt - (int64_t)(cur_inst + (size_t)brs[k].long_len));
+          if (rel >= -128 && rel <= 127) {
+            brs[k].saved = brs[k].long_len - 2;
+            changed = true;
+          } else {
+            pend[next_npend++] = k;
+          }
+        }
+        npend = next_npend;
+      }
+      pref[0] = 0;
+      for (int k = 0; k < nbrs; ++k) pref[k + 1] = pref[k] + (size_t)brs[k].saved;
+      if (pref[nbrs] > 0) {
+        for (int i = 0; i < ctx.syms.len; ++i) {
+          AsmSym *s = (AsmSym *)ctx.syms.items[i];
+          if (s->sec != SEC_TEXT) continue;
+          int lo = 0, hi = nbrs;
+          while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (brs[mid].end_off <= s->offset) lo = mid + 1;
+            else hi = mid;
+          }
+          s->offset -= pref[lo];
+        }
+        ByteBuf *tb = &ctx.secs[SEC_TEXT];
+        size_t src_p = 0, dst_p = 0;
+        for (int k = 0; k < nbrs; ++k) {
+          if (brs[k].inst_off > src_p) {
+            size_t chunk = brs[k].inst_off - src_p;
+            if (dst_p != src_p) memmove(tb->data + dst_p, tb->data + src_p, chunk);
+            dst_p += chunk;
+          }
+          if (brs[k].saved > 0) {
+            brs[k].fix->kind = FIX_SHORT_BR;
+            tb->data[dst_p++] = (brs[k].fix->br_cc < 0) ? 0xeb : (uint8_t)(0x70 + brs[k].fix->br_cc);
+            int64_t rel = (int64_t)brs[k].target->offset - (int64_t)(dst_p + 1);
+            tb->data[dst_p++] = (uint8_t)(int8_t)rel;
+          } else {
+            if (dst_p != brs[k].inst_off)
+              memmove(tb->data + dst_p, tb->data + brs[k].inst_off, (size_t)brs[k].long_len);
+            dst_p += (size_t)brs[k].long_len;
+          }
+          src_p = brs[k].end_off;
+        }
+        if (tb->len > src_p) {
+          size_t tail = tb->len - src_p;
+          if (dst_p != src_p) memmove(tb->data + dst_p, tb->data + src_p, tail);
+          dst_p += tail;
+        }
+        tb->len = dst_p;
+
+        for (int i = 0; i < ctx.fixups.len; ++i) {
+          Fixup *f = (Fixup *)ctx.fixups.items[i];
+          if (f->sec != SEC_TEXT || f->kind == FIX_SHORT_BR) continue;
+          int lo = 0, hi = nbrs;
+          while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (brs[mid].end_off <= f->patch_off) lo = mid + 1;
+            else hi = mid;
+          }
+          f->patch_off -= pref[lo];
+        }
+      }
+    }
+  }
+
   /* Emit STB_LOCAL non-.L symbols first, then all STB_GLOBAL / undefined symbols */
   for (int pass = 0; pass < 2; ++pass) {
     for (int i = 0; i < ctx.syms.len; ++i) {
@@ -1224,6 +1353,7 @@ bool assemble_x86_64_elf64(const char *asm_text, const char *out_obj_path) {
   /* Apply fixups or emit ELF64 relocations */
   for (int i = 0; i < ctx.fixups.len; ++i) {
     Fixup *f = (Fixup *)ctx.fixups.items[i];
+    if (f->kind == FIX_SHORT_BR) continue;
     AsmSym *target = get_or_create_sym(&ctx, f->sym);
     uint8_t *patch_ptr = ctx.secs[f->sec].data + f->patch_off;
 

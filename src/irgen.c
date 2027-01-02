@@ -550,6 +550,42 @@ static IrOperand gen_cond_bool(GenCtx *g, const AstNode *n) {
   return v;
 }
 
+static void gen_branch(GenCtx *g, const AstNode *n, IrBlock *t_bb, IrBlock *f_bb) {
+  if (!n) {
+    emit_br(g, t_bb);
+    return;
+  }
+  if (n->kind == ND_LOGNOT) {
+    gen_branch(g, n->lhs, f_bb, t_bb);
+    return;
+  }
+  if (n->kind == ND_CAST && n->ty->kind == TY_BOOL) {
+    gen_branch(g, n->lhs, t_bb, f_bb);
+    return;
+  }
+  if (n->kind == ND_COMMA) {
+    gen_expr(g, n->lhs);
+    gen_branch(g, n->rhs, t_bb, f_bb);
+    return;
+  }
+  if (n->kind == ND_LOGAND) {
+    IrBlock *rhs_bb = ir_create_block(g->fn, "land.rhs");
+    gen_branch(g, n->lhs, rhs_bb, f_bb);
+    g->bb = rhs_bb;
+    gen_branch(g, n->rhs, t_bb, f_bb);
+    return;
+  }
+  if (n->kind == ND_LOGOR) {
+    IrBlock *rhs_bb = ir_create_block(g->fn, "lor.rhs");
+    gen_branch(g, n->lhs, t_bb, rhs_bb);
+    g->bb = rhs_bb;
+    gen_branch(g, n->rhs, t_bb, f_bb);
+    return;
+  }
+  IrOperand c = gen_cond_bool(g, n);
+  emit_condbr(g, c, t_bb, f_bb);
+}
+
 static LVal gen_lval(GenCtx *g, const AstNode *n) {
   LVal lv;
   memset(&lv, 0, sizeof(lv));
@@ -1013,7 +1049,7 @@ static IrOperand gen_expr(GenCtx *g, const AstNode *n) {
     case ND_LOGNOT: {
       IrOperand v = gen_expr(g, n->lhs);
       if (ty_is_flonum(n->lhs->ty)) return emit_cmp(g, IR_FCMP, ICMP_EQ, v, op_fimm(0.0));
-      return emit_unop(g, IR_LNOT, v, false);
+      return emit_cmp(g, IR_ICMP, ICMP_EQ, v, op_imm(0));
     }
     case ND_ADD:
     case ND_SUB:
@@ -1047,36 +1083,29 @@ static IrOperand gen_expr(GenCtx *g, const AstNode *n) {
     }
     case ND_LOGAND:
     case ND_LOGOR: {
-      bool is_and = (n->kind == ND_LOGAND);
       IrOperand slot = emit_alloca_entry(g, 1, 8);
-      IrOperand lc = gen_cond_bool(g, n->lhs);
-      IrBlock *rhs_bb = ir_create_block(g->fn, is_and ? "land.rhs" : "lor.rhs");
-      IrBlock *short_bb = ir_create_block(g->fn, is_and ? "land.false" : "lor.true");
-      IrBlock *end_bb = ir_create_block(g->fn, is_and ? "land.end" : "lor.end");
-      if (is_and) emit_condbr(g, lc, rhs_bb, short_bb);
-      else emit_condbr(g, lc, short_bb, rhs_bb);
+      IrBlock *t_bb = ir_create_block(g->fn, "bool.true");
+      IrBlock *f_bb = ir_create_block(g->fn, "bool.false");
+      IrBlock *end_bb = ir_create_block(g->fn, "bool.end");
+      gen_branch(g, n, t_bb, f_bb);
 
-      g->bb = rhs_bb;
-      IrOperand rc = gen_cond_bool(g, n->rhs);
-      IrOperand rb = (rc.kind == OP_IMM) ? op_imm(rc.imm != 0 ? 1 : 0)
-                                         : emit_cmp(g, IR_ICMP, ICMP_NE, rc, op_imm(0));
-      emit_store(g, rb, slot, 8, false, false);
+      g->bb = t_bb;
+      emit_store(g, op_imm(1), slot, 8, false, false);
       emit_br(g, end_bb);
 
-      g->bb = short_bb;
-      emit_store(g, op_imm(is_and ? 0 : 1), slot, 8, false, false);
+      g->bb = f_bb;
+      emit_store(g, op_imm(0), slot, 8, false, false);
       emit_br(g, end_bb);
 
       g->bb = end_bb;
       return emit_load(g, slot, 8, false, false, false);
     }
     case ND_COND: {
-      IrOperand c = gen_cond_bool(g, n->cond);
       IrBlock *t_bb = ir_create_block(g->fn, "cond.true");
       IrBlock *e_bb = ir_create_block(g->fn, "cond.false");
       IrBlock *end_bb = ir_create_block(g->fn, "cond.end");
       IrOperand slot = (n->ty->kind != TY_VOID) ? emit_obj_slot(g, n->ty, 8) : op_none();
-      emit_condbr(g, c, t_bb, e_bb);
+      gen_branch(g, n->cond, t_bb, e_bb);
 
       g->bb = t_bb;
       IrOperand tv = gen_expr(g, n->then_br);
@@ -1226,11 +1255,10 @@ static void gen_stmt(GenCtx *g, const AstNode *n) {
       gen_expr(g, n->lhs);
       break;
     case ND_IF: {
-      IrOperand c = gen_cond_bool(g, n->cond);
       IrBlock *t_bb = ir_create_block(g->fn, "if.then");
       IrBlock *e_bb = n->else_br ? ir_create_block(g->fn, "if.else") : NULL;
       IrBlock *end_bb = ir_create_block(g->fn, "if.end");
-      emit_condbr(g, c, t_bb, e_bb ? e_bb : end_bb);
+      gen_branch(g, n->cond, t_bb, e_bb ? e_bb : end_bb);
 
       g->bb = t_bb;
       gen_stmt(g, n->then_br);
@@ -1251,8 +1279,7 @@ static void gen_stmt(GenCtx *g, const AstNode *n) {
       emit_br(g, cond_bb);
 
       g->bb = cond_bb;
-      IrOperand c = gen_cond_bool(g, n->cond);
-      emit_condbr(g, c, body_bb, end_bb);
+      gen_branch(g, n->cond, body_bb, end_bb);
 
       push_bb(&g->break_stack, &g->nbreak, &g->break_cap, end_bb);
       push_bb(&g->cont_stack, &g->ncont, &g->cont_cap, cond_bb);
@@ -1280,8 +1307,7 @@ static void gen_stmt(GenCtx *g, const AstNode *n) {
       g->ncont--;
 
       g->bb = cond_bb;
-      IrOperand c = gen_cond_bool(g, n->cond);
-      emit_condbr(g, c, body_bb, end_bb);
+      gen_branch(g, n->cond, body_bb, end_bb);
 
       g->bb = end_bb;
       break;
@@ -1296,8 +1322,7 @@ static void gen_stmt(GenCtx *g, const AstNode *n) {
 
       g->bb = cond_bb;
       if (n->cond) {
-        IrOperand c = gen_cond_bool(g, n->cond);
-        emit_condbr(g, c, body_bb, end_bb);
+        gen_branch(g, n->cond, body_bb, end_bb);
       } else {
         emit_br(g, body_bb);
       }

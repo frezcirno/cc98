@@ -365,3 +365,28 @@ void diag_error_tok(const Token *tok, const char *fmt, ...) {
   fprintf(stderr, "\n");
   exit(1);
 }
+
+static int env_int_or(const char *name, int def_val) {
+  const char *s = getenv(name);
+  if (!s || !*s) return def_val;
+  return (int)strtol(s, NULL, 10);
+}
+
+const TuneConfig *get_tune_config(void) {
+  static TuneConfig cfg;
+  static bool inited = false;
+  if (!inited) {
+    cfg.inline_o2 = env_int_or("CC98_TUNE_INLINE_O2", CC98_DEF_INLINE_O2);
+    cfg.inline_o3 = env_int_or("CC98_TUNE_INLINE_O3", CC98_DEF_INLINE_O3);
+    cfg.inline_budget = env_int_or("CC98_TUNE_INLINE_BUDGET", CC98_DEF_INLINE_BUDGET);
+    cfg.ifconv_max = env_int_or("CC98_TUNE_IFCONV_MAX", CC98_DEF_IFCONV_MAX);
+    cfg.loop_shift = env_int_or("CC98_TUNE_LOOP_SHIFT", CC98_DEF_LOOP_SHIFT);
+    cfg.call_mult = env_int_or("CC98_TUNE_CALL_MULT", CC98_DEF_CALL_MULT);
+    cfg.score_mode = env_int_or("CC98_TUNE_SCORE_MODE", CC98_DEF_SCORE_MODE);
+    cfg.tre_o2 = env_int_or("CC98_TUNE_TRE_O2", CC98_DEF_TRE_O2);
+    cfg.early_sccp = env_int_or("CC98_TUNE_EARLY_SCCP", CC98_DEF_EARLY_SCCP);
+    cfg.post_gvn = env_int_or("CC98_TUNE_POST_GVN", CC98_DEF_POST_GVN);
+    inited = true;
+  }
+  return &cfg;
+}

@@ -171,13 +171,14 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp) {
   int *active_list = (int *)arena_alloc((size_t)nv * sizeof(int));
   for (int v = 0; v < nv; ++v) last_slot[v] = -1;
 
+  const TuneConfig *tune = get_tune_config();
   int depth = 0;
   int total_calls = 0;
   for (int b = 0; b < nblocks; ++b) {
     int start = bb_start[b], end = bb_end[b];
     depth += depth_delta[start];
     int clamped = depth < 0 ? 0 : (depth > 3 ? 3 : depth);
-    int weight = 1 << (2 * clamped);
+    int weight = 1 << (tune->loop_shift * clamped);
 
     int nact = 0;
     uint64_t *lout = out_bv + (size_t)b * (size_t)words;
@@ -240,7 +241,7 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp) {
         for (int k = 0; k < nact; ++k) {
           int lv = active_list[k];
           range_add_call(&ranges[lv], in);
-          ranges[lv].call_cost += 2 * weight;
+          ranges[lv].call_cost += tune->call_mult * weight;
         }
       }
 
@@ -298,7 +299,12 @@ RegAlloc regalloc_run(IrFunc *fn, int num_caller, int num_callee, int num_fp) {
     ranges[v].iv.segments = ranges[v].nspans;
     double ref = ranges[v].references;
     double len = ranges[v].length > 0 ? (double)ranges[v].length : 1.0;
-    scores[v] = (ref * ref) / len;
+    double sc = (ref * ref) / len;
+    if (tune->score_mode == 1) sc = ref / len;
+    else if (tune->score_mode == 2) sc = (ref * ref) / (len + 8.0);
+    else if (tune->score_mode == 3) sc = (ref * ref * ref) / len;
+    else if (tune->score_mode == 4) sc = ref;
+    scores[v] = sc;
     ranges[v].iv.spill_cost = scores[v];
     order[norder++] = v;
   }

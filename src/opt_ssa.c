@@ -1011,6 +1011,48 @@ IrOperand opt_try_fold_inst(const IrInst *in) {
   return op_none();
 }
 
+static IrCmpPred invert_icmp_pred(IrCmpPred p) {
+  switch (p) {
+    case ICMP_EQ: return ICMP_NE;
+    case ICMP_NE: return ICMP_EQ;
+    case ICMP_LT: return ICMP_GE;
+    case ICMP_LE: return ICMP_GT;
+    case ICMP_GT: return ICMP_LE;
+    case ICMP_GE: return ICMP_LT;
+    case ICMP_ULT: return ICMP_UGE;
+    case ICMP_ULE: return ICMP_UGT;
+    case ICMP_UGT: return ICMP_ULE;
+    case ICMP_UGE: return ICMP_ULT;
+  }
+  return ICMP_NE;
+}
+
+static IrCmpPred swap_icmp_pred(IrCmpPred p) {
+  switch (p) {
+    case ICMP_EQ: return ICMP_EQ;
+    case ICMP_NE: return ICMP_NE;
+    case ICMP_LT: return ICMP_GT;
+    case ICMP_LE: return ICMP_GE;
+    case ICMP_GT: return ICMP_LT;
+    case ICMP_GE: return ICMP_LE;
+    case ICMP_ULT: return ICMP_UGT;
+    case ICMP_ULE: return ICMP_UGE;
+    case ICMP_UGT: return ICMP_ULT;
+    case ICMP_UGE: return ICMP_ULE;
+  }
+  return p;
+}
+
+static bool is_bool_01_def(const IrInst *d) {
+  if (!d) return false;
+  if (d->op == IR_ICMP || d->op == IR_FCMP || d->op == IR_LNOT) return true;
+  if (d->op == IR_AND && d->args[1].kind == OP_IMM && (d->args[1].imm == 1)) return true;
+  if (d->op == IR_SELECT && d->args[1].kind == OP_IMM && d->args[2].kind == OP_IMM &&
+      (d->args[1].imm == 0 || d->args[1].imm == 1) && (d->args[2].imm == 0 || d->args[2].imm == 1))
+    return true;
+  return false;
+}
+
 bool pass_const_fold_dce(IrFunc *fn) {
   if (!fn->blocks_head) return false;
   bool any_changed = false;
@@ -1021,6 +1063,13 @@ bool pass_const_fold_dce(IrFunc *fn) {
     int nv = fn->next_vreg;
     bool *has_rep = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
     IrOperand *reps = (IrOperand *)arena_alloc((size_t)(nv + 1) * sizeof(IrOperand));
+    IrInst **def_inst = (IrInst **)arena_alloc((size_t)(nv + 1) * sizeof(IrInst *));
+
+    for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
+      for (IrInst *in = bb->head; in; in = in->next) {
+        if (in->result >= 0 && in->result < nv) def_inst[in->result] = in;
+      }
+    }
 
     for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
       for (IrInst *in = bb->head; in; in = in->next) {
@@ -1042,6 +1091,75 @@ bool pass_const_fold_dce(IrFunc *fn) {
             in->phi_in[i].val = a;
           }
         }
+
+        /* Canonicalize `imm <op> vreg` on ICmp/commutatives so imm sits on RHS */
+        if (in->op == IR_ICMP && in->args[0].kind == OP_IMM && in->args[1].kind == OP_VREG) {
+          IrOperand t = in->args[0];
+          in->args[0] = in->args[1];
+          in->args[1] = t;
+          in->pred = swap_icmp_pred(in->pred);
+          iter = true;
+        } else if ((in->op == IR_ADD || in->op == IR_MUL || in->op == IR_AND || in->op == IR_OR ||
+                    in->op == IR_XOR) &&
+                   in->args[0].kind == OP_IMM && in->args[1].kind == OP_VREG) {
+          IrOperand t = in->args[0];
+          in->args[0] = in->args[1];
+          in->args[1] = t;
+          iter = true;
+        }
+
+        /* InstCombine: boolean comparison chains, chained ADD/GEP constants, CondBr(icmp x, 0) */
+        if (in->op == IR_ICMP && in->args[0].kind == OP_VREG && in->args[1].kind == OP_IMM) {
+          IrInst *d = (in->args[0].vreg < nv) ? def_inst[in->args[0].vreg] : NULL;
+          int64_t c = in->args[1].imm;
+          if (is_bool_01_def(d)) {
+            if ((in->pred == ICMP_NE && c == 0) || (in->pred == ICMP_EQ && c == 1) ||
+                ((in->pred == ICMP_GT || in->pred == ICMP_UGT) && c == 0)) {
+              has_rep[in->result] = true;
+              reps[in->result] = in->args[0];
+              iter = true;
+              continue;
+            }
+            if (((in->pred == ICMP_EQ && c == 0) || (in->pred == ICMP_NE && c == 1)) &&
+                d->op == IR_ICMP) {
+              in->pred = invert_icmp_pred(d->pred);
+              in->args[0] = d->args[0];
+              in->args[1] = d->args[1];
+              iter = true;
+            }
+          }
+        } else if (in->op == IR_ADD && in->args[0].kind == OP_VREG && in->args[1].kind == OP_IMM) {
+          IrInst *d = (in->args[0].vreg < nv) ? def_inst[in->args[0].vreg] : NULL;
+          if (d && d->op == IR_ADD && d->args[1].kind == OP_IMM) {
+            in->args[0] = d->args[0];
+            in->args[1] = op_imm((int64_t)((uint64_t)d->args[1].imm + (uint64_t)in->args[1].imm));
+            iter = true;
+          }
+        } else if (in->op == IR_GEP && in->args[0].kind == OP_VREG && in->args[1].kind == OP_IMM) {
+          IrInst *d = (in->args[0].vreg < nv) ? def_inst[in->args[0].vreg] : NULL;
+          if (d && d->op == IR_GEP && d->args[1].kind == OP_IMM) {
+            int64_t off = d->args[1].imm * d->gep_stride + in->args[1].imm * in->gep_stride;
+            in->args[0] = d->args[0];
+            in->args[1] = op_imm(off);
+            in->gep_stride = 1;
+            iter = true;
+          }
+        } else if (in->op == IR_CONDBR && in->args[0].kind == OP_VREG) {
+          IrInst *d = (in->args[0].vreg < nv) ? def_inst[in->args[0].vreg] : NULL;
+          if (d && d->op == IR_ICMP && d->args[1].kind == OP_IMM && d->args[1].imm == 0) {
+            if (d->pred == ICMP_NE) {
+              in->args[0] = d->args[0];
+              iter = true;
+            } else if (d->pred == ICMP_EQ) {
+              in->args[0] = d->args[0];
+              IrBlock *tmp = in->target_true;
+              in->target_true = in->target_false;
+              in->target_false = tmp;
+              iter = true;
+            }
+          }
+        }
+
         if (in->result >= 0) {
           IrOperand folded = opt_try_fold_inst(in);
           if (folded.kind != OP_NONE) {
@@ -1349,15 +1467,24 @@ bool pass_sccp(IrFunc *fn) {
   return changed;
 }
 
-/* Block-Local Store-to-Load Forwarding & Dead Store Elimination */
+/* Block-Local Store-to-Load / Load-to-Load Forwarding & Dead Store Elimination */
 typedef struct MemEntry MemEntry;
 struct MemEntry {
   IrOperand ptr;
   IrOperand val;
   int width;
+  bool is_uns;
   bool fp32;
+  bool from_load;
   IrInst *store_inst;
 };
+
+static bool is_readonly_libc_call(const IrInst *in) {
+  if (in->op != IR_CALL || in->indirect || !in->callee) return false;
+  const char *c = in->callee;
+  return strcmp(c, "strcmp") == 0 || strcmp(c, "strncmp") == 0 || strcmp(c, "memcmp") == 0 ||
+         strcmp(c, "strlen") == 0 || strcmp(c, "strchr") == 0 || strcmp(c, "strrchr") == 0;
+}
 
 bool pass_mem_opt(IrFunc *fn) {
   if (!fn->blocks_head) return false;
@@ -1366,25 +1493,56 @@ bool pass_mem_opt(IrFunc *fn) {
   bool *has_rep = (bool *)arena_alloc((size_t)(nv + 1) * sizeof(bool));
   IrOperand *reps = (IrOperand *)arena_alloc((size_t)(nv + 1) * sizeof(IrOperand));
 
-  for (IrBlock *bb = fn->blocks_head; bb; bb = bb->next) {
-    MemEntry cache[16];
+  DomInfo dom;
+  dom_build(fn, &dom);
+  typedef struct {
+    MemEntry entries[24];
+    int n;
+  } SavedCache;
+  SavedCache *out_caches = (SavedCache *)arena_alloc((size_t)(dom.nblocks + 1) * sizeof(SavedCache));
+
+  for (int ri = 0; ri < dom.nrpo; ++ri) {
+    IrBlock *bb = dom.rpo[ri];
+    MemEntry cache[24];
     int ncache = 0;
+    if (bb->npreds == 1) {
+      IrBlock *pred = bb->preds[0];
+      if (pred->id < dom.nblocks && out_caches[pred->id].n > 0) {
+        ncache = out_caches[pred->id].n;
+        for (int k = 0; k < ncache; ++k) {
+          cache[k] = out_caches[pred->id].entries[k];
+          cache[k].store_inst = NULL; /* never DSE across basic blocks */
+        }
+      }
+    }
     for (IrInst *in = bb->head; in; in = in->next) {
       for (int i = 0; i < in->nargs; ++i) {
         IrOperand a = ir_inst_arg(in, i);
         while (a.kind == OP_VREG && a.vreg < nv && has_rep[a.vreg]) a = reps[a.vreg];
         ir_inst_set_arg(in, i, a);
       }
-      if (in->mem_volatile || in->op == IR_CALL || in->op == IR_VASTART) {
+      if (in->mem_volatile || in->op == IR_VASTART) {
         ncache = 0;
+        continue;
+      }
+      if (in->op == IR_CALL) {
+        if (is_readonly_libc_call(in)) {
+          for (int i = 0; i < ncache; ++i) cache[i].store_inst = NULL;
+        } else {
+          ncache = 0;
+        }
         continue;
       }
       if (in->op == IR_LOAD) {
         IrOperand p = ir_inst_arg(in, 0);
+        bool hit = false;
         for (int i = ncache - 1; i >= 0; --i) {
           if (op_same(cache[i].ptr, p)) {
-            if (cache[i].width == in->mem_width && cache[i].fp32 == in->mem_float32 &&
-                (in->mem_width == 8 || in->mem_float32)) {
+            hit = true;
+            bool can_fwd = cache[i].width == in->mem_width && cache[i].fp32 == in->mem_float32 &&
+                           ((cache[i].from_load && cache[i].is_uns == in->mem_unsigned) ||
+                            in->mem_width == 8 || in->mem_float32);
+            if (can_fwd) {
               has_rep[in->result] = true;
               reps[in->result] = cache[i].val;
               changed = true;
@@ -1394,6 +1552,16 @@ bool pass_mem_opt(IrFunc *fn) {
           }
           /* Conservative alias: cannot DSE prior stores if an unknown load occurs */
           cache[i].store_inst = NULL;
+        }
+        if (!hit && ncache < 24) {
+          cache[ncache].ptr = p;
+          cache[ncache].val = op_vreg(in->result);
+          cache[ncache].width = in->mem_width;
+          cache[ncache].is_uns = in->mem_unsigned;
+          cache[ncache].fp32 = in->mem_float32;
+          cache[ncache].from_load = true;
+          cache[ncache].store_inst = NULL;
+          ncache++;
         }
       } else if (in->op == IR_STORE) {
         IrOperand v = ir_inst_arg(in, 0), p = ir_inst_arg(in, 1);
@@ -1406,32 +1574,39 @@ bool pass_mem_opt(IrFunc *fn) {
             }
             cache[i].val = v;
             cache[i].width = in->mem_width;
+            cache[i].is_uns = false;
             cache[i].fp32 = in->mem_float32;
+            cache[i].from_load = false;
             cache[i].store_inst = in;
             updated = true;
           } else {
-            /* Different pointer could alias unless both are distinct allocas/globals */
+            /* Different pointer could alias unless both are distinct globals */
             bool disjoint = false;
             if (cache[i].ptr.kind == OP_GLOBAL && p.kind == OP_GLOBAL &&
                 strcmp(cache[i].ptr.global_name, p.global_name) != 0) {
               disjoint = true;
             }
             if (!disjoint) {
-              /* Invalidate forwarding value on potential alias */
               cache[i] = cache[--ncache];
               i--;
             }
           }
         }
-        if (!updated && ncache < 16) {
+        if (!updated && ncache < 24) {
           cache[ncache].ptr = p;
           cache[ncache].val = v;
           cache[ncache].width = in->mem_width;
+          cache[ncache].is_uns = false;
           cache[ncache].fp32 = in->mem_float32;
+          cache[ncache].from_load = false;
           cache[ncache].store_inst = in;
           ncache++;
         }
       }
+    }
+    if (bb->id < dom.nblocks) {
+      out_caches[bb->id].n = ncache;
+      for (int k = 0; k < ncache; ++k) out_caches[bb->id].entries[k] = cache[k];
     }
   }
 
@@ -1634,14 +1809,15 @@ bool pass_if_convert(IrFunc *fn) {
     for (IrInst *in = join->head; in && in->op == IR_PHI; in = in->next) nphis++;
     if (nphis < 1 || nphis > 2) continue;
 
+    int max_arm = get_tune_config()->ifconv_max;
     bool ok = true;
     int cnt1 = 0, cnt2 = 0;
     for (IrInst *in = arm1->head; in && in != arm1->tail; in = in->next) {
-      if (in->op == IR_PHI || !is_safe_speculate(in) || ++cnt1 > 3) { ok = false; break; }
+      if (in->op == IR_PHI || !is_safe_speculate(in) || ++cnt1 > max_arm) { ok = false; break; }
     }
     if (arm2 && ok) {
       for (IrInst *in = arm2->head; in && in != arm2->tail; in = in->next) {
-        if (in->op == IR_PHI || !is_safe_speculate(in) || ++cnt2 > 3) { ok = false; break; }
+        if (in->op == IR_PHI || !is_safe_speculate(in) || ++cnt2 > max_arm) { ok = false; break; }
       }
     }
     if (!ok) continue;
@@ -1867,6 +2043,8 @@ static bool can_inline_callee(const IrFunc *caller, const IrFunc *callee, int na
   if (!callee || callee->is_decl || callee->is_variadic || callee->ret2 != 0) return false;
   if (!is_self && strcmp(callee->name, caller->name) == 0) return false;
   if (strcmp(callee->name, "main") == 0) return false;
+  if (strncmp(callee->name, "diag_", 5) == 0 || strncmp(callee->name, "print_usage", 11) == 0)
+    return false;
   if (!callee->blocks_head || callee->nparams != nargs) return false;
   int cnt = 0;
   for (const IrBlock *bb = callee->blocks_head; bb; bb = bb->next) {
@@ -2092,7 +2270,7 @@ bool pass_inline(IrModule *mod, int max_insts, bool allow_self, int max_self_unr
       }
     }
 
-    int budget = 8;
+    int budget = get_tune_config()->inline_budget;
     bool changed = true;
     while (changed && budget-- > 0) {
       changed = false;

@@ -100,10 +100,20 @@ static const char *gpr_of_op(const X64Ctx *c, IrOperand op) {
   return gpr_of_vreg(c, op.vreg);
 }
 
+static const char *sub_reg_name(const char *r, int w);
+
 static void load_op(const X64Ctx *c, IrOperand op, const char *reg, StrBuf *os) {
   if (op.kind == OP_IMM) {
-    if (fits_imm32(op.imm)) sb_printf(os, "  movq $%lld, %s\n", (long long)op.imm, reg);
-    else sb_printf(os, "  movabsq $%lld, %s\n", (long long)op.imm, reg);
+    if (op.imm == 0) {
+      const char *r32 = sub_reg_name(reg, 4);
+      sb_printf(os, "  xorl %s, %s\n", r32, r32);
+    } else if (op.imm > 0 && op.imm <= 2147483647LL) {
+      sb_printf(os, "  movl $%lld, %s\n", (long long)op.imm, sub_reg_name(reg, 4));
+    } else if (fits_imm32(op.imm)) {
+      sb_printf(os, "  movq $%lld, %s\n", (long long)op.imm, reg);
+    } else {
+      sb_printf(os, "  movabsq $%lld, %s\n", (long long)op.imm, reg);
+    }
   } else if (op.kind == OP_GLOBAL) {
     sb_printf(os, "  leaq %s(%%rip), %s\n", op.global_name, reg);
   } else if (op.kind == OP_VREG) {
@@ -212,6 +222,8 @@ static const char *sub_reg_name(const char *r, int w) {
   if (strcmp(r, "%r14") == 0) return w == 4 ? "%r14d" : (w == 2 ? "%r14w" : "%r14b");
   if (strcmp(r, "%r15") == 0) return w == 4 ? "%r15d" : (w == 2 ? "%r15w" : "%r15b");
   if (strcmp(r, "%rax") == 0) return w == 4 ? "%eax" : (w == 2 ? "%ax" : "%al");
+  if (strcmp(r, "%rcx") == 0) return w == 4 ? "%ecx" : (w == 2 ? "%cx" : "%cl");
+  if (strcmp(r, "%rdx") == 0) return w == 4 ? "%edx" : (w == 2 ? "%dx" : "%dl");
   return r;
 }
 
@@ -226,13 +238,14 @@ static void emit_load_from(const X64Ctx *c, const char *addr, const IrInst *ld, 
   if (ld->mem_float32) {
     sb_printf(os, "  movss %s, %%xmm0\n  cvtss2sd %%xmm0, %%xmm0\n  movq %%xmm0, %s\n", addr, dst);
   } else if (ld->mem_width == 1) {
-    sb_printf(os, "  %s %s, %s\n", ld->mem_unsigned ? "movzbq" : "movsbq", addr, dst);
+    if (ld->mem_unsigned) sb_printf(os, "  movzbl %s, %s\n", addr, sub_reg_name(dst, 4));
+    else sb_printf(os, "  movsbq %s, %s\n", addr, dst);
   } else if (ld->mem_width == 2) {
-    sb_printf(os, "  %s %s, %s\n", ld->mem_unsigned ? "movzwq" : "movswq", addr, dst);
+    if (ld->mem_unsigned) sb_printf(os, "  movzwl %s, %s\n", addr, sub_reg_name(dst, 4));
+    else sb_printf(os, "  movswq %s, %s\n", addr, dst);
   } else if (ld->mem_width == 4) {
     if (ld->mem_unsigned) {
-      sb_printf(os, "  movl %s, %%eax\n", addr);
-      if (strcmp(dst, "%rax") != 0) sb_printf(os, "  movq %%rax, %s\n", dst);
+      sb_printf(os, "  movl %s, %s\n", addr, sub_reg_name(dst, 4));
     } else {
       sb_printf(os, "  movslq %s, %s\n", addr, dst);
     }
@@ -264,19 +277,15 @@ static void emit_store_to(const X64Ctx *c, const char *addr, const IrInst *st, S
     else sb_printf(os, "  movq $%lld, %s\n", (long long)v, addr);
     return;
   }
-  if (st->mem_width == 8) {
-    const char *vr = gpr_of_op(c, val);
-    if (!vr) {
-      load_op(c, val, "%rax", os);
-      vr = "%rax";
-    }
-    sb_printf(os, "  movq %s, %s\n", vr, addr);
-    return;
+  const char *vr = gpr_of_op(c, val);
+  if (!vr) {
+    load_op(c, val, "%rax", os);
+    vr = "%rax";
   }
-  load_op(c, val, "%rax", os);
-  if (st->mem_width == 1) sb_printf(os, "  movb %%al, %s\n", addr);
-  else if (st->mem_width == 2) sb_printf(os, "  movw %%ax, %s\n", addr);
-  else sb_printf(os, "  movl %%eax, %s\n", addr);
+  if (st->mem_width == 8) sb_printf(os, "  movq %s, %s\n", vr, addr);
+  else if (st->mem_width == 1) sb_printf(os, "  movb %s, %s\n", sub_reg_name(vr, 1), addr);
+  else if (st->mem_width == 2) sb_printf(os, "  movw %s, %s\n", sub_reg_name(vr, 2), addr);
+  else sb_printf(os, "  movl %s, %s\n", sub_reg_name(vr, 4), addr);
 }
 
 static char *format_gep_mem(const X64Ctx *c, const IrInst *gep, const char *sbase, const char *sidx,
@@ -425,16 +434,35 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
                  (in->gep_stride == 1 || in->gep_stride == 2 || in->gep_stride == 4 ||
                   in->gep_stride == 8)) {
         sb_printf(os, "  leaq (%s, %s, %d), %s\n", bp, ip, in->gep_stride, dst);
-      } else {
-        load_op(c, a1, "%rcx", os);
+      } else if (dp && bp && strcmp(dp, bp) != 0) {
         int sh = 0;
-        if (in->gep_stride > 1) {
-          if (is_pow2_pos(in->gep_stride, &sh)) sb_printf(os, "  shlq $%d, %%rcx\n", sh);
-          else sb_printf(os, "  imulq $%d, %%rcx, %%rcx\n", in->gep_stride);
+        if (ip && in->gep_stride > 1 && !is_pow2_pos(in->gep_stride, &sh)) {
+          sb_printf(os, "  imulq $%d, %s, %s\n", in->gep_stride, ip, dp);
+        } else {
+          load_op(c, a1, dp, os);
+          if (in->gep_stride > 1) {
+            if (is_pow2_pos(in->gep_stride, &sh)) sb_printf(os, "  shlq $%d, %s\n", sh, dp);
+            else sb_printf(os, "  imulq $%d, %s, %s\n", in->gep_stride, dp, dp);
+          }
         }
-        load_op(c, a0, "%rax", os);
-        sb_puts(os, "  addq %rcx, %rax\n");
-        if (dp) sb_printf(os, "  movq %%rax, %s\n", dp);
+        sb_printf(os, "  addq %s, %s\n", bp, dp);
+      } else {
+        int sh = 0;
+        if (ip && in->gep_stride > 1 && !is_pow2_pos(in->gep_stride, &sh)) {
+          sb_printf(os, "  imulq $%d, %s, %%rcx\n", in->gep_stride, ip);
+        } else {
+          load_op(c, a1, "%rcx", os);
+          if (in->gep_stride > 1) {
+            if (is_pow2_pos(in->gep_stride, &sh)) sb_printf(os, "  shlq $%d, %%rcx\n", sh);
+            else sb_printf(os, "  imulq $%d, %%rcx, %%rcx\n", in->gep_stride);
+          }
+        }
+        if (dp && bp && strcmp(dp, bp) == 0) {
+          sb_printf(os, "  addq %%rcx, %s\n", dp);
+        } else {
+          load_op(c, a0, dst, os);
+          sb_printf(os, "  addq %%rcx, %s\n", dst);
+        }
       }
       if (!dp) store_vreg(c, in->result, dst, os);
       break;
@@ -730,7 +758,9 @@ static void emit_inst_x64(X64Ctx *c, const IrInst *in, const IrBlock *next_bb, S
         load_op(c, a0, "%rax", os);
         lr = "%rax";
       }
-      if (a1.kind == OP_IMM && fits_imm32(a1.imm)) {
+      if (a1.kind == OP_IMM && a1.imm == 0) {
+        sb_printf(os, "  testq %s, %s\n", lr, lr);
+      } else if (a1.kind == OP_IMM && fits_imm32(a1.imm)) {
         sb_printf(os, "  cmpq $%lld, %s\n", (long long)a1.imm, lr);
       } else {
         const char *rr = gpr_of_op(c, a1);
@@ -1249,7 +1279,9 @@ static void emit_func_x64(X64Ctx *c, IrFunc *fn, bool dump_ra, StrBuf *out) {
           load_op(c, l, "%rax", &fb);
           lr = "%rax";
         }
-        if (r.kind == OP_IMM && fits_imm32(r.imm)) {
+        if (r.kind == OP_IMM && r.imm == 0) {
+          sb_printf(&fb, "  testq %s, %s\n", lr, lr);
+        } else if (r.kind == OP_IMM && fits_imm32(r.imm)) {
           sb_printf(&fb, "  cmpq $%lld, %s\n", (long long)r.imm, lr);
         } else {
           const char *rr = gpr_of_op(c, r);

@@ -450,7 +450,7 @@ int main() {
 '
 
 # 24. Verify frameless leaf function emits no pushq %rbp on D-1.cmm -O2
-if "$TRANSLATOR" -O2 "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "movq \$76, %rax" && \
+if "$TRANSLATOR" -O2 "$ROOT_DIR/test/inputs/D-1.cmm" | grep -Eq "movl \\\$76, %eax|movq \\\$76, %rax" && \
    ! "$TRANSLATOR" -O2 "$ROOT_DIR/test/inputs/D-1.cmm" | grep -q "pushq %rbp"; then
   echo "[PASS] frameless_leaf_x86"
   PASS=$((PASS + 1))
