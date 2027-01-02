@@ -1,95 +1,59 @@
-ifeq ($(DEBUG), 2)
-	CXXFLAGS = -std=c++17 -DDEBUG -g -Wall
-	FXFLAGS = -d
-	BSFLAGS = -t
-else ifeq ($(DEBUG), 1)
-	CXXFLAGS = -std=c++17 -DDEBUG -g -Wall
-	FXFLAGS =
-	BSFLAGS =
+CC ?= gcc
+
+ifeq ($(DEBUG), 1)
+	CFLAGS = -D_POSIX_C_SOURCE=200809L -std=c99 -O0 -g -Wall -Wextra -Wno-unused-parameter
 else
-	CXXFLAGS = -std=c++17 -O2 -Wall
-	FXFLAGS =
-	BSFLAGS =
+	CFLAGS = -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter
 endif
 
 BUILD_DIR = build
-INCLUDES = -I$(BUILD_DIR) -Isrc -Isrc/frontend -Isrc/ir -Isrc/opt -Isrc/backend -Isrc/backend/x86_64
+SRCS = $(sort $(wildcard src/*.c))
+OBJS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 
-FRONTEND_SRCS = \
-	src/frontend/ast.cpp \
-	src/frontend/type.cpp \
-	src/frontend/c2.cpp
-
-IR_SRCS = \
-	src/ir/ir.cpp
-
-GEN_LEXER = $(BUILD_DIR)/lexer.yy.cpp
-GEN_PARSER = $(BUILD_DIR)/parser.tab.cpp
-GEN_PARSER_H = $(BUILD_DIR)/parser.tab.hpp
-
-.PHONY: all stage1 bootstrap bootstrap-c test test-external test-realworld test-lua fuzz bench playground graph clean
-all: scanner parser translator cc98
+.PHONY: all bootstrap bootstrap-self test test-external test-realworld test-lua fuzz bench playground clean
+all: cc98 translator
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(GEN_PARSER) $(GEN_PARSER_H): src/frontend/parser.ypp | $(BUILD_DIR)
-	bison -v $(BSFLAGS) -o $(GEN_PARSER) $<
+$(BUILD_DIR)/%.o: src/%.c src/cc98.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
 
-$(GEN_LEXER): src/frontend/lexer.l $(GEN_PARSER_H) | $(BUILD_DIR)
-	flex -C -o $(GEN_LEXER) $(FXFLAGS) $<
+cc98: $(OBJS)
+	$(CC) $(OBJS) -o $@
 
-scanner: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) tools/scanner.cpp $(GEN_PARSER_H)
-	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) tools/scanner.cpp -lfl $(CXXFLAGS) $(INCLUDES)
+translator: cc98
+	cp -f cc98 translator
 
-parser: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/parser.cpp
-	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/parser.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
+bootstrap: $(SRCS) src/cc98.h
+	CC="$(CC)" bash bootstrap.sh --seed=cc
 
-$(BUILD_DIR)/stage1/cc98: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp $(wildcard src/frontend/*.hpp src/ir/*.hpp src/opt/*.hpp src/backend/*.hpp src/backend/x86_64/*.hpp src/backend/rv64/*.hpp)
-	mkdir -p $(BUILD_DIR)/stage1
-	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
+bootstrap-self: cc98
+	bash bootstrap.sh --seed=self
 
-stage1: $(BUILD_DIR)/stage1/cc98
-
-bootstrap: $(BUILD_DIR)/stage1/cc98 $(wildcard csrc/*.c csrc/*.h)
-	bash bootstrap.sh --seed=stage1
-
-bootstrap-c: $(wildcard csrc/*.c csrc/*.h)
-	bash bootstrap.sh --seed=gcc
-
-translator: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp $(wildcard src/frontend/*.hpp src/ir/*.hpp src/opt/*.hpp src/backend/*.hpp src/backend/x86_64/*.hpp src/backend/rv64/*.hpp)
-	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
-
-cc98: translator
-	cp -f translator cc98
-
-test: translator
+test: translator cc98
 	python3 test/run_suite.py
 	python3 test/run_abi.py
 	bash test/run_tests.sh
 
-test-external: translator
+test-external: translator cc98
 	bash test/fetch_external.sh
 	python3 test/run_external.py --manifest test/external_passing.txt
 
-test-realworld: translator
+test-realworld: translator cc98
 	python3 test/run_realworld.py
 
-test-lua: translator
+test-lua: translator cc98
 	bash test/run_lua.sh
 
-fuzz: translator
+fuzz: translator cc98
 	python3 test/fuzz.py --count $(or $(N),40)
 
-bench: translator
+bench: translator cc98
 	bash bench/run_bench.sh
 
 playground: translator
 	python3 playground/server.py
 
-graph: src/frontend/parser.ypp | $(BUILD_DIR)
-	bison -v $(BSFLAGS) --graph=$(BUILD_DIR)/parser.dot -o $(GEN_PARSER) $<
-	dot -Tpng $(BUILD_DIR)/parser.dot -o $(BUILD_DIR)/parser.png
-
 clean:
-	rm -rf $(BUILD_DIR) *.o *.yy.c *.yy.cpp *.tab.c *.tab.h *.tab.cpp *.tab.hpp parser.output scanner parser translator cc98
+	rm -rf $(BUILD_DIR) *.o translator cc98
