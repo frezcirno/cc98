@@ -97,6 +97,22 @@ def run_tooling_checks():
     d1 = ROOT / "test" / "inputs" / "D-1.cmm"
     c1 = ROOT / "test" / "inputs" / "C-1.cmm"
 
+    # Inspect mem2reg output before the subsequent simplifier removes dead code.
+    pruned = SUITE_DIR / "06_opt_stress/pruned_ssa.c"
+    phi = subprocess.run([str(TRANSLATOR), "-O1", "--emit-ir", str(pruned)], timeout=5,
+                         capture_output=True, text=True,
+                         env={**os.environ, "CC98_DISABLE_PASSES": "const-fold-dce"})
+    dead = phi.stdout.partition("@dead(")[2].partition("}")[0]
+    needed = phi.stdout.partition("@needed(")[2].partition("}")[0]
+    checks.append((phi.returncode == 0 and bool(dead) and " = phi " not in dead
+                   and " = phi " in needed, "mem2reg: prune dead merges and retain live ones"))
+
+    fp = run_cmd([str(TRANSLATOR), "-O3", "--emit-json", str(SUITE_DIR / "06_opt_stress/fp_registers.c")])
+    trace = json.loads(fp.stdout) if fp.returncode == 0 else {}
+    xmm = any(iv["reg"].startswith("%xmm") for fn in trace.get("regalloc", [])
+              if fn["name"] == "transform" for iv in fn["intervals"])
+    checks.append((xmm, "regalloc: assign binary32 arithmetic to XMM registers"))
+
     # --emit-ir & --emit-cfg
     ir_p = run_cmd([str(TRANSLATOR), "-O2", "--emit-ir", str(d1)])
     ok_ir = ir_p.returncode == 0 and "ret 76" in ir_p.stdout

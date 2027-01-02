@@ -48,3 +48,4 @@ int layout(void) {
 }
 void read_twice(volatile int *p) { (void)*p; (void)*p; }
 void write_twice(volatile int *p) { *p=1; *p=2; }
+void inline_volatile(volatile int *p) { read_twice(p); write_twice(p); }

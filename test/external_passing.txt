@@ -46,6 +46,7 @@ c-testsuite/00046.c
 c-testsuite/00047.c
 c-testsuite/00048.c
 c-testsuite/00049.c
+c-testsuite/00050.c
 c-testsuite/00051.c
 c-testsuite/00052.c
 c-testsuite/00054.c
@@ -138,6 +139,8 @@ c-testsuite/00145.c
 c-testsuite/00146.c
 c-testsuite/00147.c
 c-testsuite/00148.c
+c-testsuite/00149.c
+c-testsuite/00150.c
 c-testsuite/00151.c
 c-testsuite/00152.c
 c-testsuite/00153.c
@@ -376,6 +379,7 @@ gcc-torture/20050607-1.c
 gcc-torture/20050613-1.c
 gcc-torture/20050713-1.c
 gcc-torture/20050826-2.c
+gcc-torture/20050929-1.c
 gcc-torture/20051012-1.c
 gcc-torture/20051021-1.c
 gcc-torture/20051104-1.c
@@ -413,6 +417,7 @@ gcc-torture/20080117-1.c
 gcc-torture/20080222-1.c
 gcc-torture/20080408-1.c
 gcc-torture/20080424-1.c
+gcc-torture/20080502-1.c
 gcc-torture/20080506-1.c
 gcc-torture/20080519-1.c
 gcc-torture/20080522-1.c
@@ -576,6 +581,7 @@ gcc-torture/ieee/mzero5.c
 gcc-torture/ieee/pr28634.c
 gcc-torture/ieee/pr29302-1.c
 gcc-torture/ieee/pr38016.c
+gcc-torture/ieee/pr67218.c
 gcc-torture/ieee/pr84235.c
 gcc-torture/ieee/unsafe-fp-assoc-1.c
 gcc-torture/ieee/unsafe-fp-assoc.c
@@ -622,6 +628,7 @@ gcc-torture/pr20187-1.c
 gcc-torture/pr20466-1.c
 gcc-torture/pr20527-1.c
 gcc-torture/pr20601-1.c
+gcc-torture/pr20621-1.c
 gcc-torture/pr21173.c
 gcc-torture/pr21964-1.c
 gcc-torture/pr22061-2.c
@@ -682,6 +689,7 @@ gcc-torture/pr34982.c
 gcc-torture/pr35163.c
 gcc-torture/pr35231.c
 gcc-torture/pr35390.c
+gcc-torture/pr35456.c
 gcc-torture/pr35800.c
 gcc-torture/pr36034-1.c
 gcc-torture/pr36034-2.c

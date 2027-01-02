@@ -14,7 +14,7 @@ def run(*cmd, **kwargs):
 
 
 def check(tmp, target, gcc, emulator):
-    for level in ('-O0', '-O2', '-O3'):
+    for level in ('-O0', '-O1', '-O2', '-O3'):
         for part in ('caller', 'callee'):
             src = SRC / (part + '.c')
             asm = tmp / (part + '.s')
@@ -28,6 +28,10 @@ def check(tmp, target, gcc, emulator):
                     body = ir.split('@' + fn + '(')[1].split('}')[0]
                     if body.count(op + ' volatile') != 2:
                         raise RuntimeError(f'{target} {level} {fn}: missing volatile accesses')
+                if level in ('-O2', '-O3'):
+                    body = ir.split('@inline_volatile(')[1].split('}')[0]
+                    if body.count('load volatile') != 2 or body.count('store volatile') != 2:
+                        raise RuntimeError(f'{target} {level}: volatile accesses lost in inline')
         for caller, callee in [('gcc', 'cc98'), ('cc98', 'gcc'), ('cc98', 'cc98')]:
             exe = tmp / 'check'
             run(gcc, '-static' if emulator else '-no-pie', tmp / f'caller.{caller}.o',

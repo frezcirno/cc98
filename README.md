@@ -1,10 +1,10 @@
 # cc98
 
-A C-subset to x86-64 (AT&T syntax, System V AMD64 ABI) compiler implemented in C++ using Flex and Bison.
+A C-subset compiler for x86-64 (System V AMD64) and RV64 (LP64D), implemented in C++ using Flex and Bison.
 
 ## Architecture
 
-See [docs/architecture.md](docs/architecture.md) for the full IR specification and phased roadmap (SSA optimization passes, Linear Scan register allocation, RV64 backend, and interactive Playground).
+See [docs/architecture.md](docs/architecture.md) for the full IR specification and phased roadmap (SSA optimization passes, segmented register allocation, RV64 backend, and interactive Playground).
 
 ```text
 Source (.c / .cmm)
@@ -15,8 +15,8 @@ AST ──► scanner / parser
    ▼  IRGen & Verifier (src/ir/: SSA-ready IR + CFG)
 IR ──► --emit-ir / --emit-cfg (.dot)
    │
-   ▼  x86-64 Backend (src/backend/x86_64/)
-x86-64 Assembly (.s) ──► gcc (assemble & link) ──► Executable
+   ▼  Register allocation and code generation (src/backend/)
+x86-64 or RV64 Assembly (.s) ──► gcc (assemble & link) ──► Executable
 ```
 
 ## Requirements
@@ -80,7 +80,7 @@ make test
 make fuzz
 make fuzz N=100
 
-# Run external industrial regression gate (967 passing tests from GCC torture, LLVM C, c-testsuite)
+# Run external industrial regression gate (975 passing tests from GCC torture, LLVM C, c-testsuite)
 make test-external
 
 # Compile & differentially test 5 unmodified real-world open-source C99 projects
@@ -92,6 +92,7 @@ make test-lua
 ```
 
 - `test/run_suite.py` runs `test/suite/` (`01_arith` .. `06_opt_stress`) in parallel against `gcc -O0` as the ground-truth oracle (verifying both exit code and `stdout` across `-O0/-O1/-O2/-O3`, plus RV64 QEMU when `riscv64-linux-gnu-gcc` & `qemu-riscv64` are installed), checks clean failure diagnostics on `test/negative/`, and validates `--emit-ir`, `--emit-cfg` (`dot -Tsvg`), `--emit-json`, and `--preprocess`.
+- `test/run_abi.py` links GCC and cc98 callers and callees in both directions at all four optimization levels. It checks scalar and aggregate calls, variadic arguments, alignment, LICM and volatile IR on x86-64 and, when available, RV64 under QEMU.
 - `test/fuzz.py` generates deterministic random UB-free C99 programs (loops, branches, pointers, arrays, globals, bitwise/div/mod, helper calls) and cross-checks `cc98 -O0/-O2/-O3` against `gcc -O0`.
 
 ## Project Structure
@@ -101,7 +102,7 @@ make test-lua
 | `src/frontend/` | Flex lexer (`lexer.l`), Bison C11 grammar (`parser.ypp` with `typedef` tracking), AST (`ast.hpp`, `ast_printer.hpp`), type system (`type.hpp`), and `Sema` (`sema.hpp`: struct layouts, typedefs, const eval) |
 | `src/ir/` | SSA-ready IR (`ir.hpp`/`ir.cpp`), `AST -> IR` lowering (`irgen.hpp`), CFG `.dot` & JSON trace exporter (`json_export.hpp`), and `IRVerifier` |
 | `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `mem2reg`, `SCCP` (`sccp.hpp`), `MemOpt` (`mem_opt.hpp`: store-to-load forwarding & DSE), `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM` (`licm.hpp`: pure-function call + loop-invariant global base hoisting), `LoopRotate` (`loop_rotate.hpp`), `LoopIdiom` (`loop_idiom.hpp`: `memset` recognition), `IVSR` (`ivsr.hpp`: pointer induction variable strength reduction), `IfConvert` (`if_convert.hpp`: branchless triangle/diamond `select`), `TRE` (`tre.hpp`: tail-recursion + additive accumulator elimination), Function & Self-Inlining (`inline.hpp`), `PhiElim`, `CopyCoalesce` (`copy_coalesce.hpp`), and `BlockLayout` (`block_layout.hpp`: hot-cold trace layout) |
-| `src/backend/` | Liveness Analysis & Caller/Callee-Saved Linear Scan RegAlloc (`regalloc.hpp` with in-place reuse & Copy coalescing), x86-64 backend (`x86_64/codegen.hpp`: 11-reg leaf pool, frameless leaf, fast 32-bit `divl` with 64-bit `idivq` fallback, PIC-safe `.rodata` O(1) `Switch` jump tables, branchless `cmov` `Select`, 3-address `leaq` `Add`/`Sub`, commutative in-place binary ops, pow2 `Gep` `shlq`, `Gep+Load/Store` addressing fusion, `LNot/ICmp+CondBr` fusion/inversion, imm stores, peephole), and RISC-V 64 backend (`rv64/codegen.hpp`: 12-bit imm ops, frameless leaf, fused/inverted branches, `Select`, `Switch`) |
+| `src/backend/` | Segmented live ranges and cost-based register allocation (`regalloc.hpp` with in-place reuse & Copy coalescing), x86-64 backend (`x86_64/codegen.hpp`: 11 GPRs and 14 scalar XMM registers, frameless leaf, fast 32-bit `divl` with 64-bit `idivq` fallback, PIC-safe `.rodata` O(1) `Switch` jump tables, branchless `cmov` `Select`, 3-address `leaq` `Add`/`Sub`, commutative in-place binary ops, pow2 `Gep` `shlq`, `Gep+Load/Store` addressing fusion, `LNot/ICmp+CondBr` fusion/inversion, imm stores, peephole), and RISC-V 64 backend (`rv64/codegen.hpp`: 12-bit imm ops, frameless leaf, fused/inverted branches, `Select`, `Switch`) |
 | `tools/` | `scanner`, `parser`, and `translator` CLI drivers (`-O0..-O3`, `--target=x86_64\|rv64`, `--preprocess`, `--emit-ir\|cfg\|json`) |
 | `playground/` | Zero-dependency interactive Compiler Playground (`server.py` + `index.html`) |
 | `bench/` | Automated x86-64 benchmark suite comparing `cc98 -O0/-O2/-O3` vs `gcc -O1/-O2` (`make bench`) |
@@ -109,7 +110,7 @@ make test-lua
 | `test/` | Industry-aligned differential test suite (`test/suite/01_arith`..`06_opt_stress`, `test/negative/`, `run_suite.py`), Csmith-lite differential fuzzer (`fuzz.py`), and legacy end-to-end tests (`run_tests.sh`) |
 | `.github/workflows/` | GitHub Actions CI running full differential x86-64 + QEMU RV64 test suite and Csmith-lite fuzzing on every push/PR |
 
-## Benchmarks (`make bench`, Linux x86-64, best of 3 runs, exit-code verified vs `gcc -O2`)
+## Historical benchmarks (`make bench`, Linux x86-64, best of 3 runs, exit-code verified vs `gcc -O2`)
 
 | Benchmark | cc98 -O0 | cc98 -O2 | **cc98 -O3** | gcc -O0 | gcc -O1 | gcc -O2 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -138,7 +139,7 @@ make test-lua
 - **Preprocessing**: `--preprocess` runs `gcc -E -P` before parsing (`#define`, `#include`, etc.)
 - **Comparisons & Logic**: `<`, `>`, `<=`, `>=`, `==`, `!=`, short-circuit `&&` / `||`, ternary `?:`
 - **Control Flow**: `if`/`else`, `switch`/`case`/`default` (with fallthrough & `break`), `while`, `do-while`, `for` (with `break`/`continue`), `goto`/labels, `return`, nested block scopes
-- **Types, Functions & Data**: Real LP64 C99 type system (`char=1`, `short=2`, `int=4`, `long=8`, `float=4`, `double=8`, `ptr=8`), unsigned arithmetic & comparisons, natural struct/union/bit-field layout & anonymous flattening, designated & brace-elided static/auto initializers, compound literals, SSE2 floating-point (`float`/`double`), function pointers & indirect calls, System V AMD64 struct-by-value arguments/returns (`sret`), variadic callees (`va_start`/`va_arg`), static locals, K&R params, `__func__`, `typedef` (including as struct/union/enum tags), built-in C99 sysroot headers (`include/`). (RV64 backend currently covers integer/pointer subsets; float/indirect-call/varargs throw `not supported yet`.)
+- **Types, Functions & Data**: Real LP64 C99 type system (`char=1`, `short=2`, `int=4`, `long=8`, `float=4`, `double=8`, `ptr=8`), unsigned arithmetic & comparisons, natural struct/union/bit-field layout & anonymous flattening, designated & brace-elided static/auto initializers, compound literals, SSE2 floating-point (`float`/`double`), function pointers & indirect calls, System V AMD64 struct-by-value arguments/returns (`sret`), variadic callees (`va_start`/`va_arg`), static locals, K&R params, `__func__`, `typedef` (including as struct/union/enum tags), built-in C99 sysroot headers (`include/`). The RV64 backend supports scalar floating-point arguments and returns, indirect calls and scalar varargs. Aggregate ABI support is partial.
 - **SSA Middle-End (`src/opt/`)**: Cooper-Harvey-Kennedy Dominator Tree + Dominance Frontier, `mem2reg` SSA construction (with address-taken escape detection), `InlinePass` (small non-recursive helper inlining), `LICMPass` (natural loop detection + loop-invariant hoisting), `SimplifyCFG`, `ConstFoldDCE`, Dominator-scoped `GVN`, `PhiElim`, `PassManager` (`-O0/-O1/-O2`, `--print-after-all`, `--pass-stats`)
-- **Register Allocation & Multi-Target (`src/backend/`)**: Iterative Liveness Analysis, Linear Scan Register Allocation with separate caller-saved & callee-saved pools (`crossesCall`-aware) and stack spilling (`--dump-regalloc`), fused compare-and-branch (`cmp + jcc` / `blt..bne`), fallthrough jump elimination, and direct physical-register instruction emission for **x86-64** (`%r10-%r11`, `%rbx/%r12-%r15`) and **RISC-V 64** (`--target=rv64`, `t3-t6`, `s1-s11`)
+- **Register Allocation & Multi-Target (`src/backend/`)**: Iterative Liveness Analysis, segmented live ranges, loop-weighted spill costs, selective saves at calls and stack spilling (`--dump-regalloc`), fused compare-and-branch (`cmp + jcc` / `blt..bne`), fallthrough jump elimination, and direct physical-register instruction emission for **x86-64** (`%r10-%r11`, `%r8-%r9`, `%rsi/%rdi`, `%rbx/%r12-%r15`, `%xmm2-%xmm15`) and **RISC-V 64** (`--target=rv64`, `t3-t6`, `s1-s11`)
 - **Observability & Interactive Playground (`playground/`)**: `--emit-json` full-pipeline trace exporter + zero-dependency web Playground (`make playground`) featuring Pass-by-Pass SSA IR diff, interactive SVG CFG graph, Live Intervals Gantt chart, target assembly viewer, and native x86-64 execution

@@ -26,7 +26,7 @@ jobs:
       - name: Run Csmith-lite differential fuzzer
         run: make fuzz N=60
 
-      - name: Run external GCC/LLVM/c-testsuite regression gate (525 tests)
+      - name: Run external GCC/LLVM/c-testsuite regression gate
         run: make test-external
 
       - name: Run real-world open-source C99 software tests (jsmn, match.c, base64, arcfour, sha256)
