@@ -74,6 +74,11 @@ const char* opcodeName(Opcode op) {
     case Opcode::FCmp: return "fcmp";
     case Opcode::SIToFP: return "sitofp";
     case Opcode::FPToSI: return "fptosi";
+    case Opcode::UIToFP: return "uitofp";
+    case Opcode::FPToUI: return "fptoui";
+    case Opcode::F32Pack: return "f32.pack";
+    case Opcode::F32Unpack: return "f32.unpack";
+    case Opcode::F32Round: return "f32.round";
     case Opcode::VaStart: return "va_start";
     case Opcode::CallRet2: return "callret2";
   }
@@ -126,11 +131,13 @@ std::string formatInst(const Inst& inst) {
       break;
     case Opcode::Load:
       os << "load";
+      if (inst.memVolatile) os << " volatile";
       if (inst.memWidth != 8) os << ".i" << (inst.memWidth * 8);
       os << " " << formatOperand(inst.args[0]);
       break;
     case Opcode::Store:
       os << "store";
+      if (inst.memVolatile) os << " volatile";
       if (inst.memWidth != 8) os << ".i" << (inst.memWidth * 8);
       os << " " << formatOperand(inst.args[0]) << ", " << formatOperand(inst.args[1]);
       break;
@@ -189,7 +196,7 @@ std::string formatInst(const Inst& inst) {
       }
       break;
     default:
-      os << opcodeName(inst.op) << " ";
+      os << opcodeName(inst.op) << (inst.fp32 ? ".f32 " : " ");
       for (size_t i = 0; i < inst.args.size(); ++i) {
         if (i > 0) os << ", ";
         os << formatOperand(inst.args[i]);
@@ -358,6 +365,28 @@ bool verifyModule(const Module& mod, std::ostream& err) {
           err << "[verify] @" << fn->name << " %" << bb->name
               << ": basic block does not end with a terminator\n";
           ok = false;
+        }
+        if (inst->op == Opcode::Switch) {
+          if (!blockSet.count(inst->switchDefault) ||
+              std::any_of(inst->switchCases.begin(), inst->switchCases.end(),
+                          [&](const auto& c) { return !blockSet.count(c.second); })) {
+            err << "[verify] @" << fn->name << ": invalid switch target\n";
+            ok = false;
+          }
+        }
+        if (inst->op == Opcode::Phi) {
+          std::unordered_set<const BasicBlock*> missing(bb->preds.begin(), bb->preds.end());
+          for (const auto& [val, pred] : inst->phiIncoming) {
+            if (!missing.erase(pred) || val.isNone() ||
+                (val.isVReg() && !definedVRegs.count(val.vreg))) {
+              err << "[verify] @" << fn->name << " %" << bb->name << ": invalid phi incoming\n";
+              ok = false;
+            }
+          }
+          if (!missing.empty()) {
+            err << "[verify] @" << fn->name << " %" << bb->name << ": missing phi incoming\n";
+            ok = false;
+          }
         }
         if (inst->op == Opcode::Br && !blockSet.count(inst->targetTrue)) {
           err << "[verify] @" << fn->name << " %" << bb->name << ": invalid br target\n";

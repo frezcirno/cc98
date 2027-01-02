@@ -215,9 +215,9 @@ class X86CodeGen {
     allocaOffset_.clear();
     int localTop = savedBytes_;
 
-    auto allocBytes = [&](int bytes) {
+    auto allocBytes = [&](int bytes, int align = 8) {
       int aligned = ((bytes + 7) / 8) * 8;
-      localTop += aligned;
+      localTop = (localTop + aligned + align - 1) & -align;
       return localTop;
     };
 
@@ -235,7 +235,7 @@ class X86CodeGen {
       for (const auto& inst : bb->insts) {
         if (inst->op == ir::Opcode::Alloca) {
           if (!allocaOffset_.count(inst->result))
-            allocaOffset_[inst->result] = allocBytes(inst->allocSlots * 8);
+            allocaOffset_[inst->result] = allocBytes(inst->allocSlots * 8, inst->allocAlign);
         } else if (inst->result >= 0 && !ra_.regOf.count(inst->result)) {
           if (!spillOffset_.count(inst->result))
             spillOffset_[inst->result] = allocBytes(8);
@@ -830,7 +830,12 @@ class X86CodeGen {
         os << "  movq %rax, %xmm0\n";
         loadOperand(inst.args[1], "%rcx", os);
         os << "  movq %rcx, %xmm1\n";
-        os << "  " << mn << " %xmm1, %xmm0\n";
+        if (inst.fp32) {
+          os << "  cvtsd2ss %xmm0, %xmm0\n  cvtsd2ss %xmm1, %xmm1\n";
+          os << "  " << std::string(mn, 3) << "ss %xmm1, %xmm0\n  cvtss2sd %xmm0, %xmm0\n";
+        } else {
+          os << "  " << mn << " %xmm1, %xmm0\n";
+        }
         const char* dstPhys = physRegOfVReg(inst.result);
         if (dstPhys) {
           os << "  movq %xmm0, " << dstPhys << "\n";
@@ -882,17 +887,45 @@ class X86CodeGen {
         if (!dstPhys) storeVReg(inst.result, dst, os);
         break;
       }
+      case ir::Opcode::F32Round:
+      case ir::Opcode::F32Pack:
+      case ir::Opcode::F32Unpack: {
+        loadOperand(inst.args[0], "%rax", os);
+        os << "  movq %rax, %xmm0\n";
+        if (inst.op != ir::Opcode::F32Unpack) os << "  cvtsd2ss %xmm0, %xmm0\n";
+        if (inst.op == ir::Opcode::F32Pack) os << "  movd %xmm0, %eax\n";
+        else os << "  cvtss2sd %xmm0, %xmm0\n  movq %xmm0, %rax\n";
+        storeVReg(inst.result, "%rax", os);
+        break;
+      }
+      case ir::Opcode::UIToFP:
       case ir::Opcode::SIToFP: {
         loadOperand(inst.args[0], "%rax", os);
-        os << "  cvtsi2sdq %rax, %xmm0\n";
+        const char* cvt = inst.fp32 ? "  cvtsi2ssq %rax, %xmm0\n" : "  cvtsi2sdq %rax, %xmm0\n";
+        if (inst.op == ir::Opcode::UIToFP) {
+          // For the upper half, shift with a sticky low bit before conversion.
+          os << "  testq %rax, %rax\n  jns 1f\n  movq %rax, %rcx\n"
+                "  shrq $1, %rax\n  andl $1, %ecx\n  orq %rcx, %rax\n" << cvt;
+          os << (inst.fp32 ? "  addss" : "  addsd") << " %xmm0, %xmm0\n  jmp 2f\n1:\n";
+        }
+        os << cvt;
+        if (inst.op == ir::Opcode::UIToFP) os << "2:\n";
+        if (inst.fp32) os << "  cvtss2sd %xmm0, %xmm0\n";
         os << "  movq %xmm0, %rax\n";
         storeVReg(inst.result, "%rax", os);
         break;
       }
+      case ir::Opcode::FPToUI:
       case ir::Opcode::FPToSI: {
         loadOperand(inst.args[0], "%rax", os);
         os << "  movq %rax, %xmm0\n";
+        if (inst.op == ir::Opcode::FPToUI) {
+          os << "  movabsq $0x43e0000000000000, %rcx\n  movq %rcx, %xmm1\n"
+                "  ucomisd %xmm1, %xmm0\n  jb 1f\n  subsd %xmm1, %xmm0\n"
+                "  cvttsd2siq %xmm0, %rax\n  btsq $63, %rax\n  jmp 2f\n1:\n";
+        }
         os << "  cvttsd2siq %xmm0, %rax\n";
+        if (inst.op == ir::Opcode::FPToUI) os << "2:\n";
         storeVReg(inst.result, "%rax", os);
         break;
       }

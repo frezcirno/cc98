@@ -21,6 +21,7 @@ struct FieldLayout {
   int offsetBytes = 0;
   int bitWidth = 0;   // > 0 for bit-fields
   int bitOffset = 0;  // bit offset inside the storage unit at offsetBytes
+  int unionTail = 0;  // overlapping anonymous union fields to skip during initialization
 };
 
 struct StructLayout {
@@ -207,7 +208,10 @@ class Sema {
   }
 
   Type* commonArithType(Type* a, Type* b) const {
-    if (isFloat(a) || isFloat(b)) return &ty_double;
+    if (isFloat(a) || isFloat(b)) {
+      if ((isFloat(a) && !isFloat32(a)) || (isFloat(b) && !isFloat32(b))) return &ty_double;
+      return &ty_float;
+    }
     a = promote(a);
     b = promote(b);
     int ra = intRank(a), rb = intRank(b);
@@ -265,7 +269,37 @@ class Sema {
 
   Type* parseFullSpecs(DeclarationSpecifierList* n) { return parseFullSpecs(n->specs); }
 
+  static Type* withVolatile(Type* t) {
+    if (t->is_volatile) return t;
+    if (t->is_array()) return withVolatile(t->getBaseTy())->array_of(t->getArrayLen());
+    Type* copy = new Type(*t);
+    copy->is_volatile = true;
+    return copy;
+  }
+
+  template <class List>
+  int requestedAlignment(const List* list) {
+    int result = 0;
+    for (auto* s : list->specs) {
+      if (auto* a = dyn_cast<AlignmentSpecifier>(s)) {
+        int64_t n = a->typeName ? alignOf(parseTypeName(a->typeName)) : evalConstExpr(a->expr);
+        if (n < 0 || n > (1 << 20) || (n & (n - 1))) throw std::runtime_error("invalid alignment");
+        result = std::max(result, static_cast<int>(n));
+      }
+    }
+    return result;
+  }
+
   Type* parseFullSpecs(const std::vector<DeclarationSpecifier*>& specs) {
+    Type* base = parseUnqualifiedSpecs(specs);
+    for (auto* s : specs) {
+      auto* q = dyn_cast<TypeQualifier>(s);
+      if (q && q->typeQualifier == TypeQualifier::VOLATILE) return withVolatile(base);
+    }
+    return base;
+  }
+
+  Type* parseUnqualifiedSpecs(const std::vector<DeclarationSpecifier*>& specs) {
     Type* explicitTy = nullptr;
     int nLong = 0;
     bool isUnsignedSpec = false, isSigned = false, isShort = false, isChar = false, isInt = false;
@@ -333,6 +367,10 @@ class Sema {
   // ---------------- Declarators ----------------
   Type* parsePointer(Pointer* n, Type* base) {
     Type* typ = base->pointer_to();
+    if (n->typeQuals) {
+      for (auto* q : *n->typeQuals)
+        if (q->typeQualifier == TypeQualifier::VOLATILE) typ->is_volatile = true;
+    }
     if (n->pointer) return parsePointer(n->pointer, typ);
     return typ;
   }
@@ -588,17 +626,19 @@ class Sema {
         auto* nsd = dyn_cast<NormalStructDeclaration>(decl);
         if (!nsd) continue;
         Type* fieldBase = parseSpecs(nsd->declSpecs);
+        int requested = requestedAlignment(nsd->declSpecs);
         if (!nsd->declarators || nsd->declarators->empty()) {
           // Anonymous struct/union member (C11): flatten its fields
           if (isStructLike(fieldBase)) {
             const StructLayout* inner = findStruct(fieldBase);
-            int al = alignOf(fieldBase);
+            int al = std::max(requested, alignOf(fieldBase));
             int64_t sz = sizeOf(fieldBase);
             int64_t off = isUnion ? 0 : (offset + al - 1) / al * al;
             if (inner) {
               for (const auto& f : inner->fields) {
                 FieldLayout fl = f;
                 fl.offsetBytes += static_cast<int>(off);
+                if (inner->isUnion) fl.unionTail = static_cast<int>(&inner->fields.back() - &f);
                 layout.fields.push_back(fl);
               }
             }
@@ -617,7 +657,7 @@ class Sema {
             fty = pd.type;
             fname = pd.name;
           }
-          int al = alignOf(fty);
+          int al = std::max(requested, alignOf(fty));
           int64_t sz = sizeOf(fty);
           if (sd->bitWidth) {
             int width = static_cast<int>(evalConstExpr(sd->bitWidth));

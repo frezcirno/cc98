@@ -18,42 +18,35 @@ class LICMPass : public Pass {
   const char* name() const override { return "licm"; }
 
   bool runModule(ir::Module& mod) override {
-    // 1. Identify pure functions (no Load/Store/Alloca and only call other pure functions)
-    std::unordered_set<std::string> pureFuncs;
-    for (const auto& fn : mod.functions) {
-      if (!fn->isDecl) pureFuncs.insert(fn->name);
-    }
-    bool changed = true;
-    while (changed) {
+    // A pure call can still trap or diverge on a zero-trip path. Start with
+    // straight-line, non-trapping leaves. Close over already proven callees
+    // only, so neither loops nor recursive cycles become speculatable.
+    std::unordered_set<std::string> safeCalls;
+    bool changed;
+    do {
       changed = false;
       for (const auto& fn : mod.functions) {
-        if (!pureFuncs.count(fn->name)) continue;
-        bool isPure = true;
-        for (const auto& bb : fn->blocks) {
-          for (const auto& inst : bb->insts) {
-            if (inst->op == ir::Opcode::Load || inst->op == ir::Opcode::Store ||
-                inst->op == ir::Opcode::Alloca) {
-              isPure = false;
-              break;
-            }
-            if (inst->op == ir::Opcode::Call && !pureFuncs.count(inst->callee)) {
-              isPure = false;
-              break;
-            }
-          }
-          if (!isPure) break;
+        if (fn->isDecl || fn->blocks.size() != 1 || safeCalls.count(fn->name)) continue;
+        const auto& insts = fn->blocks.front()->insts;
+        if (insts.empty() || insts.back()->op != ir::Opcode::Ret) continue;
+        bool safe = true;
+        for (const auto& inst : insts) {
+          if (isHoistable(inst->op) || inst->op == ir::Opcode::Ret) continue;
+          if (inst->op == ir::Opcode::Call && !inst->indirect && safeCalls.count(inst->callee)) continue;
+          safe = false;
+          break;
         }
-        if (!isPure) {
-          pureFuncs.erase(fn->name);
+        if (safe) {
+          safeCalls.insert(fn->name);
           changed = true;
         }
       }
-    }
+    } while (changed);
 
     bool anyHoisted = false;
     for (auto& fn : mod.functions) {
       if (fn->isDecl) continue;
-      if (runOnFunction(*fn, pureFuncs)) {
+      if (runOnFunction(*fn, safeCalls)) {
         fn->rebuildCFG();
         anyHoisted = true;
       }
@@ -62,7 +55,7 @@ class LICMPass : public Pass {
   }
 
  private:
-  bool runOnFunction(ir::Function& fn, const std::unordered_set<std::string>& pureFuncs) {
+  bool runOnFunction(ir::Function& fn, const std::unordered_set<std::string>& safeCalls) {
     if (fn.blocks.empty()) return false;
     DomTree dom;
     dom.build(fn);
@@ -118,7 +111,7 @@ class LICMPass : public Pass {
             for (auto it = bb->insts.begin(); it != bb->insts.end();) {
               ir::Inst* inst = it->get();
               bool canHoist = isHoistable(inst->op) ||
-                              (inst->op == ir::Opcode::Call && pureFuncs.count(inst->callee) > 0);
+                              (inst->op == ir::Opcode::Call && !inst->indirect && safeCalls.count(inst->callee) > 0);
               if (canHoist && inst->result >= 0 && isLoopInvariant(*inst, loopDefs)) {
                 loopDefs.erase(inst->result);
                 auto owned = std::move(*it);

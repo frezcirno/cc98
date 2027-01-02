@@ -151,6 +151,8 @@ int main(int argc, char** argv) {
     preprocessedPath = "/tmp/cc98_pp_" + std::to_string(getpid()) + ".c";
     std::string cmd = "gcc -E -P -x c";
     if (nostdinc) cmd += " -nostdinc -U__GNUC__ -U__GNUC_MINOR__ -U__GNUC_PATCHLEVEL__ -D__cc98__=1";
+    if (target == "rv64" && nostdinc)
+      cmd += " -U__x86_64__ -U__amd64__ -D__riscv=1 -D__riscv_xlen=64 -D__riscv_float_abi_double=1";
     for (const auto& dir : includeDirs) {
       cmd += " -I \"" + dir + "\"";
     }
@@ -173,7 +175,7 @@ int main(int argc, char** argv) {
     return res;
   }
 
-  cc98::ir::IRGen irgen;
+  cc98::ir::IRGen irgen(target == "rv64");
   std::unique_ptr<cc98::ir::Module> mod;
   try {
     mod = irgen.generate(root);
@@ -239,7 +241,7 @@ int main(int argc, char** argv) {
       pm.addPass(std::make_unique<cc98::opt::SimplifyCFGPass>());
     }
 
-    pm.run(*mod);
+    if (!pm.run(*mod)) return 1;
     for (const auto& r : pm.records()) allPasses.push_back(r);
 
     if (passStats) {

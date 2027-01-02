@@ -50,6 +50,7 @@ translator: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/transla
 
 test: translator
 	python3 test/run_suite.py
+	python3 test/run_abi.py
 	bash test/run_tests.sh
 
 test-external: translator

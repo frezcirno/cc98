@@ -85,7 +85,7 @@ class LoopIdiomPass : public Pass {
             gep = inst;
             break;
           case ir::Opcode::Store:
-            if (st || inst->memWidth != 1) ok = false;
+            if (st || inst->memVolatile || inst->memWidth != 1) ok = false;
             st = inst;
             break;
           case ir::Opcode::Add:

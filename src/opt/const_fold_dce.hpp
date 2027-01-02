@@ -76,7 +76,7 @@ class ConstFoldDCEPass : public Pass {
         bb->insts.erase(
             std::remove_if(bb->insts.begin(), bb->insts.end(),
                            [&](const std::unique_ptr<ir::Inst>& p) {
-                             if (isSideEffecting(p->op)) return false;
+                             if (p->memVolatile || isSideEffecting(p->op)) return false;
                              if (p->result < 0) return false;
                              return useCount[p->result] == 0;
                            }),
@@ -92,7 +92,7 @@ class ConstFoldDCEPass : public Pass {
 
  private:
   static bool isSideEffecting(ir::Opcode op) {
-    return op == ir::Opcode::Store || op == ir::Opcode::Call || op == ir::Opcode::Br ||
+    return op == ir::Opcode::VaStart || op == ir::Opcode::Store || op == ir::Opcode::Call || op == ir::Opcode::Br ||
            op == ir::Opcode::CondBr || op == ir::Opcode::Switch || op == ir::Opcode::Ret;
   }
 

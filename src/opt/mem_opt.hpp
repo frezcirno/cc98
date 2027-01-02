@@ -67,8 +67,8 @@ class MemOptPass : public Pass {
         ir::Inst* inst = instPtr.get();
         for (auto& arg : inst->args) resolve(arg);
 
-        if (inst->op == ir::Opcode::Call) {
-          // Calls may read or write any memory
+        if (inst->memVolatile || inst->op == ir::Opcode::VaStart || inst->op == ir::Opcode::Call) {
+          // Do not forward or eliminate accesses across an observable memory operation.
           known.clear();
           lastStore.clear();
         } else if (inst->op == ir::Opcode::Store) {

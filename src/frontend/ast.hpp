@@ -1393,7 +1393,7 @@ public:
   std::vector<StructDeclaration*>* declarations;
 };
 
-class AlignmentSpecifier : public DeclarationSpecifier
+class AlignmentSpecifier : public SpecifierQualifier
 {
 public:
   AlignmentSpecifier(TypeName* typeName)

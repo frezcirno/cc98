@@ -141,16 +141,16 @@ class RV64CodeGen {
     varArgAreaOff_ = fn.isVariadic ? 64 : 0;
     numGpParams_ = 0;
     for (const auto& p : fn.params) {
-      if (!p.isFloat && !p.onStack) ++numGpParams_;
+      if (!p.isFloat) ++numGpParams_;
     }
     int raOff = varArgAreaOff_ + 8;
     int s0Off = varArgAreaOff_ + 16;
     int savedBaseOff = varArgAreaOff_ + 24;
     int localTop = s0Off + static_cast<int>(savedRegs_.size()) * 8;
 
-    auto allocBytes = [&](int bytes) {
+    auto allocBytes = [&](int bytes, int align = 8) {
       int aligned = ((bytes + 7) / 8) * 8;
-      localTop += aligned;
+      localTop = (localTop + aligned + align - 1) & -align;
       return localTop;
     };
 
@@ -163,7 +163,7 @@ class RV64CodeGen {
       for (const auto& inst : bb->insts) {
         if (inst->op == ir::Opcode::Alloca) {
           if (!allocaOffset_.count(inst->result))
-            allocaOffset_[inst->result] = allocBytes(inst->allocSlots * 8);
+            allocaOffset_[inst->result] = allocBytes(inst->allocSlots * 8, inst->allocAlign);
         } else if (inst->result >= 0 && !ra_.regOf.count(inst->result)) {
           if (!spillOffset_.count(inst->result))
             spillOffset_[inst->result] = allocBytes(8);
@@ -590,11 +590,19 @@ class RV64CodeGen {
       }
       case ir::Opcode::Ret:
         if (!inst.args.empty()) {
-          if (inst.retFloat) {
+          if (fn.retFloat) {
             loadOperand(inst.args[0], "t0", os);
             os << "  fmv.d.x fa0, t0\n";
           } else {
             loadOperand(inst.args[0], "a0", os);
+          }
+          if (inst.args.size() == 2) {
+            if (fn.ret2 == 2) {
+              loadOperand(inst.args[1], "t0", os);
+              os << "  fmv.d.x " << (fn.retFloat ? "fa1" : "fa0") << ", t0\n";
+            } else {
+              loadOperand(inst.args[1], fn.retFloat ? "a0" : "a1", os);
+            }
           }
         }
         if (!frameless_) {
@@ -684,7 +692,12 @@ class RV64CodeGen {
                           : inst.op == ir::Opcode::FSub ? "fsub.d"
                           : inst.op == ir::Opcode::FMul ? "fmul.d"
                                                         : "fdiv.d";
-        os << "  " << fop << " ft0, ft0, ft1\n";
+        if (inst.fp32) {
+          os << "  fcvt.s.d ft0, ft0\n  fcvt.s.d ft1, ft1\n";
+          os << "  " << std::string(fop, 5) << "s ft0, ft0, ft1\n  fcvt.d.s ft0, ft0\n";
+        } else {
+          os << "  " << fop << " ft0, ft0, ft1\n";
+        }
         const char* rd = resolveDst(inst.result);
         os << "  fmv.x.d " << rd << ", ft0\n";
         finishDst(inst.result, rd, os);
@@ -723,19 +736,34 @@ class RV64CodeGen {
         finishDst(inst.result, rd, os);
         break;
       }
+      case ir::Opcode::F32Round:
+      case ir::Opcode::F32Pack:
+      case ir::Opcode::F32Unpack: {
+        loadOperand(inst.args[0], "t0", os);
+        os << (inst.op == ir::Opcode::F32Unpack ? "  fmv.w.x ft0, t0\n" : "  fmv.d.x ft0, t0\n");
+        if (inst.op != ir::Opcode::F32Unpack) os << "  fcvt.s.d ft0, ft0\n";
+        if (inst.op != ir::Opcode::F32Pack) os << "  fcvt.d.s ft0, ft0\n";
+        os << "  fmv.x.d t0, ft0\n";
+        storeVReg(inst.result, "t0", os);
+        break;
+      }
+      case ir::Opcode::UIToFP:
       case ir::Opcode::SIToFP: {
         loadOperand(inst.args[0], "t0", os);
-        os << "  fcvt.d.l ft0, t0\n";
+        os << (inst.fp32 ? "  fcvt.s." : "  fcvt.d.")
+           << (inst.op == ir::Opcode::UIToFP ? "lu" : "l") << " ft0, t0\n";
+        if (inst.fp32) os << "  fcvt.d.s ft0, ft0\n";
         const char* rd = resolveDst(inst.result);
         os << "  fmv.x.d " << rd << ", ft0\n";
         finishDst(inst.result, rd, os);
         break;
       }
+      case ir::Opcode::FPToUI:
       case ir::Opcode::FPToSI: {
         loadOperand(inst.args[0], "t0", os);
         os << "  fmv.d.x ft0, t0\n";
         const char* rd = resolveDst(inst.result);
-        os << "  fcvt.l.d " << rd << ", ft0, rtz\n";
+        os << (inst.op == ir::Opcode::FPToUI ? "  fcvt.lu.d " : "  fcvt.l.d ") << rd << ", ft0, rtz\n";
         finishDst(inst.result, rd, os);
         break;
       }

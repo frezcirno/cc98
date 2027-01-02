@@ -57,7 +57,7 @@
     Expression *expression;
     ExpressionStatement *expressionStatement;
     FileUnit *unitType;
-    double fVal;
+    ConstantF *fVal;
     FunctionDefinition *functionDefinition;
     FunctionSpecifier *functionSpecifier;
     FuncUnit *node;
@@ -228,7 +228,7 @@ primary_expression
 
 constant
     : I_CONSTANT        /* includes character_constant */           { $$ = new ConstantI($1); }
-    | F_CONSTANT                                                    { $$ = new ConstantF($1); }
+    | F_CONSTANT                                                    { $$ = $1; }
     | ENUMERATION_CONSTANT  /* after it has been defined as such */ { $$ = new EnumerationConstantUse($1); }
     ;
 
@@ -491,8 +491,8 @@ specifier_qualifier_list
     | type_specifier                            { $$ = new SpecifierQualifierList(); $$->push_back($1); }
     | type_qualifier specifier_qualifier_list   { $$ = $2; $$->push_back($1); }
     | type_qualifier                            { $$ = new SpecifierQualifierList(); $$->push_back($1); }
-    | alignment_specifier specifier_qualifier_list { $$ = $2; }
-    | alignment_specifier                       { $$ = new SpecifierQualifierList(); }
+    | alignment_specifier specifier_qualifier_list { $$ = $2; $$->specs.push_back($1); }
+    | alignment_specifier                       { $$ = new SpecifierQualifierList(); $$->specs.push_back($1); }
     ;
 
 struct_declarator_list

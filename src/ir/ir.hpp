@@ -61,6 +61,11 @@ enum class Opcode {
   FCmp,
   SIToFP,
   FPToSI,
+  UIToFP,
+  FPToUI,
+  F32Pack,    // double carrier -> ABI binary32 bits
+  F32Unpack,  // ABI binary32 bits -> double carrier
+  F32Round,   // explicit float rounding point
   // Variadic function support: args[0] = pointer to va_list
   VaStart,
   // Second eightbyte of a small struct returned in registers (must directly follow its Call)
@@ -130,6 +135,9 @@ struct Inst {
   std::vector<Operand> args;
   std::string callee;      // for Call
   int allocSlots = 1;      // for Alloca (number of 8-byte slots)
+  int allocAlign = 8;
+  bool memVolatile = false;
+  bool fp32 = false;  // round the operation itself to binary32
   int gepStride = 8;       // for Gep (bytes per index step)
   int memWidth = 8;        // for Load / Store (1 = i8, 4 = i32, 8 = i64)
   bool memUnsigned = false;  // for Load: zero-extend (movzbq/lbu) instead of sign-extend
@@ -261,12 +269,13 @@ class IRBuilder {
   Function* currentFunction() const { return fn_; }
   BasicBlock* currentBlock() const { return bb_; }
 
-  Operand emitAlloca(int slots = 1) {
+  Operand emitAlloca(int slots = 1, int align = 8) {
     auto inst = std::make_unique<Inst>();
     inst->op = Opcode::Alloca;
     inst->type = IRType::Ptr;
     inst->result = fn_->allocVReg();
     inst->allocSlots = slots > 0 ? slots : 1;
+    inst->allocAlign = align < 8 ? 8 : align;
     int id = inst->result;
     // Place allocas at the entry block (before non-alloca instructions) for mem2reg readiness
     BasicBlock* entry = fn_->blocks.front().get();
@@ -276,25 +285,27 @@ class IRBuilder {
     return Operand::makeVReg(id);
   }
 
-  Operand emitLoad(Operand ptr, int width = 8, bool isUnsigned = false) {
+  Operand emitLoad(Operand ptr, int width = 8, bool isUnsigned = false, bool vol = false) {
     auto inst = std::make_unique<Inst>();
     inst->op = Opcode::Load;
     inst->type = IRType::I64;
     inst->result = fn_->allocVReg();
     inst->args = {std::move(ptr)};
     inst->memWidth = width;
+    inst->memVolatile = vol;
     inst->memUnsigned = isUnsigned;
     int id = inst->result;
     bb_->insts.push_back(std::move(inst));
     return Operand::makeVReg(id);
   }
 
-  void emitStore(Operand val, Operand ptr, int width = 8) {
+  void emitStore(Operand val, Operand ptr, int width = 8, bool vol = false) {
     auto inst = std::make_unique<Inst>();
     inst->op = Opcode::Store;
     inst->type = IRType::Void;
     inst->args = {std::move(val), std::move(ptr)};
     inst->memWidth = width;
+    inst->memVolatile = vol;
     bb_->insts.push_back(std::move(inst));
   }
 

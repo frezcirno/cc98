@@ -26,6 +26,8 @@ using frontend::Sema;
 //  * double values travel as raw IEEE-754 bit patterns in 64-bit virtual registers
 class IRGen {
  public:
+  explicit IRGen(bool rv64 = false) : rv64_(rv64) {}
+
   std::unique_ptr<Module> generate(TranslationUnit* root) {
     mod_ = std::make_unique<Module>();
     sema_.reset();
@@ -282,11 +284,11 @@ class IRGen {
       Type* ty = completeArrayType(pd.type, initDecl->initializer);
       bindVar(pd.name, {Operand::makeGlobal(pd.name), ty});
       if (isExtern && !initDecl->initializer) continue;
-      defineGlobal(pd.name, ty, initDecl->initializer, isStatic);
+      defineGlobal(pd.name, ty, initDecl->initializer, isStatic, sema_.requestedAlignment(n->declSpecs));
     }
   }
 
-  void defineGlobal(const std::string& name, Type* ty, Initializer* init, bool isStatic) {
+  void defineGlobal(const std::string& name, Type* ty, Initializer* init, bool isStatic, int align = 0) {
     GlobalVar* g = findGlobal(name);
     if (!g) {
       mod_->globals.push_back(GlobalVar{});
@@ -297,7 +299,7 @@ class IRGen {
     if (sz <= 0) sz = 1;
     if (sz > g->size || !g->hasInit) g->size = static_cast<int>(std::max<int64_t>(sz, g->hasInit ? g->size : 0));
     g->size = static_cast<int>(std::max<int64_t>(sz, 1));
-    g->align = std::max(sema_.alignOf(ty), 1);
+    g->align = std::max({sema_.alignOf(ty), align, 1});
     if (g->align < 8 && g->size >= 8) g->align = 8;
     if (isStatic) g->isStatic = true;
     if (init) {
@@ -305,6 +307,7 @@ class IRGen {
       std::vector<Reloc> relocs;
       StaticSink sink(this, buf, relocs);
       walkTop(ty, init, 0, sink);
+      g = findGlobal(name);  // A nested compound literal may have grown the globals vector.
       g->data = buildDataItems(buf, relocs);
       g->hasInit = true;
     }
@@ -402,7 +405,11 @@ class IRGen {
         return;
       }
       int64_t v = g->sema_.evalConstExpr(e);
-      if (Sema::isFloat(g->typeOf(e))) v = static_cast<int64_t>(g->evalConstFloat(e));
+      if (Sema::isFloat(g->typeOf(e))) {
+        double d = g->evalConstFloat(e);
+        v = Sema::isUnsigned(ty) && sz == 8 ? static_cast<int64_t>(static_cast<uint64_t>(d))
+                                             : static_cast<int64_t>(d);
+      }
       if (bitWidth > 0) {
         uint64_t unit = 0;
         for (int64_t k = 0; k < sz; ++k) unit |= static_cast<uint64_t>(buf[static_cast<size_t>(off + k)]) << (8 * k);
@@ -422,6 +429,11 @@ class IRGen {
       }
     }
     void aggregateExpr(Type* ty, int64_t off, Expression* e) override {
+      if (auto* cl = dyn_cast<PostfixExpressionCastOp>(strip(e))) {
+        NestedInitializer ni(cl->initializerList);
+        g->walkTop(ty, &ni, off, *this);
+        return;
+      }
       throw std::runtime_error("non-constant aggregate in static initializer");
     }
   };
@@ -597,7 +609,7 @@ class IRGen {
             const auto& f = sl->fields[fi];
             walkDesignatedTail(f.type, it, 1, off + f.offsetBytes, sink);
             ++pos;
-            ++fi;
+            fi += 1 + f.unionTail;
             first = false;
             if (sl->isUnion) break;
             continue;
@@ -617,7 +629,7 @@ class IRGen {
         it->designation = saved;
         if (pos == before) ++pos;
       }
-      ++fi;
+      fi += 1 + f.unionTail;
       first = false;
       if (sl->isUnion) break;
     }
@@ -667,6 +679,7 @@ class IRGen {
     if (auto* ce = dyn_cast<CastExpression>(e)) {
       Type* t = sema_.parseTypeName(ce->typeName);
       double v = evalConstFloat(ce->expr);
+      if (Sema::isFloat32(t)) return static_cast<float>(v);
       if (Sema::isInteger(t)) return static_cast<double>(sema_.truncTo(static_cast<int64_t>(v), t));
       return v;
     }
@@ -726,6 +739,14 @@ class IRGen {
 
   bool evalLValueConst(Expression* e, std::string& sym, int64_t& addend) {
     e = strip(e);
+    if (auto* cl = dyn_cast<PostfixExpressionCastOp>(e)) {
+      NestedInitializer ni(cl->initializerList);
+      Type* ty = completeArrayType(sema_.parseTypeName(cl->typeName), &ni);
+      sym = ".Lcompound." + std::to_string(staticCounter_++);
+      addend = 0;
+      defineGlobal(sym, ty, &ni, true);
+      return true;
+    }
     if (auto* id = dyn_cast<Identifier>(e)) {
       VarBinding* vb = lookupVar(id->name);
       if (vb && vb->addr.isGlobal()) {
@@ -934,10 +955,18 @@ class IRGen {
     }
     for (const auto& [pname, ptype] : params) {
       if (Sema::isStructLike(ptype)) {
+        if (rv64_ && sema_.sizeOf(ptype) > 16) {
+          // The caller supplies a private copy of large aggregate arguments.
+          Param p{pname, fn->allocVReg(), IRType::Ptr};
+          fn->params.push_back(p);
+          if (!pname.empty()) bindVar(pname, {Operand::makeVReg(p.vreg), ptype});
+          ++gpUsed;
+          continue;
+        }
         StructClass c = classify(ptype);
         int needG = 0, needF = 0;
         for (int k = 0; k < c.n; ++k) (c.sse[k] ? needF : needG)++;
-        bool inRegs = !c.memory && gpUsed + needG <= 6 && fpUsed + needF <= 8;
+        bool inRegs = !c.memory && gpUsed + needG <= (rv64_ ? 8 : 6) && fpUsed + needF <= 8;
         int64_t sz = sema_.sizeOf(ptype);
         std::vector<int> chunks;
         for (int64_t k = 0; k * 8 < sz; ++k) {
@@ -945,15 +974,17 @@ class IRGen {
           p.name = pname + "." + std::to_string(k);
           p.vreg = fn->allocVReg();
           p.isFloat = inRegs && c.sse[k];
-          p.onStack = !inRegs;
+          p.onStack = !rv64_ && !inRegs;
           fn->params.push_back(p);
           chunks.push_back(p.vreg);
         }
         if (inRegs) {
           gpUsed += needG;
           fpUsed += needF;
+        } else if (rv64_) {
+          gpUsed += c.n;
         }
-        Operand slot = builder_.emitAlloca(sema_.typeSlots(ptype));
+        Operand slot = objectSlot(ptype);
         for (size_t k = 0; k < chunks.size(); ++k) {
           storeChunk(slot, static_cast<int64_t>(k) * 8, Operand::makeVReg(chunks[k]),
                      std::min<int64_t>(8, sz - static_cast<int64_t>(k) * 8));
@@ -967,7 +998,7 @@ class IRGen {
       p.name = pname;
       p.vreg = vreg;
       p.type = irTy;
-      p.isFloat = Sema::isFloat(ptype);
+      p.isFloat = Sema::isFloat(ptype) && (!rv64_ || fpUsed < 8);
       if (!p.isFloat && !ptype->is_pointer()) {
         int64_t sz = sema_.sizeOf(ptype);
         if (sz == 1 || sz == 2 || sz == 4) {
@@ -979,9 +1010,13 @@ class IRGen {
       if (p.isFloat) ++fpUsed;
       else ++gpUsed;
       if (!pname.empty()) {
-        Operand slot = builder_.emitAlloca(sema_.typeSlots(ptype));
+        Operand slot = objectSlot(ptype);
         LV lv{slot, ptype};
-        storeLV(lv, TV{Operand::makeVReg(vreg), ptype});
+        Operand value = Operand::makeVReg(vreg);
+        if (Sema::isFloat32(ptype)) value = builder_.emitUnary(Opcode::F32Unpack, value);
+        if (rv64_ && Sema::isInteger(ptype) && p.extUnsigned && p.extWidth == 4)
+          value = normalizeInt(value, ptype);
+        storeLV(lv, TV{value, ptype});
         bindVar(pname, {slot, ptype});
       }
     }
@@ -1251,7 +1286,11 @@ class IRGen {
             }
             return;
           }
-          builder_.emitRet(convert(v, curRetTy_));
+          Operand result = convert(v, curRetTy_);
+          if (Sema::isFloat32(curRetTy_)) result = builder_.emitUnary(Opcode::F32Pack, result);
+          if (rv64_ && Sema::isInteger(curRetTy_) && sema_.sizeOf(curRetTy_) == 4)
+            result = normalizeInt(result, &ty_int);
+          builder_.emitRet(result);
         }
       } else {
         builder_.emitRet();
@@ -1274,6 +1313,17 @@ class IRGen {
   // ---------------------------------------------------------------------------------------
   // Local declarations
   // ---------------------------------------------------------------------------------------
+  Operand objectSlot(Type* ty, int requested = 0) {
+    int align = std::max(requested, sema_.alignOf(ty));
+    int slots = sema_.typeSlots(ty);
+    if (align <= 16) return builder_.emitAlloca(slots, align);
+    // Both ABIs guarantee 16-byte stack alignment. Align an interior pointer
+    // when an object requests a larger boundary.
+    Operand raw = builder_.emitAlloca(slots + align / 8);
+    Operand end = builder_.emitBinary(Opcode::Add, raw, imm(align - 1));
+    return builder_.emitBinary(Opcode::And, end, imm(-align));
+  }
+
   void genLocalDecl(NormalDeclaration* n) {
     bool isTypedef = sema_.hasTypedefSpec(n->declSpecs);
     bool isStatic = sema_.hasStaticSpec(n->declSpecs);
@@ -1298,10 +1348,10 @@ class IRGen {
       if (isStatic) {
         std::string gname = curFnName_ + "." + pd.name + "." + std::to_string(staticCounter_++);
         bindVar(pd.name, {Operand::makeGlobal(gname), ty});
-        defineGlobal(gname, ty, initDecl->initializer, true);
+        defineGlobal(gname, ty, initDecl->initializer, true, sema_.requestedAlignment(n->declSpecs));
         continue;
       }
-      Operand addr = builder_.emitAlloca(sema_.typeSlots(ty));
+      Operand addr = objectSlot(ty, sema_.requestedAlignment(n->declSpecs));
       bindVar(pd.name, {addr, ty});
       if (initDecl->initializer) {
         Initializer* init = initDecl->initializer;
@@ -1330,15 +1380,15 @@ class IRGen {
     emitLibCall("memset", {addr, imm(0), imm(size)});
   }
 
-  void emitMemcpy(Operand dst, Operand src, int64_t size) {
-    if (size <= 128) {
+  void emitMemcpy(Operand dst, Operand src, int64_t size, bool vol = false) {
+    if (vol || size <= 128) {
       int64_t off = 0;
       for (int w : {8, 4, 2, 1}) {
         while (size - off >= w) {
           Operand s = off == 0 ? src : builder_.emitGep(src, imm(off), 1);
-          Operand v = builder_.emitLoad(s, w);
+          Operand v = builder_.emitLoad(s, w, false, vol);
           Operand d = off == 0 ? dst : builder_.emitGep(dst, imm(off), 1);
-          builder_.emitStore(v, d, w);
+          builder_.emitStore(v, d, w, vol);
           off += w;
         }
       }
@@ -1383,27 +1433,26 @@ class IRGen {
       return builder_.emitICmp(ICmpPred::NE, v.op, imm(0));
     }
     bool ff = Sema::isFloat(from), tf = Sema::isFloat(to);
-    if (ff && tf) return v.op;
+    if (ff && tf) {
+      if (Sema::isFloat32(to) && !Sema::isFloat32(from))
+        return builder_.emitUnary(Opcode::F32Round, v.op);
+      return v.op;
+    }
     if (tf) {
+      bool u64 = Sema::isUnsigned(from) && sema_.sizeOf(from) == 8;
       if (v.op.isImm()) {
-        double d = Sema::isUnsigned(from) && sema_.sizeOf(from) == 8
-                       ? static_cast<double>(static_cast<uint64_t>(v.op.imm))
-                       : static_cast<double>(v.op.imm);
-        return fimm(d);
+        if (Sema::isFloat32(to))
+          return fimm(u64 ? static_cast<float>(static_cast<uint64_t>(v.op.imm)) : static_cast<float>(v.op.imm));
+        return fimm(u64 ? static_cast<double>(static_cast<uint64_t>(v.op.imm)) : static_cast<double>(v.op.imm));
       }
-      return builder_.emitUnary(Opcode::SIToFP, v.op);
+      Operand result = builder_.emitUnary(u64 ? Opcode::UIToFP : Opcode::SIToFP, v.op);
+      builder_.lastInst()->fp32 = Sema::isFloat32(to);
+      return result;
     }
     if (ff) {
-      Operand iv;
-      if (v.op.isImm()) {
-        double d;
-        std::memcpy(&d, &v.op.imm, 8);
-        iv = imm(static_cast<int64_t>(d));
-      } else {
-        iv = builder_.emitUnary(Opcode::FPToSI, v.op);
-      }
-      if (Sema::isInteger(to)) return normalizeInt(iv, to);
-      return iv;
+      bool u64 = Sema::isUnsigned(to) && sema_.sizeOf(to) == 8;
+      Operand iv = builder_.emitUnary(u64 ? Opcode::FPToUI : Opcode::FPToSI, v.op);
+      return Sema::isInteger(to) ? normalizeInt(iv, to) : iv;
     }
     // integer/pointer -> integer/pointer
     if (!Sema::isInteger(to)) return v.op;  // to pointer: no-op
@@ -1442,7 +1491,7 @@ class IRGen {
     if (Sema::isStructLike(t)) return {lv.addr, t};
     int w = sema_.memWidthBytes(t);
     if (lv.bitWidth > 0) {
-      Operand unit = builder_.emitLoad(lv.addr, w, true);
+      Operand unit = builder_.emitLoad(lv.addr, w, true, t->is_volatile);
       Operand sh = lv.bitOffset ? builder_.emitBinary(Opcode::LShr, unit, imm(lv.bitOffset)) : unit;
       if (Sema::isUnsigned(t)) {
         uint64_t mask = lv.bitWidth >= 64 ? ~0ULL : ((1ULL << lv.bitWidth) - 1);
@@ -1451,7 +1500,7 @@ class IRGen {
       Operand l = builder_.emitBinary(Opcode::Shl, sh, imm(64 - lv.bitWidth));
       return {builder_.emitBinary(Opcode::AShr, l, imm(64 - lv.bitWidth)), sema_.promote(t)};
     }
-    Operand v = builder_.emitLoad(lv.addr, w, Sema::isUnsigned(t));
+    Operand v = builder_.emitLoad(lv.addr, w, Sema::isUnsigned(t), t->is_volatile);
     if (Sema::isFloat32(t)) {
       if (Inst* in = builder_.lastInst()) in->memFloat32 = true;
     }
@@ -1461,22 +1510,22 @@ class IRGen {
   void storeLV(const LV& lv, const TV& v) {
     Type* t = lv.ty;
     if (Sema::isStructLike(t)) {
-      emitMemcpy(lv.addr, v.op, sema_.sizeOf(t));
+      emitMemcpy(lv.addr, v.op, sema_.sizeOf(t), t->is_volatile || v.ty->is_volatile);
       return;
     }
     Operand val = convert(v, t);
     int w = sema_.memWidthBytes(t);
     if (lv.bitWidth > 0) {
       uint64_t mask = lv.bitWidth >= 64 ? ~0ULL : ((1ULL << lv.bitWidth) - 1);
-      Operand unit = builder_.emitLoad(lv.addr, w, true);
+      Operand unit = builder_.emitLoad(lv.addr, w, true, t->is_volatile);
       Operand cleared = builder_.emitBinary(Opcode::And, unit, imm(static_cast<int64_t>(~(mask << lv.bitOffset))));
       Operand nv = builder_.emitBinary(Opcode::And, val, imm(static_cast<int64_t>(mask)));
       if (lv.bitOffset) nv = builder_.emitBinary(Opcode::Shl, nv, imm(lv.bitOffset));
       Operand merged = builder_.emitBinary(Opcode::Or, cleared, nv);
-      builder_.emitStore(merged, lv.addr, w);
+      builder_.emitStore(merged, lv.addr, w, t->is_volatile);
       return;
     }
-    builder_.emitStore(val, lv.addr, w);
+    builder_.emitStore(val, lv.addr, w, t->is_volatile);
     if (Sema::isFloat32(t)) {
       if (Inst* in = builder_.lastInst()) in->memFloat32 = true;
     }
@@ -1509,7 +1558,7 @@ class IRGen {
     const frontend::FieldLayout* fl = sl->findField(field);
     if (!fl) throw std::runtime_error(std::string("unknown struct field: ") + field);
     Operand a = fl->offsetBytes == 0 ? baseAddr : builder_.emitGep(baseAddr, imm(fl->offsetBytes), 1);
-    return {a, fl->type, fl->bitWidth, fl->bitOffset};
+    return {a, sty->is_volatile ? Sema::withVolatile(fl->type) : fl->type, fl->bitWidth, fl->bitOffset};
   }
 
   LV genLValue(Expression* e) {
@@ -1576,7 +1625,7 @@ class IRGen {
       Type* ty = sema_.parseTypeName(cl->typeName);
       NestedInitializer ni(cl->initializerList);
       ty = completeArrayType(ty, &ni);
-      Operand addr = builder_.emitAlloca(sema_.typeSlots(ty));
+      Operand addr = objectSlot(ty);
       emitMemset0(addr, sema_.sizeOf(ty));
       AutoSink sink(this, addr);
       walkTop(ty, &ni, 0, sink);
@@ -1598,7 +1647,7 @@ class IRGen {
       return {imm(sema_.truncTo(ci->val, t)), t};
     }
     if (auto* cf = dyn_cast<ConstantF>(e)) {
-      return {fimm(cf->val), &ty_double};
+      return {fimm(cf->val), cf->isFloat ? &ty_float : &ty_double};
     }
     if (auto* ec = dyn_cast<EnumerationConstantUse>(e)) {
       int64_t v = 0;
@@ -1649,7 +1698,7 @@ class IRGen {
         case UnaryExpressionOnExpr::U_NEG_OP: {
           TV v = genExpr(u->expr);
           if (Sema::isFloat(v.ty)) {
-            return {builder_.emitBinary(Opcode::Xor, v.op, imm(INT64_MIN)), &ty_double};
+            return {builder_.emitBinary(Opcode::Xor, v.op, imm(INT64_MIN)), v.ty};
           }
           Type* t = sema_.promote(v.ty);
           Operand o = convert(v, t);
@@ -1739,6 +1788,7 @@ class IRGen {
       nv = {builder_.emitBinary(inc ? Opcode::Add : Opcode::Sub, old.op, imm(step)), lv.ty};
     } else if (Sema::isFloat(lv.ty)) {
       Operand r = builder_.emitBinary(inc ? Opcode::FAdd : Opcode::FSub, old.op, fimm(1.0));
+      builder_.lastInst()->fp32 = Sema::isFloat32(lv.ty);
       nv = {r, lv.ty};
     } else {
       Type* pt = sema_.promote(old.ty);
@@ -1881,7 +1931,9 @@ class IRGen {
         case AE::A_DIV_OP: fop = Opcode::FDiv; break;
         default: throw std::runtime_error("invalid operands to floating-point binary operator");
       }
-      return {builder_.emitBinary(fop, a, b), &ty_double};
+      Operand value = builder_.emitBinary(fop, a, b);
+      builder_.lastInst()->fp32 = Sema::isFloat32(ct);
+      return {value, ct};
     }
     bool uns = Sema::isUnsigned(ct);
     Opcode iop = Opcode::Add;
@@ -2157,9 +2209,7 @@ class IRGen {
              name == "__builtin_signbitl") &&
             argExprs.size() == 1) {
           Operand x = convert(genExpr(argExprs[0]), &ty_double);
-          Operand tmp = builder_.emitAlloca(1);
-          builder_.emitStore(tmp, x, 8);
-          Operand bits = builder_.emitLoad(tmp, 8, true);
+          Operand bits = x;
           return {builder_.emitBinary(Opcode::LShr, bits, imm(63)), &ty_int};
         }
         if (const char* alias = builtinAlias(name)) name = alias;
@@ -2186,7 +2236,7 @@ class IRGen {
     if (indirect) args.push_back(fnPtr);
     Operand sretTmp;
     if (sret) {
-      sretTmp = builder_.emitAlloca(sema_.typeSlots(retTy));
+      sretTmp = objectSlot(retTy);
       args.push_back(sretTmp);
       argFloat.push_back(false);
       argStack.push_back(false);
@@ -2201,26 +2251,44 @@ class IRGen {
       }
       if (Sema::isStructLike(pt) || Sema::isStructLike(a.ty)) {
         Type* st = Sema::isStructLike(pt) ? pt : a.ty;
+        if (rv64_ && sema_.sizeOf(st) > 16) {
+          Operand copy = objectSlot(st);
+          emitMemcpy(copy, a.op, sema_.sizeOf(st));
+          args.push_back(copy);
+          argFloat.push_back(false);
+          argStack.push_back(false);
+          ++gpUsed;
+          continue;
+        }
         StructClass c = classify(st);
         int needG = 0, needF = 0;
         for (int k = 0; k < c.n; ++k) (c.sse[k] ? needF : needG)++;
-        bool inRegs = !c.memory && gpUsed + needG <= 6 && fpUsed + needF <= 8;
+        bool inRegs = !c.memory && gpUsed + needG <= (rv64_ ? 8 : 6) && fpUsed + needF <= 8;
         int64_t sz = sema_.sizeOf(st);
         for (int64_t k = 0; k * 8 < sz; ++k) {
           args.push_back(loadChunk(a.op, k * 8, std::min<int64_t>(8, sz - k * 8)));
           argFloat.push_back(inRegs && c.sse[k]);
-          argStack.push_back(!inRegs);
+          argStack.push_back(!rv64_ && !inRegs);
         }
         if (inRegs) {
           gpUsed += needG;
           fpUsed += needF;
+        } else if (rv64_) {
+          gpUsed += c.n;
         }
         continue;
       }
-      args.push_back(convert(a, pt));
-      argFloat.push_back(Sema::isFloat(pt));
+      // Variadic floats are promoted to double and use the integer ABI on RV64.
+      bool unnamed = sig && sig->variadic && i >= sig->params.size();
+      bool fp = Sema::isFloat(pt) && (!rv64_ || (!unnamed && fpUsed < 8));
+      Operand value = convert(a, pt);
+      if (Sema::isFloat32(pt)) value = builder_.emitUnary(Opcode::F32Pack, value);
+      if (rv64_ && Sema::isInteger(pt) && sema_.sizeOf(pt) == 4 && Sema::isUnsigned(pt))
+        value = normalizeInt(value, &ty_int);  // RV64 sign-extends 32-bit ABI arguments
+      args.push_back(value);
+      argFloat.push_back(fp);
       argStack.push_back(false);
-      if (Sema::isFloat(pt)) ++fpUsed;
+      if (fp) ++fpUsed;
       else ++gpUsed;
     }
 
@@ -2237,7 +2305,7 @@ class IRGen {
       in->retExt = 0;
       Operand r2;
       if (rc.n == 2) r2 = emitCallRet2(rc.sse[0], rc.sse[1]);
-      Operand tmp = builder_.emitAlloca(sema_.typeSlots(retTy));
+      Operand tmp = objectSlot(retTy);
       int64_t sz = sema_.sizeOf(retTy);
       storeChunk(tmp, 0, res, std::min<int64_t>(8, sz));
       if (rc.n == 2) storeChunk(tmp, 8, r2, sz - 8);
@@ -2245,6 +2313,7 @@ class IRGen {
     }
     in->retFloat = Sema::isFloat(retTy);
     in->retExt = retExtFor(retTy);
+    if (Sema::isFloat32(retTy)) res = builder_.emitUnary(Opcode::F32Unpack, res);
     if (irRet == IRType::Void) return {Operand::makeNone(), &ty_void};
     return {res, retTy};
   }
@@ -2252,6 +2321,15 @@ class IRGen {
   // __cc98_va_arg(ap, size, isFloat) -> void* pointing at the next variadic argument
   TV genVaArg(const std::vector<Expression*>& a) {
     TV ap = genExpr(a[0]);
+    if (rv64_) {
+      // LP64D va_list is a pointer into consecutive XLEN-sized argument slots.
+      int64_t bytes = sema_.evalConstExpr(a[1]);
+      Operand cursor = builder_.emitLoad(ap.op);
+      int64_t slots = bytes > 16 ? 1 : (bytes + 7) / 8;
+      builder_.emitStore(builder_.emitGep(cursor, imm(slots * 8), 1), ap.op);
+      if (bytes > 16) cursor = builder_.emitLoad(cursor);
+      return {cursor, ty_void.pointer_to()};
+    }
     TV fv = genExpr(a[2]);
     bool isFloat = fv.op.isImm() && fv.op.imm != 0;
     int64_t size = sema_.evalConstExpr(a[1]);
@@ -2289,6 +2367,7 @@ class IRGen {
   // ---------------------------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------------------------
+  bool rv64_;
   std::unique_ptr<Module> mod_;
   Sema sema_;
   IRBuilder builder_;

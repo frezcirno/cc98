@@ -47,8 +47,8 @@ class PassManager {
 
   const std::vector<PassRecord>& records() const { return records_; }
 
+  // Return success. Per-pass changes are reported independently in records().
   bool run(ir::Module& mod) {
-    bool anyChanged = false;
     records_.clear();
 
     // Debugging aid: CC98_DISABLE_PASSES=gvn,licm skips the named passes
@@ -66,7 +66,6 @@ class PassManager {
         snap = oss.str();
       }
       records_.push_back({pass->name(), before, after, changed, std::move(snap)});
-      anyChanged |= changed;
 
       if (printAfterAll_) {
         std::cerr << "; *** IR Dump After " << pass->name() << " (" << before << " -> " << after
@@ -81,7 +80,7 @@ class PassManager {
         }
       }
     }
-    return anyChanged;
+    return true;
   }
 
  private:

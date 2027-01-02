@@ -77,7 +77,10 @@
         else { lit.v = (signed char)*p; } \
         yylval->iVal = lit; \
     } while (0)
-    #define LOAD_FLOAT yylval->fVal = strtod(yytext, NULL)
+    #define LOAD_FLOAT do { \
+        bool single = yytext[yyleng - 1] == 'f' || yytext[yyleng - 1] == 'F'; \
+        yylval->fVal = new ConstantF(single ? strtof(yytext, nullptr) : strtod(yytext, nullptr), single); \
+    } while (0)
 %}
 
 nonzero     [1-9]

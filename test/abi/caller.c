@@ -1,0 +1,32 @@
+int guarded(int,int);
+float twice(float);
+double twice_d(double);
+double cast32(double);
+double u_to_d(unsigned long);
+unsigned long d_to_u(double);
+int widths(float);
+float ninth(float,float,float,float,float,float,float,float,float);
+long variadic(int,...);
+double variadic_fp(double,...);
+struct Large { long a, b, c; };
+struct Large large(struct Large);
+struct Pair { double a; long b; };
+struct Pair pair(struct Pair);
+int layout(void);
+int main(void) {
+    if (guarded(0,0) || guarded(3,2)!=63) return 1;
+    if (twice(1.5f)!=3.0f || twice_d(1.75)!=3.5) return 2;
+    if (cast32(16777217.0)!=16777216.0 || widths(1.0f)!=8) return 3;
+    if (u_to_d(1UL<<63)!=9223372036854775808.0 || d_to_u(9223372036854775808.0)!=(1UL<<63)) return 4;
+    if (ninth(1,2,3,4,5,6,7,8,9)!=10.0f) return 5;
+    if (variadic(9,1L,2L,3L,4L,5L,6L,7L,8L,9L,3.5f)!=53) return 6;
+    if (variadic_fp(1.5,3.25f)!=4.75) return 7;
+    struct Pair p = {1.5, 3};
+    p=pair(p);
+    if (p.a!=2.5 || p.b!=5) return 8;
+    if (!layout()) return 9;
+    struct Large q = {2, 3, 4};
+    struct Large r = large(q);
+    if (r.a != 2 || r.b != 7 || r.c != 4 || q.b != 3) return 10;
+    return 0;
+}
