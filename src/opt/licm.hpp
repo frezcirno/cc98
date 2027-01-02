@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "const_fold_dce.hpp"
 #include "dom.hpp"
 #include "pass.hpp"
 
@@ -43,10 +44,28 @@ class LICMPass : public Pass {
       }
     } while (changed);
 
+    // Pure loops may diverge. They can move only when the original first
+    // iteration necessarily starts with the call.
+    std::unordered_set<std::string> pureLoops;
+    for (const auto& fn : mod.functions) {
+      if (fn->isDecl || fn->blocks.size() < 2) continue;
+      bool pure = true;
+      for (const auto& bb : fn->blocks) {
+        for (const auto& inst : bb->insts) {
+          if (!isHoistable(inst->op) && !inst->isTerminator() && inst->op != ir::Opcode::Phi) {
+            pure = false;
+            break;
+          }
+        }
+        if (!pure) break;
+      }
+      if (pure) pureLoops.insert(fn->name);
+    }
+
     bool anyHoisted = false;
     for (auto& fn : mod.functions) {
       if (fn->isDecl) continue;
-      if (runOnFunction(*fn, safeCalls)) {
+      if (runOnFunction(*fn, safeCalls, pureLoops)) {
         fn->rebuildCFG();
         anyHoisted = true;
       }
@@ -55,7 +74,36 @@ class LICMPass : public Pass {
   }
 
  private:
-  bool runOnFunction(ir::Function& fn, const std::unordered_set<std::string>& safeCalls) {
+  // Prove the initial guard using only entry values of header phis. Bail
+  // out on any unknown or potentially effectful instruction along the path.
+  static ir::Inst* firstBodyCall(ir::BasicBlock* header, ir::BasicBlock* preheader) {
+    size_t n = header->insts.size();
+    if (n < 2) return nullptr;
+    auto& term = *header->insts.back();
+    auto& cmp = *header->insts[n - 2];
+    if (cmp.op != ir::Opcode::ICmp || term.op != ir::Opcode::CondBr ||
+        !term.args[0].isVReg() || term.args[0].vreg != cmp.result) return nullptr;
+    ir::Inst initial = cmp;
+    for (size_t i = 0; i + 2 < n; ++i) {
+      auto& phi = *header->insts[i];
+      if (phi.op != ir::Opcode::Phi) return nullptr;
+      for (auto& arg : initial.args) {
+        if (!arg.isVReg() || arg.vreg != phi.result) continue;
+        for (const auto& [value, from] : phi.phiIncoming) {
+          if (from == preheader && value.isImm()) arg = value;
+        }
+      }
+    }
+    auto taken = ConstFoldDCEPass::tryFold(initial);
+    if (!taken.isImm()) return nullptr;
+    auto* body = taken.imm ? term.targetTrue : term.targetFalse;
+    if (body == header || body->insts.empty()) return nullptr;
+    auto* first = body->insts.front().get();
+    return first->op == ir::Opcode::Call ? first : nullptr;
+  }
+
+  bool runOnFunction(ir::Function& fn, const std::unordered_set<std::string>& safeCalls,
+                     const std::unordered_set<std::string>& pureLoops) {
     if (fn.blocks.empty()) return false;
     DomTree dom;
     dom.build(fn);
@@ -103,6 +151,7 @@ class LICMPass : public Pass {
           }
         }
 
+        ir::Inst* guaranteed = pureLoops.empty() ? nullptr : firstBodyCall(header, preheader);
         bool hoisted = true;
         while (hoisted) {
           hoisted = false;
@@ -110,8 +159,11 @@ class LICMPass : public Pass {
             if (!loopBlocks.count(bb)) continue;
             for (auto it = bb->insts.begin(); it != bb->insts.end();) {
               ir::Inst* inst = it->get();
-              bool canHoist = isHoistable(inst->op) ||
-                              (inst->op == ir::Opcode::Call && !inst->indirect && safeCalls.count(inst->callee) > 0);
+              bool canHoist = isHoistable(inst->op);
+              if (inst->op == ir::Opcode::Call && !inst->indirect) {
+                canHoist = safeCalls.count(inst->callee) ||
+                           (inst == guaranteed && pureLoops.count(inst->callee));
+              }
               if (canHoist && inst->result >= 0 && isLoopInvariant(*inst, loopDefs)) {
                 loopDefs.erase(inst->result);
                 auto owned = std::move(*it);

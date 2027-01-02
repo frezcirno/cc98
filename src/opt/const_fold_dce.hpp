@@ -104,6 +104,7 @@ class ConstFoldDCEPass : public Pass {
     return true;
   }
 
+ public:
   static ir::Operand tryFold(const ir::Inst& inst) {
     if (inst.op == ir::Opcode::Copy) {
       return inst.args[0];
