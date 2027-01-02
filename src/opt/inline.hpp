@@ -186,32 +186,18 @@ class InlinePass : public Pass {
           continue;
         }
 
-        auto cloned = std::make_unique<ir::Inst>();
-        cloned->op = inst->op;
-        cloned->type = inst->type;
-        cloned->pred = inst->pred;
-        cloned->callee = inst->callee;
-        cloned->allocSlots = inst->allocSlots;
-        cloned->gepStride = inst->gepStride;
-        cloned->memWidth = inst->memWidth;
-        cloned->memUnsigned = inst->memUnsigned;
-        cloned->memFloat32 = inst->memFloat32;
-        cloned->argFloat = inst->argFloat;
-        cloned->retFloat = inst->retFloat;
-        cloned->retExt = inst->retExt;
-        cloned->indirect = inst->indirect;
-        cloned->argStack = inst->argStack;
-        cloned->ret2 = inst->ret2;
-        if (inst->result >= 0) cloned->result = valMap[inst->result].vreg;
-        for (const auto& arg : inst->args) cloned->args.push_back(remapOp(arg));
-        if (inst->targetTrue) cloned->targetTrue = blockMap[inst->targetTrue];
-        if (inst->targetFalse) cloned->targetFalse = blockMap[inst->targetFalse];
-        if (inst->switchDefault) cloned->switchDefault = blockMap[inst->switchDefault];
-        for (const auto& [cv, tb] : inst->switchCases) {
-          cloned->switchCases.push_back({cv, blockMap[tb]});
-        }
-        for (const auto& [v, pbb] : inst->phiIncoming) {
-          cloned->phiIncoming.push_back({remapOp(v), blockMap[pbb]});
+        // Preserve all memory, precision, alignment and ABI metadata. Only
+        // values and control-flow edges refer to the original function.
+        auto cloned = std::make_unique<ir::Inst>(*inst);
+        if (inst->result >= 0) cloned->result = valMap.at(inst->result).vreg;
+        for (auto& arg : cloned->args) arg = remapOp(arg);
+        if (inst->targetTrue) cloned->targetTrue = blockMap.at(inst->targetTrue);
+        if (inst->targetFalse) cloned->targetFalse = blockMap.at(inst->targetFalse);
+        if (inst->switchDefault) cloned->switchDefault = blockMap.at(inst->switchDefault);
+        for (auto& [cv, tb] : cloned->switchCases) tb = blockMap.at(tb);
+        for (auto& [v, pred] : cloned->phiIncoming) {
+          v = remapOp(v);
+          pred = blockMap.at(pred);
         }
 
         if (cloned->op == ir::Opcode::Alloca) {
