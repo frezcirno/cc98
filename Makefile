@@ -28,7 +28,7 @@ GEN_PARSER = $(BUILD_DIR)/parser.tab.cpp
 GEN_PARSER_H = $(BUILD_DIR)/parser.tab.hpp
 
 .PHONY: all test test-external test-realworld test-lua fuzz bench playground graph clean
-all: scanner parser translator
+all: scanner parser translator cc98
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -47,6 +47,9 @@ parser: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/parser.cpp
 
 translator: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp $(wildcard src/frontend/*.hpp src/ir/*.hpp src/opt/*.hpp src/backend/*.hpp src/backend/x86_64/*.hpp src/backend/rv64/*.hpp)
 	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
+
+cc98: translator
+	cp -f translator cc98
 
 test: translator
 	python3 test/run_suite.py
@@ -77,4 +80,4 @@ graph: src/frontend/parser.ypp | $(BUILD_DIR)
 	dot -Tpng $(BUILD_DIR)/parser.dot -o $(BUILD_DIR)/parser.png
 
 clean:
-	rm -rf $(BUILD_DIR) *.o *.yy.c *.yy.cpp *.tab.c *.tab.h *.tab.cpp *.tab.hpp parser.output scanner parser translator
+	rm -rf $(BUILD_DIR) *.o *.yy.c *.yy.cpp *.tab.c *.tab.h *.tab.cpp *.tab.hpp parser.output scanner parser translator cc98

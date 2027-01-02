@@ -12,6 +12,7 @@ __pycache__/
 scanner
 parser
 translator
+cc98
 test/outputs/
 test/external/
 

@@ -144,7 +144,7 @@ def run_tooling_checks():
                 ok_j = False
         checks.append((ok_j, f"cli: --emit-json schema ({tgt} -O3)"))
 
-    # --preprocess (gcc -E)
+    # --preprocess (built-in C99 preprocessor) & drop-in cc98 multi-file driver
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         pp_src = td / "pp.c"
@@ -155,6 +155,66 @@ def run_tooling_checks():
         if c.returncode == 0 and run_cmd(["gcc", str(asm_p), "-o", str(bin_p)]).returncode == 0:
             ok_pp = run_cmd([str(bin_p)]).returncode == 42
         checks.append((ok_pp, "cli: --preprocess #define macros"))
+
+        # SROA check: local struct fields promoted to SSA vregs with 0 allocas/loads/stores
+        sroa_src = SUITE_DIR / "06_opt_stress/sroa_and_unroll.c"
+        sroa_ir = run_cmd([str(TRANSLATOR), "-O2", "--emit-ir", str(sroa_src)])
+        body = sroa_ir.stdout.partition("@compute_sroa_unroll(")[2].partition("}")[0]
+        ok_sroa = (sroa_ir.returncode == 0 and bool(body)
+                   and "alloca" not in body and "load " not in body and "store " not in body)
+        checks.append((ok_sroa, "sroa: promote local struct fields to SSA registers"))
+
+        # RV64 LP64D hardware FP struct ABI check ({float, float} -> fa0/fa1; {float, int} -> fa0/a0)
+        rv_src = td / "rv_fp_abi.c"
+        rv_src.write_text(
+            "struct FF { float a; float b; };\n"
+            "struct FI { float a; int b; };\n"
+            "float take_ff(struct FF s) { return s.a + s.b; }\n"
+            "int take_fi(struct FI s) { return (int)s.a + s.b; }\n"
+        )
+        rv_asm = run_cmd([str(TRANSLATOR), "-O2", "--target=rv64", str(rv_src)])
+        ff_asm = rv_asm.stdout.partition("take_ff:")[2].partition("take_fi:")[0]
+        fi_asm = rv_asm.stdout.partition("take_fi:")[2]
+        ok_rv_abi = (rv_asm.returncode == 0 and "fa0" in ff_asm and "fa1" in ff_asm
+                     and "fa0" in fi_asm and "a0" in fi_asm)
+        checks.append((ok_rv_abi, "rv64: LP64D hardware FP aggregate calling convention"))
+
+        # Drop-in cc98 driver (-E, -c -> .o, multi-file link, built-in sysroot & macro pasting/variadics)
+        cc98_bin = ROOT / "cc98"
+        hdr = td / "calc.h"
+        hdr.write_text(
+            "#pragma once\n"
+            "#include <stdint.h>\n"
+            "#define CAT(a, b) a ## b\n"
+            "#define STR(x) #x\n"
+            "#define LOG_ADD(base, ...) (base + add_pair(__VA_ARGS__))\n"
+            "int32_t add_pair(int32_t x, int32_t y);\n"
+        )
+        lib_c = td / "lib.c"
+        lib_c.write_text(
+            '#include "calc.h"\n'
+            "int32_t CAT(add_, pair)(int32_t x, int32_t y) { return x + y; }\n"
+        )
+        main_c = td / "main.c"
+        main_c.write_text(
+            '#include "calc.h"\n'
+            "#include <string.h>\n"
+            "#if defined(__cc98__) && (__STDC_VERSION__ >= 199901L) && (-1 < 0)\n"
+            "int main(void) {\n"
+            "  int s = (int)strlen(STR(hello));\n"
+            "  return LOG_ADD(s, 17, 20);\n"
+            "}\n"
+            "#else\n"
+            "#error preprocessor check failed\n"
+            "#endif\n"
+        )
+        lib_o, main_o, app_bin = td / "lib.o", td / "main.o", td / "app"
+        c1_r = run_cmd([str(cc98_bin), "-O2", "-Wall", "-std=c99", "-c", str(lib_c), "-o", str(lib_o)])
+        c2_r = run_cmd([str(cc98_bin), "-O2", "-c", str(main_c), "-o", str(main_o)])
+        lk_r = run_cmd([str(cc98_bin), str(lib_o), str(main_o), "-o", str(app_bin)])
+        ok_drv = (c1_r.returncode == 0 and c2_r.returncode == 0 and lk_r.returncode == 0
+                  and run_cmd([str(app_bin)]).returncode == 42)
+        checks.append((ok_drv, "driver: standalone cc98 -c/-o multi-file build with built-in C99 CPP"))
 
     return checks
 

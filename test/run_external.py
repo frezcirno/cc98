@@ -67,11 +67,11 @@ def test_one(item, opt_levels):
             asm_path = os.path.join(tmp, f"out_{opt}.s")
             bin_path = os.path.join(tmp, f"out_{opt}")
 
-            # Try with --preprocess only if source uses preprocessor directives
+            # Try with --preprocess (isolated to cc98's built-in sysroot) when source uses '#'
             src_text = path.read_bytes()
             cmd = [TRANSLATOR, f"-{opt}"]
             if b"#" in src_text:
-                cmd.append("--preprocess")
+                cmd += ["--preprocess", "--nostdinc", "-I", str(ROOT / "include")]
             cmd += ["-o", asm_path, str(path)]
 
             r_cc = run_cmd(cmd, timeout=5)
