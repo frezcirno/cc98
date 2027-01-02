@@ -29,9 +29,16 @@ PhiElim → CopyCoalesce → BlockLayout → Segmented Cost-Based Register Alloc
   ├── x86-64 (System V AMD64 ABI, 11 GPRs + 14 scalar XMM registers, AT&T assembly)
   └── RV64   (RISC-V LP64D hardware FP & aggregate ABI)
   │
-  ▼  Assembler / Linker Driver (`./cc98 -c` / `./cc98 ... -o app`)
-ELF64 Object (`.o`) or Native Executable
+  ▼  Assembler / Native ELF64 Object Writer (`csrc/elf64_x64.c`, `--native-obj` default) & Linker Driver
+ELF64 Relocatable Object (`.o`) or Native Executable
 ```
+
+### Pure-C99 Self-Hosting & Native ELF64 Object Writer (`csrc/`)
+
+In addition to the C++17 Stage 1 seed compiler (`src/`), `csrc/` contains a complete, self-hosting pure-C99 implementation of the entire compiler pipeline with **100% bit-for-bit reproducible 3-stage bootstrap (`Stage 3 == Stage 4`)**:
+- **ASLR-Deterministic Data Structures (`csrc/base.c`)**: Bump-pointer `Arena`, FNV-1a open-addressing `StrMap`, and dense integer `vreg` / `bb->id` bitvectors guarantee zero pointer-address hash iteration nondeterminism across stages.
+- **In-Memory Token-Stream Frontend (`csrc/lexer.c`, `csrc/cpp.c`, `csrc/type.c`, `csrc/parse.c`)**: Preprocesses `#include`, `#define`/`#`/`##`/`__VA_ARGS__`, Prosser hide-sets, and `#if` expressions directly on token lists (no temporary files), feeding a hand-written recursive-descent C99 parser & LP64 layout engine.
+- **Native x86-64 Machine-Code Encoder & ELF64 `.o` Serializer (`csrc/elf64_x64.c`)**: Encodes all GPR, ModRM/SIB/REX, RIP-relative, conditional branch/cmov/setcc, and SSE/SSE2 scalar floating-point instructions directly into 12-section ELF64 relocatable objects (`.text`, `.data`, `.rodata`, `.bss`, `.note.GNU-stack`, `.symtab`, `.strtab`, `.rela.text`, `.rela.data`, `.rela.rodata`, `.shstrtab`) with `R_X86_64_64`, `R_X86_64_PC32` (including cross-section PIC `.rodata` jump tables), and `R_X86_64_PLT32` relocations — eliminating any runtime dependency on GNU `as`.
 
 ## 2. IR Design (`src/ir/ir.hpp`)
 

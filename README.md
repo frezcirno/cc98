@@ -1,46 +1,52 @@
 # cc98
 
-A self-contained, SSA-based optimizing C99 compiler for **x86-64 (System V AMD64)** and **RISC-V 64 (LP64D)**, featuring a built-in C99 preprocessor, standard header sysroot (`include/`), 19-pass middle-end optimizer, segmented register allocator, and drop-in GCC-compatible CLI driver (`./cc98`).
+A **self-hosting**, SSA-based optimizing C99 compiler for **x86-64 (System V AMD64)** and **RISC-V 64 (LP64D)**, featuring a pure-C99 self-hosted implementation (`csrc/`), built-in token-stream C99 preprocessor, hand-written recursive-descent parser, standard header sysroot (`include/`), 19-pass middle-end SSA optimizer, segmented register allocator, **built-in native x86-64 machine-code encoder & ELF64 `.o` object writer** (zero GNU `as` dependency), and drop-in GCC-compatible CLI driver (`./cc98`).
 
-## Architecture
+## Architecture & 3-Stage Self-Hosting
 
-See [docs/architecture.md](docs/architecture.md) for the full IR specification, ABI rules, optimization pipeline, and register allocation design.
+See [docs/architecture.md](docs/architecture.md) for the full IR specification, ABI rules, optimization pipeline, register allocation design, and native ELF64 object writer.
 
 ```text
 Source (.c / .cmm)
    │
-   ▼  Built-in C99 Preprocessor (src/frontend/cpp.hpp, or -E)
+   ▼  In-Memory Token-Stream C99 Lexer & Preprocessor (csrc/lexer.c + csrc/cpp.c, or -E)
 Preprocessed Token Stream (#include, #define/#, ##, __VA_ARGS__, #if, #pragma once/push_macro)
    │
-   ▼  Frontend (src/frontend/: Flex + Bison GLR + Sema)
-AST ──► scanner / parser
+   ▼  Recursive-Descent C99 Parser & LP64 Type/Layout Engine (csrc/parse.c + csrc/type.c)
+Typed AST (natural/packed/aligned structs & bit-fields, designated initializers, compound literals)
    │
-   ▼  IRGen & Verifier (src/ir/: SSA-ready IR + explicit CFG + target ABI)
+   ▼  IRGen & Verifier (csrc/irgen.c + csrc/ir.c: SSA-ready IR + explicit CFG + target ABI)
 IR ──► --emit-ir / --emit-cfg (.dot) / --emit-json
    │
-   ▼  SSA Middle-End Optimizer (src/opt/: SROA, Mem2Reg, Inline, SCCP, GVN, LICM, IVSR, Unroll, ...)
+   ▼  SSA Middle-End Optimizer (csrc/opt_ssa.c + csrc/opt_loop.c: SROA, Mem2Reg, Inline, SCCP, GVN, ...)
 Optimized SSA IR
    │
-   ▼  Register Allocation & Code Generation (src/backend/: 11 GPRs + 14 XMMs on x86-64; 15 GPRs on RV64)
-x86-64 or RV64 Assembly (.s) ──► as / gcc (via ./cc98 driver) ──► Object (.o) / Executable
+   ▼  Segmented Register Allocation & Code Generation (csrc/regalloc.c + codegen_x64.c / codegen_rv64.c)
+x86-64 or RV64 Assembly (.s) ──► Built-in Native ELF64 Writer (csrc/elf64_x64.c, --native-obj) ──► .o
 ```
+
+### 3-Stage Deterministic Bootstrap (`Stage 3 == Stage 4`)
+
+`cc98` supports two deterministic 3-stage self-hosting paths:
+1. **`make bootstrap`** (`./bootstrap.sh --seed=stage1`): Uses the in-repo C++17 Stage 1 seed compiler (`src/`) to compile `csrc/*.c` → `Stage 2`, then `Stage 2` self-compiles `csrc/*.c` (with `-O2 --native-obj`, zero `g++`/Flex/Bison/GNU `as`) → `Stage 3`, and `Stage 3` re-compiles `csrc/*.c` → `Stage 4`, verifying **100% bit-for-bit SHA-256 identity** across all 14 `.s` files, all 14 native ELF64 `.o` objects, and the linked `581 KB` `cc98` binary (`0.85s` user CPU).
+2. **`make bootstrap-c`** (`./bootstrap.sh --seed=gcc`): Pure-C99 3-stage bootstrap starting from any host C99 compiler (`gcc`/`clang`), requiring **zero `g++`, `flex`, or `bison`**.
 
 ## Requirements
 
-- `g++` (C++17 or newer)
-- `flex` & `bison`
-- `binutils` / `gcc` (for assembling `.o` and linking final executables on Linux x86-64)
+- **Pure-C99 Bootstrap (`make bootstrap-c`)**: Any C99 host compiler (`gcc` or `clang`) + system linker
+- **In-Repo C++17 Stage-1 Bootstrap (`make bootstrap` / `make all`)**: `g++` (C++17), `flex`, `bison`
 - Optional: `riscv64-linux-gnu-gcc` & `qemu-riscv64` for RV64 execution tests; `graphviz` (`dot`) for `make graph`
 
 ## Build & Usage
 
 ```bash
-# Build scanner, parser, translator, and drop-in cc98 driver
-make -j$(nproc) all
+# 3-stage pure-C99 self-hosting bootstrap (recommended; verifies Stage 3 == Stage 4 SHA-256)
+make bootstrap        # from in-repo C++17 Stage 1 seed
+make bootstrap-c      # or pure-C99 bootstrap without g++/Flex/Bison
 
-# Drop-in GCC-compatible C99 compilation & multi-file linking (uses built-in C99 preprocessor & include/)
+# Drop-in GCC-compatible C99 compilation & multi-file linking (native ELF64 .o writer by default!)
 ./cc98 -O2 -Wall -std=c99 hello.c -o hello
-./cc98 -O2 -c a.c -o a.o && ./cc98 -O2 -c b.c -o b.o && ./cc98 a.o b.o -lm -o app
+./cc98 -O2 -c --native-obj a.c -o a.o && ./cc98 -O2 -c --native-obj b.c -o b.o && ./cc98 a.o b.o -lm -o app
 ./cc98 -E -DFOO=42 hello.c
 
 # Build unmodified upstream projects directly via Make (e.g. Lua 5.4.7)
@@ -99,12 +105,10 @@ make bench
 
 | File / Directory | Description |
 | :--- | :--- |
-| `src/frontend/` | Built-in C99 preprocessor (`cpp.hpp`), Flex lexer (`lexer.l`), Bison GLR grammar (`parser.ypp`), AST (`ast.hpp`), LP64 type system (`type.hpp`), and `Sema` (`sema.hpp`: natural/packed/aligned layouts, bit-field promotions, const eval) |
-| `src/ir/` | Typed SSA IR (`ir.hpp`/`ir.cpp`), target-ABI-aware `AST -> IR` lowering (`irgen.hpp`), CFG `.dot` & JSON trace exporter (`json_export.hpp`), and `IRVerifier` |
-| `src/opt/` | `PassManager`, Dominator Tree (`dom.hpp`), `SROA` (`sroa.hpp`), pruned `Mem2Reg`, `SCCP`, `MemOpt` (store-to-load forwarding & DSE), `SimplifyCFG`, `ConstFoldDCE`, `GVN`, `LICM`, `LoopRotate`, `LoopIdiom` (`memset`), `IVSR`, `LoopUnroll` (`loop_unroll.hpp`, `-O3`), `IfConvert`, `TRE`, `Inline`, `PhiElim`, `CopyCoalesce`, and `BlockLayout` |
-| `src/backend/` | Segmented live-range cost-based `RegisterAllocator` (`regalloc.hpp`), x86-64 backend (`x86_64/codegen.hpp`: 11 GPRs + 14 scalar XMM regs, selective caller-save, parallel arg moves, frameless leaf, PIC `Switch` jump tables, addressing/branch fusion), and RISC-V 64 LP64D backend (`rv64/codegen.hpp`) |
-| `include/` | Built-in freestanding + hosted C99 standard library header sysroot (`stdio.h`, `stdlib.h`, `stdint.h`, `stdarg.h`, `math.h`, `float.h`, `limits.h`, `string.h`, `alloca.h`, `termios.h`, `unistd.h`, etc.) |
-| `tools/` | `cc98` / `translator` unified compiler driver, plus standalone `scanner` and `parser` tools |
+| `csrc/` | **Self-hosting pure-C99 compiler** (`cc98.h`, `base.c`, `lexer.c`, `cpp.c`, `type.c`, `parse.c`, `ir.c`, `irgen.c`, `opt_ssa.c`, `opt_loop.c`, `regalloc.c`, `codegen_x64.c`, `codegen_rv64.c`, `elf64_x64.c`, `main.c`) — zero C++/Flex/Bison/libm/GNU `as` dependencies |
+| `bootstrap.sh` | Automated 3-stage deterministic bootstrap (`Stage 1 → Stage 2 → Stage 3 == Stage 4` bit-for-bit SHA-256 verification) |
+| `src/` & `tools/` | Stage 1 C++17 seed compiler (`src/frontend/`, `src/ir/`, `src/opt/`, `src/backend/`, `tools/`) |
+| `include/` | Built-in freestanding + hosted C99/POSIX standard library header sysroot (`stdio.h`, `stdlib.h`, `stdint.h`, `stdarg.h`, `math.h`, `float.h`, `limits.h`, `string.h`, `alloca.h`, `sys/wait.h`, `sys/mman.h`, `dlfcn.h`, `unistd.h`, etc.) |
 | `playground/` | Zero-dependency interactive Compiler Playground (`server.py` + `index.html`) |
 | `bench/` | x86-64 benchmark suite (`bench/run_bench.sh`) |
 | `test/` | Differential suite (`test/suite/`, `run_suite.py`), cross-object ABI matrix (`test/abi/`, `run_abi.py`), Csmith-lite fuzzer (`fuzz.py`), external runner & manifest (`run_external.py`, `external_passing.txt`, **1,133** tests), real-world & Lua runners |

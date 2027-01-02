@@ -27,7 +27,7 @@ GEN_LEXER = $(BUILD_DIR)/lexer.yy.cpp
 GEN_PARSER = $(BUILD_DIR)/parser.tab.cpp
 GEN_PARSER_H = $(BUILD_DIR)/parser.tab.hpp
 
-.PHONY: all test test-external test-realworld test-lua fuzz bench playground graph clean
+.PHONY: all stage1 bootstrap bootstrap-c test test-external test-realworld test-lua fuzz bench playground graph clean
 all: scanner parser translator cc98
 
 $(BUILD_DIR):
@@ -44,6 +44,18 @@ scanner: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) tools/scanner.cpp $(GEN_PARSER
 
 parser: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/parser.cpp
 	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/parser.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
+
+$(BUILD_DIR)/stage1/cc98: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp $(wildcard src/frontend/*.hpp src/ir/*.hpp src/opt/*.hpp src/backend/*.hpp src/backend/x86_64/*.hpp src/backend/rv64/*.hpp)
+	mkdir -p $(BUILD_DIR)/stage1
+	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
+
+stage1: $(BUILD_DIR)/stage1/cc98
+
+bootstrap: $(BUILD_DIR)/stage1/cc98 $(wildcard csrc/*.c csrc/*.h)
+	bash bootstrap.sh --seed=stage1
+
+bootstrap-c: $(wildcard csrc/*.c csrc/*.h)
+	bash bootstrap.sh --seed=gcc
 
 translator: $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp $(wildcard src/frontend/*.hpp src/ir/*.hpp src/opt/*.hpp src/backend/*.hpp src/backend/x86_64/*.hpp src/backend/rv64/*.hpp)
 	g++ -o $@ $(FRONTEND_SRCS) $(IR_SRCS) $(GEN_LEXER) $(GEN_PARSER) tools/translator.cpp -lfl -ly -lm $(CXXFLAGS) $(INCLUDES)
