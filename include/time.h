@@ -21,12 +21,24 @@ struct tm {
   const char *tm_zone;
 };
 
+struct timespec {
+  time_t tv_sec;
+  long tv_nsec;
+};
+
+#define CLOCK_REALTIME  0
+#define CLOCK_MONOTONIC 1
+
 time_t time(time_t *t);
 clock_t clock(void);
 double difftime(time_t a, time_t b);
 time_t mktime(struct tm *tm);
 struct tm *gmtime(const time_t *t);
+struct tm *gmtime_r(const time_t *t, struct tm *result);
 struct tm *localtime(const time_t *t);
+struct tm *localtime_r(const time_t *t, struct tm *result);
 size_t strftime(char *s, size_t max, const char *fmt, const struct tm *tm);
+int nanosleep(const struct timespec *req, struct timespec *rem);
+int clock_gettime(int clk_id, struct timespec *tp);
 
 #endif
